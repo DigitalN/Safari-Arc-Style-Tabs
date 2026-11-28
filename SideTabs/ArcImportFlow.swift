@@ -53,7 +53,7 @@ nonisolated struct ArcImportFlow: Equatable, Sendable {
         case creating
     }
 
-    /// Safari's profiles, in Safari's order, as last told (`update`).
+    /// Safari's profiles, in the order the window lists them (the user's, #88), as last told (`update`).
     private(set) var profiles: [ArcImportProfile] = []
     /// What the user picked in each space's menu, by Arc's id for the space.
     private(set) var picks: [String: Pick] = [:]

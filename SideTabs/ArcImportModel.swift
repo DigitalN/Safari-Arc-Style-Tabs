@@ -121,9 +121,11 @@ final class ArcImportModel {
 
     // MARK: - Profiles
 
-    /// What the flow needs from SafariProfiles, read in `track` with observation on.
+    /// What the flow needs from SafariProfiles, read in `track` with observation on. In the user's order (#88), which
+    /// the window's picker and its list of profiles that aren't ready show; File → New Window positions stay
+    /// SafariProfiles' own (`openNewWindow`).
     private func profileFacts() -> [ArcImportProfile] {
-        profiles.profiles.map { profile in
+        profiles.ordered.map { profile in
             ArcImportProfile(id: profile.id, name: profile.name, isDefault: profile.isDefault, key: profile.key,
                              isLive: profiles.hasLiveCopy(profile), isKnownOff: profiles.isKnownOff(profile))
         }
