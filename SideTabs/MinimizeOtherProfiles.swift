@@ -397,9 +397,9 @@ final class MinimizeOtherProfiles {
         }
     }
 
-    /// A profile's position in the bar, for the log.
+    /// A profile's place for the log: its position in Safari's order, and in the bar if that's elsewhere (#88).
     private func position(_ id: UUID) -> String {
-        host.profiles.firstIndex { $0.id == id }.map(String.init) ?? "?"
+        host.logPlace(id)
     }
 
     // MARK: - Switches
