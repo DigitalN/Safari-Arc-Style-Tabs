@@ -44,8 +44,8 @@ final class DockController {
     /// When the overlay reads Safari's bars again (SidebarOverlay.swift), and whether a read it asked for is out.
     private var overlayBars = OverlayBars()
     private var overlayBarsReading = false
-    /// The toolbar button or its shortcut just turned the sidebar on (#91), with Safari in front or not: the next
-    /// layout, whatever it is, is the press's (`sidebarTurnedOnByPress`).
+    /// The toolbar button, its shortcut or the menu bar item just turned the sidebar on (#91), with Safari in front or
+    /// not: the next layout, whatever it is, is the press's (`sidebarTurnedOnByPress`). Hiding the sidebar ends it.
     private var pressTurnedOn: Bool?
 
     /// Width + gap the last layout used, to keep Safari flush when the width changes.
@@ -423,6 +423,8 @@ final class DockController {
     }
 
     private func hide() {
+        // Turned off again before the layout of a press that turned it on (#91): that press is over.
+        pressTurnedOn = nil
         stopOverlay()
         if panel.isVisible {
             panel.orderOut(nil)
@@ -552,8 +554,8 @@ final class DockController {
         // The press that turned the sidebar on brings it out now that it has its place, kept out the way a press
         // keeps it while the sidebar is on (`OverlayReveal.toggle`).
         if let pressedWithSafariInFront, !overlayReveal.isRevealed,
-           OverlayReveal.revealsAfterTurningOn(pressedWithSafariInFront: pressedWithSafariInFront, place: place, safariInFront: safariInFront) {
-            perform(overlayReveal.toggle(), because: "toolbar button or shortcut turned the sidebar on")
+           OverlayReveal.revealsAfterTurningOn(pressedWithSafariInFront: pressedWithSafariInFront, safariInFront: safariInFront) {
+            perform(overlayReveal.toggle(), because: "the press that turned the sidebar on")
         }
         // The overlay may have just started, or the strip moved, with the pointer already on it; or the
         // panel moved out from under it; or another app came to the front. Only when the layout is done,
