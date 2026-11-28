@@ -42,6 +42,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private lazy var sidebarSwipe = SidebarSwipe(profiles: safariProfiles, store: store)
     private var welcomeWindow: NSWindow?
     private var settingsWindow: NSWindow?
+    /// Import from Arc (#87), and what it shows. A new one each time it's opened after closing.
+    private var arcImportWindow: NSWindow?
+    private var arcImport: ArcImportModel?
+    /// Side Tabs' own windows, any of which keeps Safari from being brought forward while it shows.
+    private var ownWindows: [NSWindow?] { [welcomeWindow, settingsWindow, arcImportWindow] }
     /// Set while Side Tabs activates itself to show one of its own windows.
     private var presentingOwnWindow = false
     /// Set when quitting to relaunch into an update.
@@ -169,7 +174,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         updater.isBusy = { [weak self] in
             guard let self else { return true }
-            return self.store.renaming != nil || [self.welcomeWindow, self.settingsWindow].contains { $0?.isVisible == true }
+            return self.store.renaming != nil || self.ownWindows.contains { $0?.isVisible == true }
         }
         updater.willRelaunch = { [weak self] in self?.relaunchingForUpdate = true }
         updater.start()
@@ -221,7 +226,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// Side Tabs only becomes the active app to show its own windows, or when the sidebar
     /// itself is picked, e.g. in Mission Control. In that case the user wants Safari.
     func applicationDidBecomeActive(_ notification: Notification) {
-        let ownWindowShowing = [welcomeWindow, settingsWindow].contains { $0?.isVisible == true }
+        let ownWindowShowing = ownWindows.contains { $0?.isVisible == true }
         guard !presentingOwnWindow, !ownWindowShowing, NSApp.modalWindow == nil else { return }
         dock?.bringSafariForward()
     }
@@ -273,9 +278,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func showSettings() {
         if settingsWindow == nil {
-            settingsWindow = makeWindow(title: "Side Tabs Settings", content: SettingsView(updater: updater).environment(settings))
+            settingsWindow = makeWindow(title: "Side Tabs Settings", content: SettingsView(updater: updater)
+                .environment(settings)
+                .environment(\.showArcImport, ShowArcImportAction { [weak self] in self?.showArcImport() }))
         }
         present(settingsWindow)
+    }
+
+    /// Import from Arc (#87), in front of Safari as Settings is. Arc's file is read once as it opens, off the main
+    /// thread; one already open just comes forward.
+    func showArcImport() {
+        if let window = arcImportWindow, window.isVisible {
+            present(window)
+            return
+        }
+        let model = ArcImportModel(profiles: safariProfiles, store: store)
+        let view = ArcImportView(model: model) { [weak self] in self?.arcImportWindow?.close() }
+        let window = makeWindow(title: "Import from Arc", content: view)
+        model.bringForward = { [weak self, weak window] in
+            guard let window, window.isVisible else { return }
+            self?.present(window)
+        }
+        arcImport = model
+        arcImportWindow = window
+        model.read()
+        present(window)
     }
 
     /// Asks whether to delete a folder that holds pinned items (#76), with No as the default (Return or Escape).
@@ -320,9 +347,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// macOS give focus back to the previous app instead of leaving keystrokes going nowhere.
     func windowWillClose(_ notification: Notification) {
         let closing = notification.object as? NSWindow
+        if closing != nil, closing === arcImportWindow {
+            arcImport?.stop()
+            arcImport = nil
+        }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            let stillOpen = [self.welcomeWindow, self.settingsWindow].contains { $0 !== closing && $0?.isVisible == true }
+            let stillOpen = self.ownWindows.contains { $0 !== closing && $0?.isVisible == true }
             if !stillOpen && NSApp.isActive {
                 NSApp.deactivate()
             }

@@ -984,6 +984,13 @@ final class SafariProfiles {
         return CFPreferencesCopyAppValue("mineffect" as CFString, dock) as? String
     }
 
+    /// Whether an import from Arc can put things in the profile's lists (#87): Side Tabs is on in it, and its extension
+    /// copy is known (`key`), which the lists are kept by.
+    func isReady(_ profile: SafariProfile) -> Bool {
+        guard let key = profile.key else { return false }
+        return liveKeys.contains(key)
+    }
+
     /// The +: Safari's Settings at Profiles, where the user adds a profile. Side Tabs doesn't press
     /// Add Profile itself.
     func newProfile() {

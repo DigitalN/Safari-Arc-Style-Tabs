@@ -39,6 +39,18 @@ swiftc -o "$WORK/cleanup-checks" \
     SideTabs/ExtensionCopyCheck.swift
 "$WORK/cleanup-checks"
 
+# The import from Arc (#87): reading Arc's sidebar file (folders at any depth, split views, what's skipped, files it
+# doesn't recognise, a missing reference, a loop, a file caught mid-save), where each space and its Favorites land, the
+# backup of state.json, and the save. Every Arc file is made up (Tests/ArcImportChecks/files), and every store keeps
+# its state in a temporary folder.
+echo "== import from Arc"
+swiftc -o "$WORK/arc-import-checks" \
+    Tests/ArcImportChecks/main.swift SideTabs/ArcSidebar.swift SideTabs/ArcImport.swift SideTabs/TabStore.swift \
+    SideTabs/Models.swift SideTabs/TabBarMatcher.swift SideTabs/BookmarkTabs.swift Shared/Bridge.swift SideTabs/TabCleanup.swift \
+    SideTabs/FavoritesReveal.swift SideTabs/BookmarkLists.swift SideTabs/PinnedTree.swift SideTabs/ProfileKey.swift \
+    SideTabs/SwitchPreviewRules.swift SideTabs/CopySilence.swift SideTabs/ExtensionCopyCheck.swift
+"$WORK/arc-import-checks"
+
 echo "== click actions"
 swiftc -o "$WORK/click-checks" \
     Tests/ClickActionsChecks/main.swift SideTabs/ClickActions.swift SideTabs/AccessibilityQuery.swift Shared/Bridge.swift

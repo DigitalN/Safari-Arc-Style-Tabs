@@ -299,6 +299,8 @@ struct SettingsView: View {
     /// time it comes back to the front, so the recommendation goes away once the option is turned on
     /// in System Settings.
     @State private var minimizesIntoApplicationIcon = DockMinimizeOption.readMinimizesIntoApplicationIcon()
+    /// Whether Arc's sidebar file is there, for Import from Arc… (#87). Looked for at the same times.
+    @State private var arcFileExists = ArcFile.exists()
 
     var body: some View {
         @Bindable var settings = settings
@@ -379,6 +381,7 @@ struct SettingsView: View {
                     Button(update.title) { updater.checkNow() }
                         .disabled(!update.isButton)
                 }
+                ArcImportButton(fileExists: arcFileExists)
             }
 
             Section {
@@ -392,6 +395,7 @@ struct SettingsView: View {
         .fixedSize(horizontal: false, vertical: true)
         .background(WindowBecameKey {
             minimizesIntoApplicationIcon = DockMinimizeOption.readMinimizesIntoApplicationIcon()
+            arcFileExists = ArcFile.exists()
         })
     }
 }

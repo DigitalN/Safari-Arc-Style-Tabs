@@ -2959,6 +2959,24 @@ final class TabStore {
         var instances: [String]?
     }
 
+    // MARK: - Importing from Arc (#87)
+
+    /// Where state.json is, for the backup an import from Arc makes first (ArcImportModel).
+    var stateFileURL: URL { stateURL }
+
+    /// An import from Arc (ArcImport.swift): whatever `apply` adds to the lists goes in as one change, so the sidebar
+    /// updates once, and is saved at once through the usual save. Imported items are ordinary bookmarks and folders.
+    func importIntoLists(_ apply: (inout BookmarkLists) -> Void) {
+        var lists = bookmarkLists
+        apply(&lists)
+        guard lists != bookmarkLists else { return }
+        bookmarkLists = lists
+        log.notice("imported from Arc: \(lists.all.count) favorites and pinned items in all now")
+        saveWork?.cancel()
+        saveWork = nil
+        save()
+    }
+
     static var defaultStateURL: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         return base.appending(path: "Side Tabs", directoryHint: .isDirectory).appending(path: "state.json")
