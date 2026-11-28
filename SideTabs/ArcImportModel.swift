@@ -42,7 +42,8 @@ final class ArcImportModel {
     @ObservationIgnored private var stopped = false
     /// Gives up waiting for a new profile's copy to report after its window opened, and moves on to the next.
     @ObservationIgnored private var openingTimeout: DispatchWorkItem?
-    /// Whether a window has been opened in a new profile since the import window was last brought back.
+    /// Whether a window has been opened (in a new profile, or by "Open a Window") since the import window was last
+    /// brought back.
     @ObservationIgnored private var openedSinceBroughtBack = false
     @ObservationIgnored private let log = Logger(subsystem: SideTabsBridge.appBundleIdentifier, category: "arc-import")
 
@@ -127,7 +128,8 @@ final class ArcImportModel {
     private func profileFacts() -> [ArcImportProfile] {
         profiles.ordered.map { profile in
             ArcImportProfile(id: profile.id, name: profile.name, isDefault: profile.isDefault, key: profile.key,
-                             isLive: profiles.hasLiveCopy(profile), isKnownOff: profiles.isKnownOff(profile))
+                             isLive: profiles.hasLiveCopy(profile), isKnownOff: profiles.isKnownOff(profile),
+                             isQuietInBackground: profiles.isQuietInBackground(profile))
         }
     }
 
@@ -153,10 +155,12 @@ final class ArcImportModel {
         change { $0.pick(pick, for: space) }
     }
 
-    /// Opens a window of a profile that isn't ready, from File → New Window, so its copy can be matched.
+    /// "Open a Window": a window of a profile that isn't ready, from File → New Window, so its copy can be matched.
+    /// Through the same queue as the create flow's windows, so it never opens two at once, and the import window comes
+    /// back in front afterwards.
     func openWindow(of profile: ArcImportProfile) {
-        guard let safariProfile = profiles.profiles.first(where: { $0.id == profile.id }) else { return }
-        profiles.openNewWindow(in: safariProfile) { _ in }
+        change { $0.requestWindow(profile.id) }
+        driveWindows()
     }
 
     /// Takes the user to where they turn Side Tabs on in the profile, as the sidebar's row does.
@@ -188,11 +192,17 @@ final class ArcImportModel {
         profiles.newProfile()
     }
 
-    /// Stops waiting: the spaces still waiting go to Don't import, and no more windows open.
+    /// Stops waiting: the spaces still waiting go to Don't import, and no more windows open. If a window was opened,
+    /// the import window comes back in front of Safari.
     func stopWaiting() {
         guard let sidebar else { return }
         cancelTimeout()
-        change { _ = $0.stopWaiting(sidebar) }
+        var wasOpening: UUID?
+        change { wasOpening = $0.stopWaiting(sidebar) }
+        if wasOpening != nil || openedSinceBroughtBack {
+            openedSinceBroughtBack = false
+            bringForward()
+        }
     }
 
     /// Opens the next new profile's window, or moves on once the one being opened is ready.
@@ -245,7 +255,7 @@ final class ArcImportModel {
     private func afterOpening() {
         driveWindows()
         guard flow.opening == nil else { return }
-        if openedSinceBroughtBack, flow.createAnswer == .creating {
+        if openedSinceBroughtBack {
             openedSinceBroughtBack = false
             bringForward()
         }

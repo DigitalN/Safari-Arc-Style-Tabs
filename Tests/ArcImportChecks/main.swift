@@ -365,26 +365,80 @@ do {
 // MARK: - Speed
 
 do {
-    // 5,000 items into lists already holding 300: the ids in use are gathered once, not once per item (#87 review).
-    var lists = BookmarkLists()
-    let existing = (0..<300).map { PinnedNode.bookmark(Bookmark(title: "Mine \($0)", url: "https://example.com/\($0)")) }
-    lists.append(pinned: [(personalKey, existing)], favorites: [])
-    let links = (0..<4_500).map { ArcSidebar.Node.link(ArcSidebar.Link(title: "Item \($0)", url: "https://example.com/i/\($0)")) }
-    let folders = (0..<50).map { folder in
-        ArcSidebar.Node.folder(name: "Folder \(folder)", children: (0..<10).map { .link(ArcSidebar.Link(title: "In \($0)", url: "https://example.com/f/\(folder)/\($0)")) })
+    // Pinned items into lists already holding 300: the ids in use are gathered once, not once per item (#87 review), so
+    // the time grows with what comes in, not with its square. Timed as the best of three at two sizes, with a generous
+    // bound, so a busy Mac doesn't fail it.
+    func placing(_ count: Int) -> (milliseconds: Double, outcome: ArcImport.Outcome, total: Int) {
+        var best = Double.infinity
+        var result = (ArcImport.Outcome(), 0)
+        for _ in 0..<3 {
+            var lists = BookmarkLists()
+            let existing = (0..<300).map { PinnedNode.bookmark(Bookmark(title: "Mine \($0)", url: "https://example.com/\($0)")) }
+            lists.append(pinned: [(personalKey, existing)], favorites: [])
+            let links = (0..<(count - count / 10)).map { ArcSidebar.Node.link(ArcSidebar.Link(title: "Item \($0)", url: "https://example.com/i/\($0)")) }
+            let folders = (0..<(count / 100)).map { folder in
+                ArcSidebar.Node.folder(name: "Folder \(folder)", children: (0..<10).map { .link(ArcSidebar.Link(title: "In \($0)", url: "https://example.com/f/\(folder)/\($0)")) })
+            }
+            let big = ArcSidebar(
+                spaces: [ArcSidebar.Space(id: "big", name: "Big", profile: .defaultProfile, pinned: links + folders, skipped: [], unpinnedCount: 0)],
+                favorites: [.defaultProfile: (0..<(count / 50)).map { ArcSidebar.Link(title: "Fav \($0)", url: "https://example.com/v/\($0)") }],
+                skippedFavorites: [:]
+            )
+            let start = Date()
+            let outcome = ArcImport.apply(big, picks: ["big": personalKey], to: &lists)
+            best = min(best, Date().timeIntervalSince(start) * 1000)
+            result = (outcome, lists.items(in: .pinned(personalKey)).count)
+        }
+        return (best, result.0, result.1)
     }
-    let big = ArcSidebar(
-        spaces: [ArcSidebar.Space(id: "big", name: "Big", profile: .defaultProfile, pinned: links + folders, skipped: [], unpinnedCount: 0)],
-        favorites: [.defaultProfile: (0..<100).map { ArcSidebar.Link(title: "Fav \($0)", url: "https://example.com/v/\($0)") }],
-        skippedFavorites: [:]
-    )
-    let start = Date()
-    let outcome = ArcImport.apply(big, picks: ["big": personalKey], to: &lists)
-    let elapsed = Date().timeIntervalSince(start) * 1000
-    check(outcome.pinnedItems == 5_000 && outcome.favorites == 100 && lists.items(in: .pinned(personalKey)).count == 5_300,
-          "every item went in: \(outcome)")
-    check(elapsed < 16, "5,000 items into 300 take \(Int(elapsed)) ms, not under 16")
-    print("placing 5,000 pinned items and 100 favorites into 300 took \(String(format: "%.1f", elapsed)) ms")
+    let small = placing(1_000)
+    let large = placing(5_000)
+    check(large.outcome.pinnedItems == 5_000 && large.outcome.favorites == 100 && large.total == 5_300, "every item went in: \(large.outcome)")
+    check(large.milliseconds < 100, "5,000 items into 300 take \(Int(large.milliseconds)) ms (unoptimised), far over the few ms expected")
+    // Five times the items: about five times as long. Once per item per item would be about 25 times.
+    let ratio = large.milliseconds / max(small.milliseconds, 0.05)
+    check(ratio < 15, "five times the items took \(String(format: "%.1f", ratio)) times as long: the time grows faster than what comes in")
+    print("placing 1,000 / 5,000 pinned items into 300 took \(String(format: "%.1f", small.milliseconds)) / \(String(format: "%.1f", large.milliseconds)) ms")
+}
+
+// MARK: - Windows opened without a switch (NewWindowExemption)
+
+do {
+    let profile = UUID(), other = UUID()
+    let now = Date()
+
+    // Asked for: the first window seen of that profile is exempt, whether it's seen coming to the front or appearing.
+    var exemption = NewWindowExemption()
+    exemption.expect(profile, at: now)
+    check(!exemption.claims(number: 7, profile: other, at: now), "another profile's window isn't exempt")
+    check(exemption.claims(number: 8, profile: profile, at: now.addingTimeInterval(0.6)), "the profile's new window is")
+    check(exemption.claims(number: 8, profile: profile, at: now.addingTimeInterval(1)), "and stays so, seen again (appearing, then in front)")
+    check(!exemption.claims(number: 9, profile: profile, at: now.addingTimeInterval(1)),
+          "by window: another window of the same profile (the user's click, the Dock icon's window) counts as usual")
+    check(exemption.isExempt(8) && !exemption.isExempt(9) && !exemption.isExempt(nil), "only window 8")
+
+    // The opened-behind sweep asks the same question as the window appears.
+    var behind = NewWindowExemption()
+    behind.expect(profile, at: now)
+    check(behind.claims(number: 12, profile: profile, at: now.addingTimeInterval(0.7)), "a new window appearing behind isn't swept")
+
+    // A window that never shows, or a press that failed: nothing is held for it.
+    var late = NewWindowExemption()
+    late.expect(profile, at: now)
+    check(!late.claims(number: 3, profile: profile, at: now.addingTimeInterval(NewWindowExemption.pendingFor + 1)),
+          "after a few seconds, a window of the profile counts as usual")
+    var failed = NewWindowExemption()
+    failed.expect(profile, at: now)
+    failed.failed(profile)
+    check(!failed.claims(number: 3, profile: profile, at: now) && failed.isEmpty, "a failed press holds nothing")
+
+    // When the import window closes: the front window is looked at again if it was exempt.
+    var ending = exemption
+    check(ending.end(front: 8) && ending.isEmpty, "an exempt window in front: looked at again, its profile becoming current")
+    var notFront = exemption
+    check(!notFront.end(front: 9) && notFront.isEmpty, "another window in front: nothing to do")
+    var nothing = NewWindowExemption()
+    check(!nothing.end(front: nil), "no window in front")
 }
 
 // MARK: - The window's rules (ArcImportFlow)
@@ -524,6 +578,100 @@ do {
     check(!declined.asksToCreate(sidebar) && declined.choice(for: work) == .skip, "No leaves them on Don't import")
     declined.update(profiles: [homeProfile, newWork], sidebar: sidebar)
     check(declined.toOpen.isEmpty, "and opens no windows")
+}
+
+do {
+    // A copy already quiet when the window opens, with Safari in the background: ready, not "off".
+    let quiet = ArcImportProfile(id: UUID(), name: "Work", isDefault: false, key: workKey, isLive: false, isKnownOff: false,
+                                 isQuietInBackground: true)
+    // One that went quiet with Safari in front: off.
+    let quietInFront = ArcImportProfile(id: UUID(), name: "Other", isDefault: false, key: ProfileKey(rawValue: "99999999-0000-0000-0000-000000000000"),
+                                        isLive: false, isKnownOff: false)
+    var flow = ArcImportFlow()
+    flow.update(profiles: [quiet, quietInFront], sidebar: sidebar)
+    check(flow.isReady(quiet) && flow.notReady(quiet) == nil, "a copy quiet only because Safari is in the background is ready")
+    check(flow.choice(for: work) == .profile(quiet), "and its namesake space starts on it")
+    check(!flow.isReady(quietInFront) && flow.notReady(quietInFront) == .off, "a copy quiet with Safari in front is off")
+    var foundOff = quiet
+    foundOff.isKnownOff = true
+    flow.update(profiles: [foundOff, quietInFront], sidebar: sidebar)
+    check(!flow.isReady(foundOff), "quiet in the background, but found off since: not ready")
+
+    // Blank names told apart.
+    let blankA = ArcImportProfile(id: UUID(), name: "", isDefault: false, key: nil, isLive: false, isKnownOff: false)
+    let blankB = ArcImportProfile(id: UUID(), name: "  ", isDefault: false, key: nil, isLive: false, isKnownOff: false)
+    let blankDefault = ArcImportProfile(id: UUID(), name: "", isDefault: true, key: .defaultProfile, isLive: true, isKnownOff: false)
+    var names = ArcImportFlow()
+    names.update(profiles: [blankDefault, blankA, quiet, blankB], sidebar: nil)
+    check([blankDefault, blankA, quiet, blankB].map(names.label) == ["Default profile", "Unnamed profile", "Work", "Unnamed profile 2"],
+          "\([blankDefault, blankA, quiet, blankB].map(names.label))")
+}
+
+do {
+    // A space with nothing to bring in, picked for a profile that went off, doesn't hold Import back.
+    let emptyWork = changedItem("pin-work") { $0["childrenIds"] = [] }
+    guard case .success(let withEmpty) = parse(emptyWork) else { fatalError("the changed file reads") }
+    let homeProfile = ArcImportProfile(id: UUID(), name: "Home", isDefault: true, key: .defaultProfile, isLive: true, isKnownOff: false)
+    let workProfile = ArcImportProfile(id: UUID(), name: "Work", isDefault: false, key: workKey, isLive: true, isKnownOff: false)
+    let sideProfile = ArcImportProfile(id: UUID(), name: "Side Project", isDefault: false, key: ProfileKey(rawValue: "88888888-0000-0000-0000-000000000000"),
+                                       isLive: true, isKnownOff: false)
+    var flow = ArcImportFlow()
+    flow.update(profiles: [homeProfile, workProfile, sideProfile], sidebar: withEmpty)
+    // Work and Side Project share Arc's Profile 1, whose Favorites (Calendar) make Work bring something. Without them,
+    // Work brings nothing.
+    var noFavorites = withEmpty
+    noFavorites.favorites[ArcSidebar.ArcProfile(rawValue: "custom:Profile 1")] = []
+    var workOff = workProfile
+    workOff.isLive = false
+    workOff.isKnownOff = true
+    flow.update(profiles: [homeProfile, workOff, sideProfile], sidebar: noFavorites)
+    check(flow.choice(for: noFavorites.spaces[1]) == .notReady(workOff), "the empty space's profile is shown as not ready")
+    check(flow.canImport(noFavorites), "but an empty space with no Favorites to bring doesn't hold Import back")
+    check(!flow.canImport(withEmpty), "one whose Arc profile has Favorites does")
+}
+
+do {
+    // "Open a Window": one window at a time, whoever asks.
+    let homeProfile = ArcImportProfile(id: UUID(), name: "Home", isDefault: true, key: .defaultProfile, isLive: true, isKnownOff: false)
+    let unmatched = ArcImportProfile(id: UUID(), name: "Work", isDefault: false, key: nil, isLive: false, isKnownOff: false)
+    var flow = ArcImportFlow()
+    flow.update(profiles: [homeProfile, unmatched], sidebar: sidebar)
+    check(flow.requestWindow(unmatched.id) && !flow.requestWindow(unmatched.id), "a second click while it waits adds nothing")
+    check(!flow.requestWindow(homeProfile.id), "a ready profile needs no window")
+    check(flow.nextToOpen() == unmatched.id, "asked-for windows open without the create flow")
+    check(!flow.requestWindow(unmatched.id), "nor while it's being opened")
+    check(flow.windowOpened(unmatched.id, true) && flow.finishOpening(unmatched.id) && flow.nextToOpen() == nil, "and just the one")
+
+    // Racing the create flow's own window for the same profile.
+    var racing = ArcImportFlow()
+    racing.update(profiles: [homeProfile], sidebar: sidebar)
+    racing.createProfiles(sidebar)
+    racing.update(profiles: [homeProfile, unmatched], sidebar: sidebar)
+    check(racing.toOpen == [unmatched.id] && !racing.requestWindow(unmatched.id), "a profile the create flow will open isn't asked for twice")
+    _ = racing.nextToOpen()
+    check(!racing.requestWindow(unmatched.id) && racing.nextToOpen() == nil, "nor while the create flow opens it")
+    _ = racing.stopWaiting(sidebar)
+    check(racing.requested.isEmpty && racing.toOpen.isEmpty, "Stop Waiting drops asked-for windows too")
+}
+
+do {
+    // Today's count counts the tabs inside a skipped item, not the item.
+    let todayWithFolder = changedContainer { container in
+        var items = container["items"] as! [Any]
+        let unpin = items.firstIndex { ($0 as? String) == "unpin-home" }! + 1
+        var today = items[unpin] as! [String: Any]
+        today["childrenIds"] = ["t-today1", "t-today2", "today-easel"]
+        items[unpin] = today
+        items += ["today-easel", ["id": "today-easel", "title": "Board", "data": ["easel": [:]], "childrenIds": ["today-a", "today-b"]],
+                  "today-a", ["id": "today-a", "title": NSNull(), "data": ["tab": ["savedURL": "https://a.example.com/", "savedTitle": "A"]]],
+                  "today-b", ["id": "today-b", "title": NSNull(), "data": ["tab": ["savedURL": "https://b.example.com/", "savedTitle": "B"]]]]
+        container["items"] = items
+    }
+    if case .success(let read) = parse(todayWithFolder) {
+        check(read.spaces[0].unpinnedCount == 4, "two tabs, and an easel holding two: 4 unpinned tabs (\(read.spaces[0].unpinnedCount))")
+    } else {
+        check(false, "the changed file reads")
+    }
 }
 
 // MARK: - Into the store, and state.json

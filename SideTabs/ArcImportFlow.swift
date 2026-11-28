@@ -16,8 +16,11 @@ nonisolated struct ArcImportProfile: Equatable, Sendable, Identifiable {
     var isLive: Bool
     /// Whether Side Tabs was found off in it the last time its window was in front.
     var isKnownOff: Bool
+    /// Whether its copy went quiet while Safari was in the background, where Safari can hold its timers back: quiet,
+    /// not off.
+    var isQuietInBackground = false
 
-    /// Its name in the window (`ArcImport.profileLabel`).
+    /// Its name in the window (`ArcImport.profileLabel`). `ArcImportFlow.label` tells blank-named ones apart.
     var label: String { ArcImport.profileLabel(name: name, isDefault: isDefault) }
 }
 
@@ -40,7 +43,7 @@ nonisolated struct ArcImportFlow: Equatable, Sendable {
 
     /// Why a profile can't be picked.
     enum NotReady: Equatable, Sendable {
-        /// Its copy is known, but Side Tabs is off in it (or hasn't been heard from in it since the window opened).
+        /// Its copy is known, but Side Tabs is off in it: found off, or gone quiet with Safari in front.
         case off
         /// No window of it has been matched to an extension copy yet.
         case unmatched
@@ -74,6 +77,8 @@ nonisolated struct ArcImportFlow: Equatable, Sendable {
     private(set) var windowsOpened: Set<UUID> = []
     /// New profiles waiting for a window, in order.
     private(set) var toOpen: [UUID] = []
+    /// Profiles the user asked for a window of ("Open a Window"), in order. They come before `toOpen`.
+    private(set) var requested: [UUID] = []
     /// How many times opening a window failed, by profile. One that failed `openAttempts` times isn't tried again.
     private(set) var failedOpens: [UUID: Int] = [:]
 
@@ -111,12 +116,22 @@ nonisolated struct ArcImportFlow: Equatable, Sendable {
         profiles.first { $0.id == id }
     }
 
-    /// Whether the profile can be picked: its copy is known, and Side Tabs is on in it, or has been since the window
-    /// opened and hasn't been found off since.
+    /// Whether the profile can be picked: its copy is known, and Side Tabs is on in it, or was when last heard from
+    /// (live since the window opened, or gone quiet only with Safari in the background) and hasn't been found off.
     func isReady(_ profile: ArcImportProfile) -> Bool {
         guard profile.key != nil else { return false }
         if profile.isLive { return true }
-        return everReady.contains(profile.id) && !profile.isKnownOff
+        return (everReady.contains(profile.id) || profile.isQuietInBackground) && !profile.isKnownOff
+    }
+
+    /// The profile's name in the window: its own, "Default profile" for a default one with a blank name, and
+    /// "Unnamed profile", "Unnamed profile 2"… for the others with blank names, in the order they're listed.
+    func label(_ profile: ArcImportProfile) -> String {
+        let label = profile.label
+        guard !profile.isDefault, label != profile.name else { return label }
+        let blank = profiles.filter { !$0.isDefault && $0.label != $0.name }
+        guard let index = blank.firstIndex(where: { $0.id == profile.id }), index > 0 else { return label }
+        return "\(label) \(index + 1)"
     }
 
     func notReady(_ profile: ArcImportProfile) -> NotReady? {
@@ -174,12 +189,13 @@ nonisolated struct ArcImportFlow: Equatable, Sendable {
     }
 
     /// Import is on when something would come in, and no space is waiting for a profile or picked for one that isn't
-    /// ready.
+    /// ready. A space with nothing to bring in, whose Arc profile has no Favorites either, holds nothing back.
     func canImport(_ sidebar: ArcSidebar) -> Bool {
         let waiting = sidebar.spaces.contains { space in
+            guard Self.bringsSomething(space, sidebar) else { return false }
             switch choice(for: space) {
-            case .awaiting, .notReady: true
-            case .skip, .profile: false
+            case .awaiting, .notReady: return true
+            case .skip, .profile: return false
             }
         }
         return !waiting && !preview(sidebar).isEmpty
@@ -192,9 +208,13 @@ nonisolated struct ArcImportFlow: Equatable, Sendable {
     func spacesWithoutProfile(_ sidebar: ArcSidebar) -> [ArcSidebar.Space] {
         let names = profiles.map { ($0.id, $0.name) }
         return sidebar.spaces.filter { space in
-            let hasSomething = !space.isEmpty || !(sidebar.favorites[space.profile] ?? []).isEmpty
-            return hasSomething && picks[space.id] == nil && !ArcImport.hasNamesake(space.name, among: names)
+            Self.bringsSomething(space, sidebar) && picks[space.id] == nil && !ArcImport.hasNamesake(space.name, among: names)
         }
+    }
+
+    /// Whether importing the space could bring anything in: its pinned section, or its Arc profile's Favorites.
+    static func bringsSomething(_ space: ArcSidebar.Space, _ sidebar: ArcSidebar) -> Bool {
+        !space.isEmpty || !(sidebar.favorites[space.profile] ?? []).isEmpty
     }
 
     func asksToCreate(_ sidebar: ArcSidebar) -> Bool {
@@ -228,6 +248,7 @@ nonisolated struct ArcImportFlow: Equatable, Sendable {
         awaiting = []
         createAnswer = .declined
         toOpen = []
+        requested = []
         let wasOpening = opening
         opening = nil
         return wasOpening
@@ -236,6 +257,7 @@ nonisolated struct ArcImportFlow: Equatable, Sendable {
     /// The window has closed: nothing more opens.
     mutating func stop() {
         toOpen = []
+        requested = []
         opening = nil
     }
 
@@ -245,10 +267,28 @@ nonisolated struct ArcImportFlow: Equatable, Sendable {
 
     // MARK: - Windows for new profiles
 
-    /// The next new profile to open a window in, now marked as being opened. Nil while one is being opened, or when
-    /// there's none.
+    /// "Open a Window" for a profile that isn't ready. Says whether it was queued: not when a window of it is being
+    /// opened or already waits to be, so repeated clicks, or one racing the create flow's own window, open one window.
+    @discardableResult
+    mutating func requestWindow(_ id: UUID) -> Bool {
+        guard opening != id, !requested.contains(id), !toOpen.contains(id), let profile = profile(id), !isReady(profile) else {
+            return false
+        }
+        requested.append(id)
+        return true
+    }
+
+    /// The next profile to open a window in, now marked as being opened: one the user asked for, else a new one while
+    /// "Create Safari profiles" waits. Nil while one is being opened, or when there's none.
     mutating func nextToOpen() -> UUID? {
-        guard createAnswer == .creating, opening == nil else { return nil }
+        guard opening == nil else { return nil }
+        while let id = requested.first {
+            requested.removeFirst()
+            guard let profile = profile(id), !isReady(profile) else { continue }
+            opening = id
+            return id
+        }
+        guard createAnswer == .creating else { return nil }
         while let id = toOpen.first {
             toOpen.removeFirst()
             guard let profile = profile(id), !isReady(profile) else { continue }
@@ -286,5 +326,5 @@ nonisolated struct ArcImportFlow: Equatable, Sendable {
     }
 
     /// Whether there's nothing left to open.
-    var isDoneOpening: Bool { opening == nil && toOpen.isEmpty }
+    var isDoneOpening: Bool { opening == nil && toOpen.isEmpty && requested.isEmpty }
 }

@@ -151,7 +151,7 @@ struct ArcImportWindow: View {
                 if !notReady.isEmpty {
                     Section {
                         ForEach(notReady) { profile in
-                            NotReadyRow(model: model, profile: profile, reason: flow.notReady(profile))
+                            NotReadyRow(model: model, profile: profile, label: flow.label(profile), reason: flow.notReady(profile))
                         }
                     } header: {
                         Text("Not ready yet")
@@ -254,12 +254,12 @@ private struct SpaceRow: View {
         var text = parts.joined(separator: ", ")
         switch choice {
         case .notReady(let profile):
-            text += ". “\(profile.label)” isn't ready, so Import waits."
+            text += ". “\(flow.label(profile))” isn't ready, so Import waits."
         case .awaiting:
             text += ". Waiting for its profile."
         case .skip:
             if flow.picks[space.id] == nil, let namesake = flow.namesake(of: space), !flow.isReady(namesake) {
-                text += ". “\(namesake.label)” isn't ready yet."
+                text += ". “\(flow.label(namesake))” isn't ready yet."
             }
         case .profile:
             break
@@ -284,7 +284,7 @@ private struct ProfileMenu: View {
                 Button {
                     model.pick(.profile(profile.id), for: space)
                 } label: {
-                    Text(ready ? profile.label : "\(profile.label) (not ready)")
+                    Text(ready ? flow.label(profile) : "\(flow.label(profile)) (not ready)")
                 }
                 .disabled(!ready)
             }
@@ -297,8 +297,8 @@ private struct ProfileMenu: View {
     private var label: String {
         switch choice {
         case .skip: "Don't import"
-        case .profile(let profile): profile.label
-        case .notReady(let profile): "\(profile.label) (not ready)"
+        case .profile(let profile): flow.label(profile)
+        case .notReady(let profile): "\(flow.label(profile)) (not ready)"
         case .awaiting: "Waiting…"
         }
     }
@@ -308,6 +308,7 @@ private struct ProfileMenu: View {
 private struct NotReadyRow: View {
     let model: ArcImportModel
     let profile: ArcImportProfile
+    let label: String
     let reason: ArcImportFlow.NotReady?
 
     var body: some View {
@@ -321,7 +322,7 @@ private struct NotReadyRow: View {
                     .help("Opens this profile's extensions in Safari Settings")
             }
         } label: {
-            Text(profile.label)
+            Text(label)
             switch reason {
             case .off?:
                 Text("Side Tabs is off in this profile.")

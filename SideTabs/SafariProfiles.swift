@@ -1061,11 +1061,11 @@ final class SafariProfiles {
     /// Opens a new window in the profile from File → New Window, without switching to it: no highlight or preview in
     /// the sidebar, and with "Minimize other profiles' windows" on, it isn't a change of profile and sweeps nothing.
     /// The window comes in front, so the profile's copy can be matched to it. `then` runs on the main thread with
-    /// whether it opened. Says whether it started.
+    /// whether File → New Window was pressed; nothing waits for the window itself. Says whether it started.
     @discardableResult
     func openNewWindow(in profile: SafariProfile, then: @escaping (Bool) -> Void) -> Bool {
         guard let app = application, let position = profiles.firstIndex(where: { $0.id == profile.id }) else { return false }
-        minimizing.passThrough(profile.id)
+        minimizing.expectExemptWindow(in: profile.id)
         let request = ProfileSwitcher.Request(
             application: app.element,
             processIdentifier: app.pid,
@@ -1075,17 +1075,28 @@ final class SafariProfiles {
             resolve: makeResolver()
         )
         log.notice("opening a new window in profile \(position) without switching to it")
-        switcher.openNewWindow(request) { opened in
+        let id = profile.id
+        switcher.openNewWindow(request) { [weak self] pressed in
             DispatchQueue.main.async {
-                MainActor.assumeIsolated { then(opened) }
+                MainActor.assumeIsolated {
+                    if !pressed { self?.minimizing.exemptWindowFailed(in: id) }
+                    then(pressed)
+                }
             }
         }
         return true
     }
 
-    /// The profiles `openNewWindow` opened windows in count as changes of profile again. When the import window closes.
+    /// The windows `openNewWindow` opened count as usual again. When the import window closes.
     func endPassingThrough() {
-        minimizing.endPassingThrough()
+        minimizing.endExemption()
+    }
+
+    /// Whether the profile's extension copy is known (`key`), isn't live, and went quiet while Safari was in the
+    /// background, where Safari can hold its timers back: quiet, but not known to be off.
+    func isQuietInBackground(_ profile: SafariProfile) -> Bool {
+        guard let key = profile.key, !hasLiveCopy(profile) else { return false }
+        return store.hasCopyQuietInBackground(profile: key.isDefault ? nil : key.rawValue)
     }
 
     /// The +: Safari's Settings at Profiles, where the user adds a profile. Side Tabs doesn't press

@@ -971,6 +971,13 @@ final class TabStore {
         liveInstances.contains { copies[$0]?.profile == profile }
     }
 
+    /// Whether a copy for `profile` (as `hasLiveCopy(profile:)` takes it) went quiet while Safari was in the background,
+    /// where Safari can hold its timers back, and hasn't spoken since: quiet, not known to be off. For the import from
+    /// Arc (#87). Changes along with `liveInstances`.
+    func hasCopyQuietInBackground(profile: String?) -> Bool {
+        copies.contains { $0.value.profile == profile && $0.value.quietInBackground && !liveInstances.contains($0.key) }
+    }
+
     /// The snapshots of the live copies: the windows the sidebar can show, the tabs cleanup can close and the
     /// windows it reopens tabs in. A quiet copy's snapshot stays in `snapshots`, but isn't here.
     var liveSnapshots: [String: Snapshot] {
