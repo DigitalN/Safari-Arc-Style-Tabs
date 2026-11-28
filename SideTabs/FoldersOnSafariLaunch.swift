@@ -60,14 +60,21 @@ final class FoldersOnSafariLaunch {
     /// Where the launch date Side Tabs last saw is kept: in the app's defaults, beside the setting.
     struct LaunchMemory {
         var load: () -> Date?
-        var save: (Date) -> Void
+        /// Saves a date, or with nil forgets the one saved.
+        var save: (Date?) -> Void
 
         static let key = "safariLaunchSeen"
 
         static var standard: LaunchMemory {
             LaunchMemory(
                 load: { UserDefaults.standard.object(forKey: key) as? Date },
-                save: { UserDefaults.standard.set($0, forKey: key) }
+                save: { date in
+                    if let date {
+                        UserDefaults.standard.set(date, forKey: key)
+                    } else {
+                        UserDefaults.standard.removeObject(forKey: key)
+                    }
+                }
             )
         }
     }
@@ -105,10 +112,25 @@ final class FoldersOnSafariLaunch {
     /// Safari is running since `launchedAt`: Side Tabs saw it launch (`sawItLaunch`), or found it running when it
     /// started. Any launch that isn't the one last seen is saved, whether it closes the folders or not and whether the
     /// setting is on or not, so turning the setting on later doesn't count a launch from before, and the next launch
-    /// can be told apart. A launch seen happening without a date is one all the same, saved as now.
+    /// can be told apart.
+    ///
+    /// A launch seen happening without a date is one all the same, but there's no date to keep for it, and any other
+    /// would be wrong: a later start that read this Safari's real launch date would take it for a new launch. So the
+    /// date saved is forgotten, and the next start that finds Safari running saves the real one without closing
+    /// anything.
     func safariIsRunning(launchedAt: Date?, sawItLaunch: Bool) {
-        guard let launch = launchedAt ?? (sawItLaunch ? Date() : nil) else {
-            log.notice("found Safari running with no launch date; folders left as they are")
+        guard let launch = launchedAt else {
+            guard sawItLaunch else {
+                log.notice("found Safari running with no launch date; folders left as they are")
+                return
+            }
+            if isOn() {
+                let closed = store.closeEveryPinnedFolder()
+                log.notice("Safari launched with no launch date; closed \(closed) open folder(s) in Pinned, saved date forgotten")
+            } else {
+                log.notice("Safari launched with no launch date; Close folders when Safari opens is off, saved date forgotten")
+            }
+            memory.save(nil)
             return
         }
         let lastSeen = memory.load()

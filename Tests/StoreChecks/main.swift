@@ -4360,11 +4360,20 @@ do {
     check(store.folder(outer)?.isOpen == false && seen == third, "starting Side Tabs after Safari launched since closes them")
     check(store.closeEveryPinnedFolder() == 0, "with every folder closed there's nothing to close")
 
-    // A launch seen happening with no date is one all the same, saved as now.
+    // A launch seen happening with no date is one all the same, but no date is kept for it: a later start that reads
+    // that Safari's real date saves it without closing anything.
     store.setFolderOpen(outer, true)
-    let beforeNow = Date()
     watcher.safariIsRunning(launchedAt: nil, sawItLaunch: true)
-    check(store.folder(outer)?.isOpen == false && (seen.map { $0 >= beforeNow } ?? false), "a launch seen happening with no date closes them, and now is saved")
+    check(store.folder(outer)?.isOpen == false && seen == nil, "a launch seen happening with no date closes them, and the saved date is forgotten")
+    store.setFolderOpen(outer, true)
+    let realDate = third.addingTimeInterval(300)
+    FoldersOnSafariLaunch(store: store, isOn: { isOn }, memory: memory).safariIsRunning(launchedAt: realDate, sawItLaunch: false)
+    check(store.folder(outer)?.isOpen == true && seen == realDate, "then a start finding that Safari running saves its real date and leaves the folders")
+    isOn = false
+    store.setFolderOpen(outer, true)
+    watcher.safariIsRunning(launchedAt: nil, sawItLaunch: true)
+    check(store.folder(outer)?.isOpen == true && seen == nil, "with the setting off, a dateless launch closes nothing, and still forgets the date")
+    isOn = true
 
     // Nothing saved yet, Safari found running (as after an update through Check for Updates): not a launch, but its
     // date is saved, so the next launch counts even if Side Tabs only finds Safari running then.
