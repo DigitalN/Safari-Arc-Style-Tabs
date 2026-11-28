@@ -44,6 +44,9 @@ final class DockController {
     /// When the overlay reads Safari's bars again (SidebarOverlay.swift), and whether a read it asked for is out.
     private var overlayBars = OverlayBars()
     private var overlayBarsReading = false
+    /// The toolbar button or its shortcut just turned the sidebar on (#91), with Safari in front or not: the next
+    /// layout, whatever it is, is the press's (`sidebarTurnedOnByPress`).
+    private var pressTurnedOn: Bool?
 
     /// Width + gap the last layout used, to keep Safari flush when the width changes.
     private var appliedInset: Double?
@@ -212,9 +215,19 @@ final class DockController {
 
     // MARK: - Layout
 
+    /// The toolbar button, its shortcut or the menu bar item is turning the sidebar on (#91). Once the layout is in
+    /// place, an overlay slides out, as a press does while the sidebar is on (`OverlayReveal.revealsAfterTurningOn`).
+    /// Call before turning the setting on: the layout follows it.
+    func sidebarTurnedOnByPress() {
+        pressTurnedOn = tracker.isSafariFrontmost
+    }
+
     /// `dragging`: for a move or resize of Safari's window while the user drags it (`PanelOrderingRule`).
     func update(makeRoom: Bool, dragging: Bool = false) {
         store.safariIsFrontmost = tracker.isSafariFrontmost
+        // Only this layout is the press's: one that hides the sidebar or docks it ends it, so it can't slide out later.
+        let pressedWithSafariInFront = settings.sidebarVisible ? pressTurnedOn : nil
+        pressTurnedOn = nil
 
         let hideReason: String?
         if !settings.sidebarVisible {
@@ -253,7 +266,7 @@ final class DockController {
         switch SidebarPlacement.choose(fullScreen: tracker.isFullScreen(window), hidesAutomatically: settings.hidesAutomatically) {
         case .overlay(.fullScreen):
             let layout = fullScreenLayout(on: screen(containing: axFrame), window: window)
-            showOverlay(.fullScreen, layout: layout)
+            showOverlay(.fullScreen, layout: layout, pressedWithSafariInFront: pressedWithSafariInFront)
             note("full screen overlay: panel at \(layout.panel)")
             return
         case .overlay(.window):
@@ -263,7 +276,7 @@ final class DockController {
                 appliedInset = nil
             }
             let layout = windowLayout(for: axFrame, window: window)
-            showOverlay(.window, layout: layout)
+            showOverlay(.window, layout: layout, pressedWithSafariInFront: pressedWithSafariInFront)
             note("hidden until pointed at: Safari at \(axFrame.integral), panel at \(layout.panel)")
             return
         case .docked:
@@ -511,7 +524,10 @@ final class DockController {
     /// over the page when the pointer reaches the left edge of the screen (or the Side Tabs
     /// toolbar button / shortcut is used). When the sidebar hides automatically, a normal window
     /// gets the same, from the window's left edge.
-    private func showOverlay(_ place: OverlayPlace, layout: OverlayLayout) {
+    ///
+    /// `pressedWithSafariInFront`: this is the first layout after the toolbar button or its shortcut turned the
+    /// sidebar on (#91), and whether Safari was in front for the press. Nil for any other layout.
+    private func showOverlay(_ place: OverlayPlace, layout: OverlayLayout, pressedWithSafariInFront: Bool? = nil) {
         if case .overlay(let previous) = mode, previous != place {
             // Safari went into or out of full screen with the setting on: what was out belonged to
             // the other place.
@@ -532,10 +548,16 @@ final class DockController {
         if overlayReveal.isRevealed && !panel.isVisible {
             panel.orderFrontRegardless()
         }
+        let safariInFront = tracker.isSafariFrontmost
+        // The press that turned the sidebar on brings it out now that it has its place, kept out the way a press
+        // keeps it while the sidebar is on (`OverlayReveal.toggle`).
+        if let pressedWithSafariInFront, !overlayReveal.isRevealed,
+           OverlayReveal.revealsAfterTurningOn(pressedWithSafariInFront: pressedWithSafariInFront, place: place, safariInFront: safariInFront) {
+            perform(overlayReveal.toggle(), because: "toolbar button or shortcut turned the sidebar on")
+        }
         // The overlay may have just started, or the strip moved, with the pointer already on it; or the
         // panel moved out from under it; or another app came to the front. Only when the layout is done,
         // never on a timer.
-        let safariInFront = tracker.isSafariFrontmost
         lookAtPointer(safariInFront: safariInFront, because: "layout")
         watchPointer(safariInFront)
     }
