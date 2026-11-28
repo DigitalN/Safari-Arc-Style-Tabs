@@ -1054,8 +1054,12 @@ final class TabStore {
                 bookmarks[index].spaceID = spaceState.spaces[0].id
             }
         }
-        folderState = state.folders ?? FolderState()
-        folderState.normalize(bookmarks: &bookmarks, spaces: spaces)
+        var restoredFolders = state.folders ?? FolderState()
+        restoredFolders.normalize(bookmarks: &bookmarks, spaces: spaces)
+        for index in restoredFolders.folders.indices {
+            restoredFolders.folders[index].isExpanded = false
+        }
+        folderState = restoredFolders
         orphanNames = state.orphanNames
         customNames = Dictionary(
             state.names.map { (TabKey(instance: $0.instance, tabId: $0.tabId), $0.name) },
@@ -1283,6 +1287,7 @@ extension TabStore {
         }
         let priorActive = previous?.windows.first(where: { $0.id == active.windowId })?.tabs.first(where: \.active)?.id
         let currentWindowKey = windowKey(instance: snapshot.instance, windowID: active.windowId)
+        let hadObservedWindow = lastObservedWindow != nil
         let changedWindow = currentWindowKey != lastObservedWindow
         lastObservedWindow = currentWindowKey
         if let retained = retainedBackgroundTab, retained.spaceID == selectedSpace.id,
@@ -1297,7 +1302,10 @@ extension TabStore {
             if pendingSpaceCreates.values.contains(where: { Date().timeIntervalSince($0.at) < 2 }) && id != selectedSpace.id { return }
             spaceState.selectedID = id
             rememberedTabs[windowKey(instance: snapshot.instance, windowID: active.windowId), default: [:]][id] = active.id
-            revealPinnedTab(active.id, in: selection)
+            // Startup snapshots establish the selection while keeping folders collapsed.
+            if hadObservedWindow, previous != nil {
+                revealPinnedTab(active.id, in: selection)
+            }
         }
     }
 }
