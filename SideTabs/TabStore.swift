@@ -2985,6 +2985,8 @@ final class TabStore {
     }
 
     func save() {
+        // Saving now makes a save scheduled for later one too many.
+        saveWork?.cancel()
         let state = SavedState(
             cleanup: cleanup.saved,
             bookmarks: bookmarkLists.items(in: .favorites(.defaultProfile)),

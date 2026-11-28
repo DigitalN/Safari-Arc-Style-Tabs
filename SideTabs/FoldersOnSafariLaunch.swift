@@ -16,22 +16,30 @@ nonisolated enum SafariLaunchRule {
     /// change while Safari runs, but a saved date may not come back to the last fraction of a second.
     static let sameLaunch: TimeInterval = 1
 
-    /// Whether Safari, running since `launch`, launched since the launch Side Tabs last saw (`lastSeen`).
-    /// `sawItLaunch` says Side Tabs was told of this launch as it happened, rather than finding Safari running when it
-    /// started. Seeing one launch both ways (Side Tabs starting while Safari is still launching) counts once. With no
-    /// launch saved, only one seen happening counts: Side Tabs can't tell whether a Safari it finds running is new.
+    /// Whether `launch` is the launch Side Tabs last saw (`lastSeen`). Seeing one launch both ways (Side Tabs starting
+    /// while Safari is still launching) is seeing it twice.
+    static func isSameLaunch(_ launch: Date, lastSeen: Date?) -> Bool {
+        guard let lastSeen else { return false }
+        return abs(launch.timeIntervalSince(lastSeen)) <= sameLaunch
+    }
+
+    /// Whether Safari, running since `launch`, launched since the launch Side Tabs last saw (`lastSeen`), and so
+    /// closes the folders. `sawItLaunch` says Side Tabs was told of this launch as it happened, rather than finding
+    /// Safari running when it started. A launch seen before never counts again. With no launch saved, only one seen
+    /// happening counts: Side Tabs can't tell whether a Safari it finds running is new. Either way, a launch that isn't
+    /// the one last seen is saved, so the next one can be told apart.
     static func isNewLaunch(_ launch: Date, lastSeen: Date?, sawItLaunch: Bool) -> Bool {
-        if let lastSeen {
-            return abs(launch.timeIntervalSince(lastSeen)) > sameLaunch
+        if isSameLaunch(launch, lastSeen: lastSeen) {
+            return false
         }
-        return sawItLaunch
+        return lastSeen != nil || sawItLaunch
     }
 }
 
 extension TabStore {
     /// Closes every folder in every profile's Pinned list, at every depth, and saves that at once. A closed folder
-    /// still shows its active item under it (`PinnedOutline`), so the current tab is never hidden. Says how many
-    /// folders were open.
+    /// still shows its active item under it (`PinnedOutline`), so the current tab is never hidden. One save, not one
+    /// per folder: `save` drops the ones `setFolderOpen` schedules. Says how many folders were open.
     @discardableResult
     func closeEveryPinnedFolder() -> Int {
         let open = bookmarkLists.pinned.values.flatMap(\.allFolders).filter(\.isOpen)
@@ -94,17 +102,28 @@ final class FoldersOnSafariLaunch {
         }
     }
 
-    /// Safari is running since `launch`: Side Tabs saw it launch (`sawItLaunch`), or found it running when it started.
-    /// The date is kept whether the setting is on or not, so turning it on later doesn't count a launch from before.
-    func safariIsRunning(launchedAt launch: Date?, sawItLaunch: Bool) {
-        guard let launch else {
-            log.notice("Safari's launch date is unknown; folders left as they are")
+    /// Safari is running since `launchedAt`: Side Tabs saw it launch (`sawItLaunch`), or found it running when it
+    /// started. Any launch that isn't the one last seen is saved, whether it closes the folders or not and whether the
+    /// setting is on or not, so turning the setting on later doesn't count a launch from before, and the next launch
+    /// can be told apart. A launch seen happening without a date is one all the same, saved as now.
+    func safariIsRunning(launchedAt: Date?, sawItLaunch: Bool) {
+        guard let launch = launchedAt ?? (sawItLaunch ? Date() : nil) else {
+            log.notice("found Safari running with no launch date; folders left as they are")
             return
         }
-        guard SafariLaunchRule.isNewLaunch(launch, lastSeen: memory.load(), sawItLaunch: sawItLaunch) else { return }
-        if isOn() {
+        let lastSeen = memory.load()
+        let when = launch.formatted(.iso8601)
+        if SafariLaunchRule.isSameLaunch(launch, lastSeen: lastSeen) {
+            log.notice("Safari launched at \(when, privacy: .public), as last seen; folders left as they are")
+            return
+        }
+        if !SafariLaunchRule.isNewLaunch(launch, lastSeen: lastSeen, sawItLaunch: sawItLaunch) {
+            log.notice("found Safari running since \(when, privacy: .public) with no launch saved; date saved, folders left as they are")
+        } else if isOn() {
             let closed = store.closeEveryPinnedFolder()
-            log.notice("Safari launched; closed \(closed) open folder(s) in Pinned")
+            log.notice("Safari launched at \(when, privacy: .public); closed \(closed) open folder(s) in Pinned")
+        } else {
+            log.notice("Safari launched at \(when, privacy: .public); Close folders when Safari opens is off, date kept")
         }
         memory.save(launch)
     }
