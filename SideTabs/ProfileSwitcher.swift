@@ -173,42 +173,47 @@ nonisolated final class ProfileSwitcher: @unchecked Sendable {
     }
 
     /// File → New Window in the request's profile, and nothing more: no window is brought forward in its place and
-    /// nothing is minimized (the import from Arc's new profiles, #87). `completion` runs on a background queue with
-    /// whether a window opened.
+    /// nothing is minimized (the import from Arc's new profiles, #87). Safari is brought forward once the item is
+    /// pressed. Nothing waits for the window on the reader's queue, so a switch asked for meanwhile isn't held up; the
+    /// import gives up on a window that never shows. `completion` runs on a background queue with whether the item was
+    /// pressed.
     func openNewWindow(_ request: Request, then completion: @escaping @Sendable (Bool) -> Void) {
         reader.queue.async { [self] in
-            let (outcome, _) = openWindow(request, clickAt: Date(), isStale: { false })
-            if case .opened = outcome {
-                completion(true)
-            } else {
-                log.notice("no new window for profile \(request.position): \(String(describing: outcome), privacy: .public)")
+            if let failure = pressNewWindowItem(request) {
+                log.notice("no new window for profile \(request.position): \(String(describing: failure), privacy: .public)")
                 completion(false)
+                return
             }
+            activate(request.processIdentifier)
+            completion(true)
         }
     }
 
-    /// Opens a window for the profile; with the outcome, the new window's number.
-    private func openWindow(_ request: Request, clickAt: Date, isStale: () -> Bool) -> (Outcome, Int?) {
+    /// Presses the profile's File → New Window item, reading the menu again if it has changed. Nil once pressed.
+    private func pressNewWindowItem(_ request: Request) -> Outcome? {
         var item = ProfileTree.newWindowItem(for: request.profile, at: request.position, among: reader.newWindowItems)
         if item == nil {
             _ = reader.readMenu(application: request.application)
             item = ProfileTree.newWindowItem(for: request.profile, at: request.position, among: reader.newWindowItems)
         }
-        guard var item else { return (.menuOutOfDate, nil) }
+        guard let item else { return .menuOutOfDate }
+        query.clearTimedOut()
+        guard query.perform(item.element, kAXPressAction) != .success else { return nil }
+        // The menu has changed since it was read (Safari keeps its items for a launch, but a profile added or removed
+        // rebuilds them): read it again and press once more.
+        _ = reader.readMenu(application: request.application)
+        guard let again = ProfileTree.newWindowItem(for: request.profile, at: request.position, among: reader.newWindowItems) else {
+            return .menuOutOfDate
+        }
+        return query.perform(again.element, kAXPressAction) == .success ? nil : .failed("pressing File → New Window failed")
+    }
+
+    /// Opens a window for the profile; with the outcome, the new window's number.
+    private func openWindow(_ request: Request, clickAt: Date, isStale: () -> Bool) -> (Outcome, Int?) {
         let before = reader.windowNumbers(application: request.application)
         guard !isStale() else { return (.superseded, nil) }
-        query.clearTimedOut()
-        if query.perform(item.element, kAXPressAction) != .success {
-            // The menu has changed since it was read (Safari keeps its items for a launch, but a
-            // profile added or removed rebuilds them): read it again and press once more.
-            _ = reader.readMenu(application: request.application)
-            guard let again = ProfileTree.newWindowItem(for: request.profile, at: request.position, among: reader.newWindowItems) else {
-                return (.menuOutOfDate, nil)
-            }
-            item = again
-            guard query.perform(item.element, kAXPressAction) == .success else {
-                return (.failed("pressing File → New Window failed"), nil)
-            }
+        if let failure = pressNewWindowItem(request) {
+            return (failure, nil)
         }
         let deadline = Date().addingTimeInterval(Self.newWindowWait)
         while Date() < deadline {

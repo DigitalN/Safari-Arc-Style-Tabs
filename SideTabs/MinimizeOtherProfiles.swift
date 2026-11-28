@@ -261,16 +261,26 @@ final class MinimizeOtherProfiles {
         closedFrame = frame
     }
 
-    /// Profiles whose windows were opened without switching to them, by the import from Arc (#87): while its window is
-    /// open, one of their windows in front isn't a change of profile.
-    private var passingThrough: Set<UUID> = []
+    /// The windows the import from Arc opened in new profiles without a switch (#87): one in front isn't a change of
+    /// profile, and one opening behind isn't swept, until the import window closes (NewWindowExemption).
+    private var exemption = NewWindowExemption()
 
-    func passThrough(_ profile: UUID) {
-        passingThrough.insert(profile)
+    /// A window is being opened in the profile without a switch.
+    func expectExemptWindow(in profile: UUID) {
+        exemption.expect(profile, at: Date())
     }
 
-    func endPassingThrough() {
-        passingThrough = []
+    /// It didn't open.
+    func exemptWindowFailed(in profile: UUID) {
+        exemption.failed(profile)
+    }
+
+    /// The import window closed: those windows count as usual again. If one is in front, its profile becomes the
+    /// current one now, as any change of profile does (with a sweep when the setting is on).
+    func endExemption() {
+        guard exemption.end(front: lastFront?.number) else { return }
+        log.notice("a window opened without a switch is in front as that ends: a change of profile")
+        reconsiderFront()
     }
 
     /// The docked window's profile, once read: `id` is nil for a private window, one whose profile can't be
@@ -293,8 +303,8 @@ final class MinimizeOtherProfiles {
             runDeferred()
             return
         }
-        if passingThrough.contains(next) {
-            // A window opened in it without a switch (#87): the current profile stays, and nothing is swept.
+        if exemption.claims(number: number, profile: next, at: Date()) {
+            // A window opened without a switch (#87): the current profile stays, and nothing is swept.
             return
         }
         if let inFlight = switchInFlight, inFlight.reason == .dockIcon {
@@ -504,9 +514,12 @@ final class MinimizeOtherProfiles {
             windowCreatedAt = windowCreatedAt.filter { createdAt.timeIntervalSince($0.value) < 10 }
             windowCreatedAt[number] = createdAt
         }
+        // A window opened without a switch (#87) isn't swept for opening behind.
+        if exemption.claims(number: number, profile: profile.profileID, at: Date()) { return }
         guard isOn, let number, let id = profile.profileID, id != currentProfileID else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + ProfileReader.settleTime) { [weak self] in
-            guard let self, self.isOn, self.lastFront?.number != number, self.currentProfileID != id else { return }
+            guard let self, self.isOn, self.lastFront?.number != number, self.currentProfileID != id,
+                  !self.exemption.isExempt(number) else { return }
             self.log.notice("a window of profile \(self.position(id), privacy: .public) opened behind the front one")
             self.wantSweep(.openedBehind, left: nil)
         }

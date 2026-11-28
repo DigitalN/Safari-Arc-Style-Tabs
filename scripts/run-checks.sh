@@ -42,16 +42,23 @@ swiftc -o "$WORK/cleanup-checks" \
 # The import from Arc (#87): reading Arc's sidebar file (folders at any depth, split views, what's skipped, files it
 # doesn't recognise, a missing reference, a loop, a file caught mid-save), where each space and its Favorites land and
 # how fast, the window's rules (which profiles can be picked, when Import is on, the windows for new profiles, Stop
-# Waiting), the backup of state.json, and the save. Every Arc file is made up (Tests/ArcImportChecks/files), and every store keeps
-# its state in a temporary folder.
+# Waiting), which windows "Minimize other profiles' windows" leaves alone meanwhile, the backup of state.json, and the
+# save. Every Arc file is made up (Tests/ArcImportChecks/files), and every store keeps its state in a temporary folder.
 echo "== import from Arc"
 swiftc -o "$WORK/arc-import-checks" \
     Tests/ArcImportChecks/main.swift SideTabs/ArcSidebar.swift SideTabs/ArcImport.swift SideTabs/ArcImportFlow.swift \
-    SideTabs/TabStore.swift \
+    SideTabs/NewWindowExemption.swift SideTabs/TabStore.swift \
     SideTabs/Models.swift SideTabs/TabBarMatcher.swift SideTabs/BookmarkTabs.swift Shared/Bridge.swift SideTabs/TabCleanup.swift \
     SideTabs/FavoritesReveal.swift SideTabs/BookmarkLists.swift SideTabs/PinnedTree.swift SideTabs/ProfileKey.swift \
     SideTabs/SwitchPreviewRules.swift SideTabs/CopySilence.swift SideTabs/ExtensionCopyCheck.swift
 "$WORK/arc-import-checks"
+# The import's File → New Window (#87 review) only presses the item: waiting for the window on ProfileReader's queue
+# would hold up a profile switch asked for meanwhile.
+if awk '/func openNewWindow\(/,/^    }$/' SideTabs/ProfileSwitcher.swift | grep -nE 'usleep|newWindowWait|openWindow\(|while '; then
+    echo "FAIL: ProfileSwitcher.openNewWindow waits for the window on the reader's queue"
+    exit 1
+fi
+echo "the import's new windows don't hold up switches"
 
 echo "== click actions"
 swiftc -o "$WORK/click-checks" \

@@ -112,7 +112,8 @@ nonisolated struct ArcSidebar: Equatable, Sendable {
         var pinned: [Node]
         /// What its pinned section had that doesn't come in, in order.
         var skipped: [Skipped]
-        /// How many items its unpinned ("Today") section has, at any depth. They don't come in.
+        /// How many tabs its unpinned ("Today") section has, at any depth, those inside skipped items too. They don't
+        /// come in.
         var unpinnedCount: Int
 
         /// Pinned items in the pinned section, at any depth.
@@ -225,7 +226,7 @@ nonisolated struct ArcSidebar: Equatable, Sendable {
                     profile: profile,
                     pinned: pinned,
                     skipped: skipped,
-                    unpinnedCount: unpinned.linkCount + ignored.count
+                    unpinnedCount: unpinned.linkCount + ignored.tabCount
                 ))
             }
             return ArcSidebar(spaces: spaces, favorites: favorites, skippedFavorites: skippedFavorites)
