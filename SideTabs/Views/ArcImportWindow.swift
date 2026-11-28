@@ -33,22 +33,27 @@ struct ArcImportButton: View {
 }
 
 /// The import from Arc window (#87): one row per Arc space, with what it holds and the Safari profile it goes to.
-struct ArcImportView: View {
+struct ArcImportWindow: View {
     let model: ArcImportModel
     let close: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             switch model.phase {
-            case .reading, .importing:
-                message(model.phase == .reading ? "Reading Arc's sidebar…" : "Importing…", detail: nil, progress: true)
+            case .reading:
+                message("Looking at your Arc spaces…", detail: nil, progress: true)
+            case .importing:
+                message("Importing…", detail: nil, progress: true)
             case .saving:
-                message("Arc is saving its sidebar.", detail: "Try again in a moment.", refresh: true)
+                message("Arc is writing its file right now.", detail: "Wait a moment, then click Refresh.", refresh: true)
             case .unreadable:
-                message("Arc's sidebar couldn't be read.",
-                        detail: "Arc keeps it in a way Side Tabs doesn't know, so nothing can be imported from it.", refresh: true)
+                message("Side Tabs can't read Arc's file.",
+                        detail: "It's laid out in a way Side Tabs doesn't know, so nothing can be imported from it.", refresh: true)
+            case .cannotOpen:
+                message("Side Tabs couldn't open Arc's file.",
+                        detail: "macOS didn't let it read the file. Check that Arc is installed for this user, then click Refresh.", refresh: true)
             case .missing:
-                message("Arc's sidebar isn't there anymore.", detail: nil, refresh: true)
+                message("Arc's file isn't there anymore.", detail: nil, refresh: true)
             case .failed:
                 message("Nothing was imported.", detail: "Side Tabs couldn't make a copy of its saved bookmarks first.", refresh: true)
             case .imported(let outcome, let backup):
@@ -71,7 +76,9 @@ struct ArcImportView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(text).font(.headline)
                     if let detail {
-                        Text(detail).foregroundStyle(.secondary)
+                        Text(detail)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }
@@ -114,12 +121,13 @@ struct ArcImportView: View {
     // MARK: - The preview
 
     private func preview(_ sidebar: ArcSidebar) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let flow = model.flow
+        return VStack(alignment: .leading, spacing: 0) {
             Form {
                 Section {
-                    if model.asksToCreate {
-                        CreateProfilesQuestion(model: model)
-                    } else if model.createAnswer == .creating {
+                    if flow.asksToCreate(sidebar) {
+                        CreateProfilesQuestion(model: model, spaces: flow.spacesWithoutProfile(sidebar))
+                    } else if flow.createAnswer == .creating {
                         CreatingProfiles(model: model)
                     }
                 } header: {
@@ -135,14 +143,15 @@ struct ArcImportView: View {
                         Text("Arc has no spaces.").foregroundStyle(.secondary)
                     }
                     ForEach(sidebar.spaces) { space in
-                        SpaceRow(model: model, space: space)
+                        SpaceRow(model: model, flow: flow, space: space)
                     }
                 }
 
-                if !model.profilesNotReady.isEmpty {
+                let notReady = flow.profiles.filter { !flow.isReady($0) }
+                if !notReady.isEmpty {
                     Section {
-                        ForEach(model.profilesNotReady) { profile in
-                            NotReadyRow(model: model, profile: profile)
+                        ForEach(notReady) { profile in
+                            NotReadyRow(model: model, profile: profile, reason: flow.notReady(profile))
                         }
                     } header: {
                         Text("Not ready yet")
@@ -160,9 +169,9 @@ struct ArcImportView: View {
             Divider()
             HStack(spacing: 8) {
                 Button("Refresh") { model.read() }
-                    .help("Reads Arc's sidebar again")
+                    .help("Reads Arc's file again")
                 Spacer()
-                let preview = model.preview
+                let preview = flow.preview(sidebar)
                 if !preview.isEmpty {
                     Text("Adds \(Self.summary(preview))")
                         .font(.callout)
@@ -174,7 +183,7 @@ struct ArcImportView: View {
                     .keyboardShortcut(.cancelAction)
                 Button("Import") { model.runImport() }
                     .keyboardShortcut(.defaultAction)
-                    .disabled(!model.canImport)
+                    .disabled(!flow.canImport(sidebar))
             }
             .padding(16)
         }
@@ -199,16 +208,17 @@ struct ArcImportView: View {
 /// One Arc space: its name, what it holds, and the Safari profile it goes to.
 private struct SpaceRow: View {
     let model: ArcImportModel
+    let flow: ArcImportFlow
     let space: ArcSidebar.Space
 
     var body: some View {
-        let choice = model.choice(for: space)
+        let choice = flow.choice(for: space)
         LabeledContent {
             HStack(spacing: 6) {
-                if model.isBeingCreated(space) {
+                if flow.isBeingCreated(space) {
                     status(choice)
                 }
-                ProfileMenu(model: model, space: space, choice: choice)
+                ProfileMenu(model: model, flow: flow, space: space, choice: choice)
                     .frame(width: 190)
             }
         } label: {
@@ -218,7 +228,7 @@ private struct SpaceRow: View {
     }
 
     @ViewBuilder
-    private func status(_ choice: ArcImportModel.Choice) -> some View {
+    private func status(_ choice: ArcImportFlow.Choice) -> some View {
         switch choice {
         case .profile:
             Image(systemName: "checkmark.circle.fill")
@@ -233,10 +243,10 @@ private struct SpaceRow: View {
         }
     }
 
-    private func details(_ choice: ArcImportModel.Choice) -> String {
+    private func details(_ choice: ArcImportFlow.Choice) -> String {
         var parts = [
-            ArcImportView.count(space.pinnedItemCount, "pinned item", "pinned items"),
-            ArcImportView.count(space.folderCount, "folder", "folders")
+            ArcImportWindow.count(space.pinnedItemCount, "pinned item", "pinned items"),
+            ArcImportWindow.count(space.folderCount, "folder", "folders")
         ]
         if !space.skipped.isEmpty {
             parts.append("\(space.skipped.count) skipped")
@@ -244,12 +254,12 @@ private struct SpaceRow: View {
         var text = parts.joined(separator: ", ")
         switch choice {
         case .notReady(let profile):
-            text += ". “\(profile.name)” isn't ready."
+            text += ". “\(profile.label)” isn't ready, so Import waits."
         case .awaiting:
             text += ". Waiting for its profile."
         case .skip:
-            if model.picks[space.id] == nil, let namesake = model.namesake(of: space), !model.isReady(namesake) {
-                text += ". “\(namesake.name)” isn't ready yet."
+            if flow.picks[space.id] == nil, let namesake = flow.namesake(of: space), !flow.isReady(namesake) {
+                text += ". “\(namesake.label)” isn't ready yet."
             }
         case .profile:
             break
@@ -261,23 +271,20 @@ private struct SpaceRow: View {
 /// A space's Safari profile: Don't import, or a profile, of which only ready ones can be picked.
 private struct ProfileMenu: View {
     let model: ArcImportModel
+    let flow: ArcImportFlow
     let space: ArcSidebar.Space
-    let choice: ArcImportModel.Choice
+    let choice: ArcImportFlow.Choice
 
     var body: some View {
         Menu {
             Button("Don't import") { model.pick(.skip, for: space) }
             Divider()
-            ForEach(model.safariProfiles) { profile in
-                let ready = model.isReady(profile)
+            ForEach(flow.profiles) { profile in
+                let ready = flow.isReady(profile)
                 Button {
                     model.pick(.profile(profile.id), for: space)
                 } label: {
-                    if ready {
-                        Text(profile.name)
-                    } else {
-                        Text("\(profile.name) (not ready)")
-                    }
+                    Text(ready ? profile.label : "\(profile.label) (not ready)")
                 }
                 .disabled(!ready)
             }
@@ -290,7 +297,8 @@ private struct ProfileMenu: View {
     private var label: String {
         switch choice {
         case .skip: "Don't import"
-        case .profile(let profile), .notReady(let profile): profile.name
+        case .profile(let profile): profile.label
+        case .notReady(let profile): "\(profile.label) (not ready)"
         case .awaiting: "Waiting…"
         }
     }
@@ -299,12 +307,13 @@ private struct ProfileMenu: View {
 /// A Safari profile that can't be picked yet, why, and what to do about it.
 private struct NotReadyRow: View {
     let model: ArcImportModel
-    let profile: SafariProfile
+    let profile: ArcImportProfile
+    let reason: ArcImportFlow.NotReady?
 
     var body: some View {
         LabeledContent {
             HStack(spacing: 6) {
-                if model.notReady(profile) == .unmatched {
+                if reason == .unmatched {
                     Button("Open a Window") { model.openWindow(of: profile) }
                         .help("Opens a window of this profile in Safari, so Side Tabs can match it")
                 }
@@ -312,8 +321,8 @@ private struct NotReadyRow: View {
                     .help("Opens this profile's extensions in Safari Settings")
             }
         } label: {
-            Text(profile.name)
-            switch model.notReady(profile) {
+            Text(profile.label)
+            switch reason {
             case .off?:
                 Text("Side Tabs is off in this profile.")
             case .unmatched?:
@@ -328,9 +337,10 @@ private struct NotReadyRow: View {
 /// "Create Safari profiles for these first?", for the spaces no profile is named after.
 private struct CreateProfilesQuestion: View {
     let model: ArcImportModel
+    let spaces: [ArcSidebar.Space]
 
     var body: some View {
-        let names = model.spacesWithoutProfile.map { "“\($0.displayName)”" }
+        let names = spaces.map { "“\($0.displayName)”" }
         VStack(alignment: .leading, spacing: 8) {
             Text("Create Safari profiles for these first?").font(.headline)
             Text(ListFormatter.localizedString(byJoining: names))
@@ -356,7 +366,7 @@ private struct CreatingProfiles: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                if model.opening != nil {
+                if model.flow.opening != nil {
                     ProgressView().controlSize(.small)
                     Text("Opening a window in a new profile…").font(.headline)
                 } else {
@@ -389,7 +399,7 @@ private struct SkippedSection: View {
                 ForEach(spaces) { space in
                     DisclosureGroup {
                         if space.unpinnedCount > 0 {
-                            Text("\(ArcImportView.count(space.unpinnedCount, "unpinned tab", "unpinned tabs")) (Today)")
+                            Text("\(ArcImportWindow.count(space.unpinnedCount, "unpinned tab", "unpinned tabs")) (Today)")
                                 .foregroundStyle(.secondary)
                         }
                         ForEach(Array(space.skipped.enumerated()), id: \.offset) { _, item in
@@ -418,7 +428,7 @@ private struct SkippedRow: View {
 
     var body: some View {
         LabeledContent(item.title) {
-            Text(item.reason.label).foregroundStyle(.secondary)
+            Text(item.label).foregroundStyle(.secondary)
         }
         .lineLimit(1)
         .truncationMode(.middle)

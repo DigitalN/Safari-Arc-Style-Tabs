@@ -173,26 +173,64 @@ unrecognized(changed { root in
 unrecognized(Data("[1, 2, 3]".utf8), "JSON that isn't Arc's")
 check(parse(Data(sidebarData.prefix(sidebarData.count / 2))) == .failure(.notJSON), "half a file is cut off, not unrecognised")
 
-// Folders nested deeper than the reader goes (300) make the file unreadable, rather than risk the stack.
-let deep = changedContainer { container in
-    var items = container["items"] as! [Any]
-    var pin = items[items.firstIndex { ($0 as? String) == "pin-side" }! + 1] as! [String: Any]
-    pin["childrenIds"] = ["deep-0"]
-    items[items.firstIndex { ($0 as? String) == "pin-side" }! + 1] = pin
-    for level in 0..<300 {
-        items.append("deep-\(level)")
-        items.append(["id": "deep-\(level)", "title": "Level \(level)", "data": ["list": [:]],
-                      "childrenIds": level < 299 ? ["deep-\(level + 1)"] : ["t-repo"]])
+// How deep things can go: a space's pinned items are at depth 1, and ArcSidebar.maxDepth is the deepest.
+/// Side Project's pinned section with a chain of `folders` folders, the innermost holding Repo (or nothing).
+func nested(_ folders: Int, withTab: Bool = true) -> Data {
+    changedContainer { container in
+        var items = container["items"] as! [Any]
+        let pin = items.firstIndex { ($0 as? String) == "pin-side" }! + 1
+        var section = items[pin] as! [String: Any]
+        section["childrenIds"] = folders > 0 ? ["deep-0"] : ["t-repo"]
+        items[pin] = section
+        for level in 0..<folders {
+            items.append("deep-\(level)")
+            let inner: [String] = level < folders - 1 ? ["deep-\(level + 1)"] : (withTab ? ["t-repo"] : [])
+            items.append(["id": "deep-\(level)", "title": "Level \(level)", "data": ["list": [:]], "childrenIds": inner])
+        }
+        container["items"] = items
     }
-    container["items"] = items
 }
-unrecognized(deep, "folders nested deeper than the reader goes")
+let atMax = nested(ArcSidebar.maxDepth - 1)
+if case .success(let deepest) = parse(atMax) {
+    check(deepest.spaces[2].folderCount == ArcSidebar.maxDepth - 1 && deepest.spaces[2].pinnedItemCount == 1,
+          "a tab at the deepest depth there can be is read")
+} else {
+    check(false, "a tab at depth \(ArcSidebar.maxDepth) reads")
+}
+if case .success = parse(nested(ArcSidebar.maxDepth, withTab: false)) {} else {
+    check(false, "an empty folder at the deepest depth reads: its having no children isn't one level more")
+}
+unrecognized(nested(ArcSidebar.maxDepth), "a tab one level deeper than the reader goes")
+unrecognized(nested(300), "folders nested far deeper than the reader goes")
 
 // A file without Favorites still reads, with none.
 if case .success(let noFavorites) = parse(changedContainer { $0["topAppsContainerIDs"] = nil }) {
     check(noFavorites.favorites.isEmpty && noFavorites.spaces.count == 3, "a file without Favorites has none")
 } else {
     check(false, "a file without Favorites reads")
+}
+
+// An item of a kind nobody knows that holds tabs: skipped, saying how many tabs it held.
+let widgetWithTabs = changedContainer { container in
+    var items = container["items"] as! [Any]
+    let widget = items.firstIndex { ($0 as? String) == "w-1" }! + 1
+    var item = items[widget] as! [String: Any]
+    item["childrenIds"] = ["w-tab-1", "w-folder"]
+    items[widget] = item
+    items += ["w-tab-1", ["id": "w-tab-1", "title": NSNull(), "data": ["tab": ["savedURL": "https://w.example.com/1", "savedTitle": "One"]]],
+              "w-folder", ["id": "w-folder", "title": "Inside", "data": ["list": [:]], "childrenIds": ["w-tab-2", "w-tab-3", "w-file"]],
+              "w-tab-2", ["id": "w-tab-2", "title": NSNull(), "data": ["tab": ["savedURL": "https://w.example.com/2", "savedTitle": "Two"]]],
+              "w-tab-3", ["id": "w-tab-3", "title": NSNull(), "data": ["tab": ["savedURL": "https://w.example.com/3", "savedTitle": "Three"]]],
+              "w-file", ["id": "w-file", "title": NSNull(), "data": ["tab": ["savedURL": "file:///made-up", "savedTitle": "File"]]]]
+    container["items"] = items
+}
+if case .success(let withWidget) = parse(widgetWithTabs) {
+    let widget = withWidget.spaces[1].skipped.last
+    check(widget?.reason == .unknown("widget") && widget?.tabsInside == 4, "the unknown item counts the 4 tabs inside it: \(String(describing: widget))")
+    check(widget?.label == "not something Side Tabs knows, 4 tabs inside", "and says so: \(widget?.label ?? "")")
+    check(withWidget.spaces[1].pinnedItemCount == 1, "none of them comes in")
+} else {
+    check(false, "a file with an unknown item holding tabs reads")
 }
 
 // MARK: - Reading the file while Arc saves it
@@ -219,9 +257,9 @@ do {
     }
     check(settles == .read(sidebar), "a read that catches the file mid-save tries again: \(settles)")
 
-    // Cut off every time.
+    // The same bytes every time, and not JSON: unreadable, not "saving", since nothing changed.
     let cut = ArcFile.read(at: url, attempts: 2, pause: 0) { _ in Data(sidebarData.prefix(100)) }
-    check(cut == .saving, "a file cut off every time is said to be saving, with Refresh")
+    if case .unreadable = cut {} else { check(false, "a file that's the same every time and isn't JSON is unreadable: \(cut)") }
 
     // Laid out another way: no point trying again.
     var unknownReads = 0
@@ -231,6 +269,10 @@ do {
 
     let missing = ArcFile.read(at: url, attempts: 2, pause: 0) { _ in throw CocoaError(.fileReadNoSuchFile) }
     check(missing == .missing, "no file")
+
+    // There, but it won't open (no permission, say): its own answer.
+    let locked = ArcFile.read(at: sidebarFile, attempts: 2, pause: 0) { _ in throw CocoaError(.fileReadNoPermission) }
+    check(locked == .cannotOpen, "a file that won't open: \(locked)")
 }
 
 // MARK: - Names
@@ -283,7 +325,7 @@ do {
           "the default Arc profile's Favorites at the end of Home's profile's: \(lists.items(in: .favorites(personalKey)).map(\.title))")
     check(lists.items(in: .favorites(workKey)).map(\.url) == ["https://calendar.example.com/"], "Profile 1's Favorites go with Work")
     check(outcome == ArcImport.Outcome(pinnedItems: 7, folders: 5, favorites: 4, profiles: 2), "what was added: \(outcome)")
-    check(ArcImport.favoritesCount(sidebar, picks: picks) == 4, "the preview counts the same Favorites")
+    check(ArcImport.preview(sidebar, picks: picks) == outcome, "the preview counts what's added: \(ArcImport.preview(sidebar, picks: picks))")
 
     // Ids are new and unique, so importing again adds everything again.
     let before = lists.all.count
@@ -318,6 +360,170 @@ do {
 
     var nothing = BookmarkLists()
     check(ArcImport.apply(sidebar, picks: [:], to: &nothing).isEmpty && nothing == BookmarkLists(), "no picks, no change")
+}
+
+// MARK: - Speed
+
+do {
+    // 5,000 items into lists already holding 300: the ids in use are gathered once, not once per item (#87 review).
+    var lists = BookmarkLists()
+    let existing = (0..<300).map { PinnedNode.bookmark(Bookmark(title: "Mine \($0)", url: "https://example.com/\($0)")) }
+    lists.append(pinned: [(personalKey, existing)], favorites: [])
+    let links = (0..<4_500).map { ArcSidebar.Node.link(ArcSidebar.Link(title: "Item \($0)", url: "https://example.com/i/\($0)")) }
+    let folders = (0..<50).map { folder in
+        ArcSidebar.Node.folder(name: "Folder \(folder)", children: (0..<10).map { .link(ArcSidebar.Link(title: "In \($0)", url: "https://example.com/f/\(folder)/\($0)")) })
+    }
+    let big = ArcSidebar(
+        spaces: [ArcSidebar.Space(id: "big", name: "Big", profile: .defaultProfile, pinned: links + folders, skipped: [], unpinnedCount: 0)],
+        favorites: [.defaultProfile: (0..<100).map { ArcSidebar.Link(title: "Fav \($0)", url: "https://example.com/v/\($0)") }],
+        skippedFavorites: [:]
+    )
+    let start = Date()
+    let outcome = ArcImport.apply(big, picks: ["big": personalKey], to: &lists)
+    let elapsed = Date().timeIntervalSince(start) * 1000
+    check(outcome.pinnedItems == 5_000 && outcome.favorites == 100 && lists.items(in: .pinned(personalKey)).count == 5_300,
+          "every item went in: \(outcome)")
+    check(elapsed < 16, "5,000 items into 300 take \(Int(elapsed)) ms, not under 16")
+    print("placing 5,000 pinned items and 100 favorites into 300 took \(String(format: "%.1f", elapsed)) ms")
+}
+
+// MARK: - The window's rules (ArcImportFlow)
+
+do {
+    let homeProfile = ArcImportProfile(id: UUID(), name: "home ", isDefault: true, key: .defaultProfile, isLive: true, isKnownOff: false)
+    let workProfile = ArcImportProfile(id: UUID(), name: "Work", isDefault: false, key: workKey, isLive: false, isKnownOff: false)
+    let unnamed = ArcImportProfile(id: UUID(), name: " ", isDefault: false, key: nil, isLive: false, isKnownOff: false)
+    check(homeProfile.label == "home " && unnamed.label == "Unnamed profile"
+          && ArcImportProfile(id: UUID(), name: "", isDefault: true, key: nil, isLive: false, isKnownOff: false).label == "Default profile",
+          "a profile with no name shows as the default or an unnamed one")
+
+    var flow = ArcImportFlow()
+    flow.update(profiles: [homeProfile, workProfile, unnamed], sidebar: sidebar)
+
+    // Readiness: a live copy; never one without a known copy.
+    check(flow.isReady(homeProfile) && !flow.isReady(workProfile) && !flow.isReady(unnamed), "only Home is ready")
+    check(flow.notReady(workProfile) == .off && flow.notReady(unnamed) == .unmatched, "and the others say why")
+
+    // Home starts on its namesake; Work's isn't ready, so it's on Don't import; Side Project has none.
+    check(flow.choice(for: home) == .profile(homeProfile), "a space starts on the ready profile with its name")
+    check(flow.choice(for: work) == .skip && flow.choice(for: side) == .skip, "no ready namesake: Don't import")
+    check(flow.canImport(sidebar), "Import is on with one space going in")
+
+    // A profile that isn't ready can't be picked.
+    flow.pick(.profile(workProfile.id), for: side)
+    check(flow.choice(for: side) == .skip, "picking a profile that isn't ready does nothing")
+
+    // Work comes on: it's picked for Work, its namesake.
+    var workLive = workProfile
+    workLive.isLive = true
+    flow.update(profiles: [homeProfile, workLive, unnamed], sidebar: sidebar)
+    check(flow.choice(for: work) == .profile(workLive), "a space's namesake is picked once it's ready")
+    flow.pick(.profile(workLive.id), for: side)
+    check(flow.importPicks(sidebar) == ["space-home": .defaultProfile, "space-work": workKey, "space-side": workKey], "\(flow.importPicks(sidebar))")
+
+    // Its copy goes quiet (Safari's timers held back behind the window): still ready, and nothing drops.
+    var workQuiet = workLive
+    workQuiet.isLive = false
+    flow.update(profiles: [homeProfile, workQuiet, unnamed], sidebar: sidebar)
+    check(flow.isReady(workQuiet), "a profile ready since the window opened stays ready when its copy goes quiet")
+    check(flow.choice(for: work) == .profile(workQuiet) && flow.choice(for: side) == .profile(workQuiet) && flow.canImport(sidebar),
+          "and both its spaces still go in")
+
+    // Found off: not ready, and both the hand pick and the starting pick say so and hold Import back.
+    var workOff = workQuiet
+    workOff.isKnownOff = true
+    flow.update(profiles: [homeProfile, workOff, unnamed], sidebar: sidebar)
+    check(!flow.isReady(workOff) && flow.notReady(workOff) == .off, "a profile found off isn't ready")
+    check(flow.choice(for: work) == .notReady(workOff), "a starting pick whose profile goes off shows as not ready, not Don't import")
+    check(flow.choice(for: side) == .notReady(workOff), "so does a hand pick")
+    check(!flow.canImport(sidebar), "and Import waits")
+    flow.pick(.skip, for: work)
+    flow.pick(.skip, for: side)
+    check(flow.canImport(sidebar) && flow.importPicks(sidebar) == ["space-home": .defaultProfile], "set to Don't import, Import is on again")
+
+    // A picked profile deleted in Safari: not ready, and Import waits.
+    var deleted = ArcImportFlow()
+    deleted.update(profiles: [homeProfile], sidebar: sidebar)
+    deleted.update(profiles: [], sidebar: sidebar)
+    if case .notReady = deleted.choice(for: home) {} else { check(false, "a space whose profile was deleted shows as not ready") }
+    check(!deleted.canImport(sidebar), "and Import waits")
+}
+
+do {
+    // Import needs something to add: a space with nothing in it alone isn't enough.
+    let empty = ArcSidebar(spaces: [ArcSidebar.Space(id: "e", name: "Empty", profile: .defaultProfile, pinned: [], skipped: [], unpinnedCount: 3)],
+                           favorites: [:], skippedFavorites: [:])
+    var flow = ArcImportFlow()
+    flow.update(profiles: [ArcImportProfile(id: UUID(), name: "Empty", isDefault: true, key: .defaultProfile, isLive: true, isKnownOff: false)], sidebar: empty)
+    check(flow.importPicks(empty) == ["e": .defaultProfile] && !flow.canImport(empty), "nothing to add: Import stays off")
+    check(flow.spacesWithoutProfile(empty).isEmpty, "a space with nothing to bring in isn't offered a new profile")
+}
+
+do {
+    // Creating profiles first.
+    let homeProfile = ArcImportProfile(id: UUID(), name: "Home", isDefault: true, key: .defaultProfile, isLive: true, isKnownOff: false)
+    var flow = ArcImportFlow()
+    flow.update(profiles: [homeProfile], sidebar: sidebar)
+    check(flow.asksToCreate(sidebar) && flow.spacesWithoutProfile(sidebar).map(\.id) == ["space-work", "space-side"],
+          "the spaces with no profile named after them are named")
+    check(flow.createProfiles(sidebar) && flow.choice(for: work) == .awaiting && flow.choice(for: side) == .awaiting, "they wait")
+    check(!flow.canImport(sidebar), "Import waits for them")
+    check(flow.nextToOpen() == nil, "no new profile yet, no window")
+
+    // Safari's Settings closes with two new profiles; Side Tabs is on in neither yet, as far as it knows.
+    let newWork = ArcImportProfile(id: UUID(), name: "Work", isDefault: false, key: nil, isLive: false, isKnownOff: false)
+    let newOther = ArcImportProfile(id: UUID(), name: "Something Else", isDefault: false, key: nil, isLive: false, isKnownOff: false)
+    flow.update(profiles: [homeProfile, newWork, newOther], sidebar: sidebar)
+    check(flow.toOpen == [newWork.id, newOther.id], "each new profile is queued for a window, in order")
+    check(flow.nextToOpen() == newWork.id && flow.opening == newWork.id, "one window at a time")
+    check(flow.nextToOpen() == nil, "not two at once")
+    flow.update(profiles: [homeProfile, newWork, newOther], sidebar: sidebar)
+    check(flow.toOpen == [newOther.id], "a profile being opened isn't queued again")
+
+    // Opening it failed: tried again on a later change, a few times at most, and the queue moves on.
+    check(!flow.windowOpened(newWork.id, false) && flow.opening == nil, "a failed window doesn't wait")
+    check(!flow.windowsOpened.contains(newWork.id), "nor counts as opened")
+    check(flow.nextToOpen() == newOther.id, "the next profile's turn")
+    check(flow.windowOpened(newOther.id, true) && flow.windowsOpened.contains(newOther.id), "an opened window waits for its copy")
+    check(flow.finishOpening(newOther.id) && flow.opening == nil, "done with it")
+    flow.update(profiles: [homeProfile, newWork, newOther], sidebar: sidebar)
+    check(flow.toOpen == [newWork.id], "the failed one is queued again; the opened one isn't")
+    for _ in 1..<ArcImportFlow.openAttempts {
+        _ = flow.nextToOpen()
+        _ = flow.windowOpened(newWork.id, false)
+        flow.update(profiles: [homeProfile, newWork, newOther], sidebar: sidebar)
+    }
+    check(flow.toOpen.isEmpty && flow.nextToOpen() == nil, "after \(ArcImportFlow.openAttempts) failures it isn't tried again")
+
+    // Work's copy is matched and on: Work checks off and is picked. Side Project still waits.
+    var readyWork = newWork
+    readyWork.key = workKey
+    readyWork.isLive = true
+    flow.update(profiles: [homeProfile, readyWork, newOther], sidebar: sidebar)
+    check(flow.choice(for: work) == .profile(readyWork), "a space is picked once the profile named after it is ready")
+    check(flow.choice(for: side) == .awaiting && !flow.canImport(sidebar), "Import still waits for Side Project")
+
+    // Stop Waiting: Side Project goes to Don't import, and nothing more opens.
+    var another = ArcImportFlow()
+    another.update(profiles: [homeProfile], sidebar: sidebar)
+    another.createProfiles(sidebar)
+    another.update(profiles: [homeProfile, newWork, newOther], sidebar: sidebar)
+    _ = another.nextToOpen()
+    check(another.stopWaiting(sidebar) == newWork.id, "Stop Waiting gives the profile being opened, so its wait is called off")
+    check(another.opening == nil && another.toOpen.isEmpty && another.nextToOpen() == nil, "and nothing more opens")
+    another.update(profiles: [homeProfile, newWork, newOther], sidebar: sidebar)
+    check(another.toOpen.isEmpty, "not on later changes either")
+    check(another.choice(for: work) == .skip && another.choice(for: side) == .skip && another.canImport(sidebar),
+          "the waiting spaces go to Don't import, and Import is on for Home")
+    check(!another.windowOpened(newWork.id, true), "a window that opens after Stop Waiting isn't waited for")
+
+    // No: those spaces stay on Don't import.
+    var declined = ArcImportFlow()
+    declined.update(profiles: [homeProfile], sidebar: sidebar)
+    declined.declineCreating()
+    check(!declined.asksToCreate(sidebar) && declined.choice(for: work) == .skip, "No leaves them on Don't import")
+    declined.update(profiles: [homeProfile, newWork], sidebar: sidebar)
+    check(declined.toOpen.isEmpty, "and opens no windows")
 }
 
 // MARK: - Into the store, and state.json
@@ -358,6 +564,18 @@ do {
     check(reloaded.bookmarkLists == store.bookmarkLists, "state.json reads back with every imported item and folder")
     check(pinnedText(reloaded.bookmarkLists.pinnedTree(of: workKey)) == ["[Work", "Docs", "]", "[Side Project", "Repo", "]"],
           "folders come back closed")
+}
+
+do {
+    // An import at the deepest depth there can be saves and reads back.
+    guard case .success(let deepest) = parse(atMax) else { fatalError("the deep file reads") }
+    let stateURL = stateFolder.appending(path: "deep.json")
+    let store = TabStore(stateURL: stateURL)
+    store.importIntoLists { ArcImport.apply(deepest, picks: ["space-side": workKey], to: &$0) }
+    let reloaded = TabStore(stateURL: stateURL)
+    check(reloaded.bookmarkLists.pinnedTree(of: workKey).allFolders.count == ArcSidebar.maxDepth - 1
+          && reloaded.bookmarkLists.items(in: .pinned(workKey)).map(\.title) == ["Repo"],
+          "\(ArcSidebar.maxDepth - 1) folders deep survives saving and reloading state.json")
 }
 
 try? FileManager.default.removeItem(at: stateFolder)

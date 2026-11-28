@@ -984,11 +984,48 @@ final class SafariProfiles {
         return CFPreferencesCopyAppValue("mineffect" as CFString, dock) as? String
     }
 
-    /// Whether an import from Arc can put things in the profile's lists (#87): Side Tabs is on in it, and its extension
-    /// copy is known (`key`), which the lists are kept by.
-    func isReady(_ profile: SafariProfile) -> Bool {
+    // MARK: - For the import from Arc (#87)
+
+    /// Whether the profile's extension copy is known (`key`) and sending heartbeats.
+    func hasLiveCopy(_ profile: SafariProfile) -> Bool {
         guard let key = profile.key else { return false }
         return liveKeys.contains(key)
+    }
+
+    /// Whether Side Tabs was found off in the profile the last time its window was in front. Changes along with
+    /// `profileToTurnOn`, which observers can watch.
+    func isKnownOff(_ profile: SafariProfile) -> Bool {
+        knownOff.contains(profile.id)
+    }
+
+    /// Opens a new window in the profile from File → New Window, without switching to it: no highlight or preview in
+    /// the sidebar, and with "Minimize other profiles' windows" on, it isn't a change of profile and sweeps nothing.
+    /// The window comes in front, so the profile's copy can be matched to it. `then` runs on the main thread with
+    /// whether it opened. Says whether it started.
+    @discardableResult
+    func openNewWindow(in profile: SafariProfile, then: @escaping (Bool) -> Void) -> Bool {
+        guard let app = application, let position = profiles.firstIndex(where: { $0.id == profile.id }) else { return false }
+        minimizing.passThrough(profile.id)
+        let request = ProfileSwitcher.Request(
+            application: app.element,
+            processIdentifier: app.pid,
+            profile: profile,
+            position: position,
+            frame: nil,
+            resolve: makeResolver()
+        )
+        log.notice("opening a new window in profile \(position) without switching to it")
+        switcher.openNewWindow(request) { opened in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { then(opened) }
+            }
+        }
+        return true
+    }
+
+    /// The profiles `openNewWindow` opened windows in count as changes of profile again. When the import window closes.
+    func endPassingThrough() {
+        minimizing.endPassingThrough()
     }
 
     /// The +: Safari's Settings at Profiles, where the user adds a profile. Side Tabs doesn't press

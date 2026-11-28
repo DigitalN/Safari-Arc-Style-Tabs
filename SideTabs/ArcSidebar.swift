@@ -64,6 +64,18 @@ nonisolated struct ArcSidebar: Equatable, Sendable {
         /// What Arc calls it, for the preview.
         var title: String
         var reason: SkipReason
+        /// The tabs it held, at any depth, which don't come in either: for an item of a kind the reader doesn't
+        /// know, or one with no Safari equivalent, so nothing goes missing without the preview saying so.
+        var tabsInside = 0
+
+        /// For the preview: why, and what it held.
+        var label: String {
+            switch tabsInside {
+            case 0: reason.label
+            case 1: "\(reason.label), 1 tab inside"
+            default: "\(reason.label), \(tabsInside) tabs inside"
+            }
+        }
     }
 
     enum SkipReason: Equatable, Sendable {
@@ -109,8 +121,9 @@ nonisolated struct ArcSidebar: Equatable, Sendable {
         var folderCount: Int { pinned.folderCount }
         /// Whether anything of it would come in.
         var isEmpty: Bool { pinned.isEmpty }
-        /// Its name, or "Untitled Space" for one with none: in the preview, and on its folder when it shares a profile.
-        var displayName: String { name.isEmpty ? "Untitled Space" : name }
+        /// Its name, or "Arc space with no name" for one with none: in the preview, and on its folder when it shares
+        /// a profile.
+        var displayName: String { name.isEmpty ? "Arc space with no name" : name }
     }
 
     /// Why the file couldn't be read. The reasons go to the log, never anything from the file.
@@ -138,8 +151,10 @@ nonisolated struct ArcSidebar: Equatable, Sendable {
     /// unknown.
     static let kindsWithoutEquivalent: Set<String> = ["easel", "arcDocument"]
 
-    /// Deeper than this, the file is taken as unreadable rather than risk the stack.
-    static let maxDepth = 200
+    /// How deep items can be: an item in a space's pinned section is at depth 1, one in a folder there at 2, and so
+    /// on. Deeper than this, the file is taken as unreadable. Each folder adds three levels to state.json, which
+    /// JSONEncoder can't write past 512, and the reading recurses; 64 is well inside both.
+    static let maxDepth = 64
 
     // MARK: - Reading
 
@@ -225,8 +240,9 @@ nonisolated struct ArcSidebar: Equatable, Sendable {
             return try nodes(Self.childIds(of: item), depth: 1, skipped: &skipped)
         }
 
+        /// The items `ids`, each at `depth`.
         mutating func nodes(_ ids: [String], depth: Int, skipped: inout [Skipped]) throws -> [Node] {
-            guard depth <= ArcSidebar.maxDepth else { throw ReadError.unrecognized("nested too deep") }
+            guard ids.isEmpty || depth <= ArcSidebar.maxDepth else { throw ReadError.unrecognized("nested too deep") }
             var nodes: [Node] = []
             for id in ids {
                 nodes += try self.node(id, depth: depth, skipped: &skipped)
@@ -275,10 +291,10 @@ nonisolated struct ArcSidebar: Equatable, Sendable {
                 throw ReadError.unrecognized("an item that doesn't say what it is")
             default:
                 var ignored: [Skipped] = []
-                _ = try nodes(children, depth: depth + 1, skipped: &ignored)
+                let inside = try nodes(children, depth: depth + 1, skipped: &ignored)
                 let title = given.isEmpty ? (ArcSidebar.kindNames[kind] ?? "Item") : given
                 let reason: SkipReason = ArcSidebar.kindsWithoutEquivalent.contains(kind) ? .noSafariEquivalent(kind) : .unknown(kind)
-                skipped.append(Skipped(title: title, reason: reason))
+                skipped.append(Skipped(title: title, reason: reason, tabsInside: inside.linkCount + ignored.tabCount))
                 return []
             }
         }
@@ -397,6 +413,18 @@ nonisolated struct ArcSidebar: Equatable, Sendable {
     }
 }
 
+extension Array where Element == ArcSidebar.Skipped {
+    /// The skipped tabs among these, and those inside skipped items.
+    nonisolated var tabCount: Int {
+        reduce(0) { count, skipped in
+            switch skipped.reason {
+            case .notWeb, .noLink: count + 1
+            case .liveFolder, .noSafariEquivalent, .unknown: count + skipped.tabsInside
+            }
+        }
+    }
+}
+
 extension Array where Element == ArcSidebar.Node {
     /// Links at any depth.
     nonisolated var linkCount: Int {
@@ -434,10 +462,12 @@ extension Array where Element == ArcSidebar.Node {
 /// What a read of Arc's file found.
 nonisolated enum ArcFileRead: Equatable, Sendable {
     case read(ArcSidebar)
-    /// The file kept changing between reads, or was cut off each time: Arc is saving it. Refresh reads it again.
+    /// The bytes differed between reads: Arc is writing the file. Refresh reads it again.
     case saving
-    /// It isn't a file the reader recognises, or it couldn't be opened. Nothing is imported.
+    /// It isn't a file the reader recognises: not JSON, or laid out another way. Nothing is imported.
     case unreadable(String)
+    /// It's there but couldn't be opened (no permission, say).
+    case cannotOpen
     /// There's no file.
     case missing
 }
@@ -458,11 +488,13 @@ nonisolated enum ArcFile {
     static let attempts = 4
     static let pause: TimeInterval = 0.15
 
-    /// Reads the file. Call off the main thread: it reads twice and compares, since a read can catch Arc mid-save,
-    /// and tries again briefly while the two differ or are cut off. `load` stands in for the file in the checks.
+    /// Reads the file. Call on a dispatch queue, not in a Swift task: it reads twice and compares, since a read can
+    /// catch Arc mid-save, and waits briefly (blocking its thread) before trying again while the two differ, the
+    /// file isn't JSON (cut off, perhaps) or it won't open. `load` stands in for the file in the checks.
     static func read(at url: URL = defaultURL, attempts: Int = ArcFile.attempts, pause: TimeInterval = ArcFile.pause,
                      load: (URL) throws -> Data = { try Data(contentsOf: $0) }) -> ArcFileRead {
-        var mayBeSaving = false
+        var changed = false
+        var couldNotOpen = false
         for attempt in 0..<max(attempts, 1) {
             if attempt > 0 {
                 Thread.sleep(forTimeInterval: pause)
@@ -474,24 +506,26 @@ nonisolated enum ArcFile {
                 second = try load(url)
             } catch {
                 if !exists(at: url) { return .missing }
-                mayBeSaving = false
+                couldNotOpen = true
                 continue
             }
+            couldNotOpen = false
             guard first == second else {
-                mayBeSaving = true
+                changed = true
                 continue
             }
             do {
                 return .read(try ArcSidebar.parse(first))
             } catch ArcSidebar.ReadError.notJSON {
-                // Cut off, as a file caught mid-save is.
-                mayBeSaving = true
                 continue
             } catch {
                 // Read the same twice and laid out in a way the reader doesn't know: trying again won't help.
                 return .unreadable(String(describing: error))
             }
         }
-        return mayBeSaving ? .saving : .unreadable("couldn't open the file")
+        // "Saving" only when the bytes were seen to change; a file that's the same every time and won't parse is
+        // just unreadable.
+        if changed { return .saving }
+        return couldNotOpen ? .cannotOpen : .unreadable(ArcSidebar.ReadError.notJSON.description)
     }
 }

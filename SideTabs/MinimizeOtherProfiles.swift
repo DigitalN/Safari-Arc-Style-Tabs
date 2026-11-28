@@ -261,6 +261,18 @@ final class MinimizeOtherProfiles {
         closedFrame = frame
     }
 
+    /// Profiles whose windows were opened without switching to them, by the import from Arc (#87): while its window is
+    /// open, one of their windows in front isn't a change of profile.
+    private var passingThrough: Set<UUID> = []
+
+    func passThrough(_ profile: UUID) {
+        passingThrough.insert(profile)
+    }
+
+    func endPassingThrough() {
+        passingThrough = []
+    }
+
     /// The docked window's profile, once read: `id` is nil for a private window, one whose profile can't be
     /// told, or no window. `isFinal`: not a toolbar Safari hasn't answered for yet.
     func frontResolved(_ id: UUID?, number: Int?, isFinal: Bool) {
@@ -279,6 +291,10 @@ final class MinimizeOtherProfiles {
         guard let next = MinimizeRules.currentProfile(currentProfileID, front: resolution, onShownSpace: onShownSpace),
               next != currentProfileID else {
             runDeferred()
+            return
+        }
+        if passingThrough.contains(next) {
+            // A window opened in it without a switch (#87): the current profile stays, and nothing is swept.
             return
         }
         if let inFlight = switchInFlight, inFlight.reason == .dockIcon {

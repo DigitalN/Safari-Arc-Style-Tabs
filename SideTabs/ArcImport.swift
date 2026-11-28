@@ -16,7 +16,7 @@ import Foundation
 
 enum ArcImport {
     /// What an import added, for the window and the log.
-    struct Outcome: Equatable {
+    nonisolated struct Outcome: Equatable, Sendable {
         var pinnedItems = 0
         var folders = 0
         var favorites = 0
@@ -47,67 +47,74 @@ enum ArcImport {
         profiles.contains { sameName(space, $0.name) }
     }
 
+    /// A Safari profile's name in the window: "Default profile" or "Unnamed profile" for one whose name is blank.
+    nonisolated static func profileLabel(name: String, isDefault: Bool) -> String {
+        guard name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return name }
+        return isDefault ? "Default profile" : "Unnamed profile"
+    }
+
     // MARK: - Placement
 
-    /// Adds the picked spaces to `lists`. `picks`: each imported space's Safari profile, by Arc's id for the space;
-    /// a space not in it isn't imported.
-    @discardableResult
-    static func apply(_ sidebar: ArcSidebar, picks: [String: ProfileKey], to lists: inout BookmarkLists) -> Outcome {
+    /// The spaces going into each Safari profile's Pinned list, profile by profile in the order their first space
+    /// comes in Arc: those with something to bring in, and whether they share the profile (a folder each).
+    nonisolated static func pinnedGroups(_ sidebar: ArcSidebar, picks: [String: ProfileKey]) -> [(profile: ProfileKey, spaces: [ArcSidebar.Space], shared: Bool)] {
+        var order: [ProfileKey] = []
+        var spaces: [ProfileKey: [ArcSidebar.Space]] = [:]
+        for space in sidebar.spaces {
+            guard let profile = picks[space.id], !space.isEmpty else { continue }
+            if spaces[profile] == nil { order.append(profile) }
+            spaces[profile, default: []].append(space)
+        }
+        return order.map { ($0, spaces[$0]!, spaces[$0]!.count > 1) }
+    }
+
+    /// Where each Arc profile's Favorites go: the Safari profile picked for its first imported space, in the order
+    /// those spaces come in Arc. An Arc profile with no space imported isn't listed.
+    nonisolated static func favoriteTargets(_ sidebar: ArcSidebar, picks: [String: ProfileKey]) -> [(arcProfile: ArcSidebar.ArcProfile, profile: ProfileKey)] {
+        var seen = Set<ArcSidebar.ArcProfile>()
+        var targets: [(ArcSidebar.ArcProfile, ProfileKey)] = []
+        for space in sidebar.spaces {
+            guard let profile = picks[space.id], seen.insert(space.profile).inserted else { continue }
+            targets.append((space.profile, profile))
+        }
+        return targets
+    }
+
+    /// What `apply` would add, counted without building anything, for the line beside Import.
+    nonisolated static func preview(_ sidebar: ArcSidebar, picks: [String: ProfileKey]) -> Outcome {
         var outcome = Outcome()
         var touched = Set<ProfileKey>()
-        let picked = sidebar.spaces.filter { picks[$0.id] != nil }
-
-        // Pinned, profile by profile in the order their first space comes in Arc.
-        var targets: [ProfileKey] = []
-        for space in picked where !targets.contains(picks[space.id]!) {
-            targets.append(picks[space.id]!)
-        }
-        for profile in targets {
-            let spaces = picked.filter { picks[$0.id] == profile && !$0.isEmpty }
-            let nodes: [PinnedNode]
-            if spaces.count == 1 {
-                nodes = spaces[0].pinned.map(pinnedNode)
-            } else {
-                nodes = spaces.map { space in
-                    .folder(PinnedFolder(name: space.displayName, isOpen: false, children: space.pinned.map(pinnedNode)))
-                }
+        for group in pinnedGroups(sidebar, picks: picks) {
+            for space in group.spaces {
+                outcome.pinnedItems += space.pinnedItemCount
+                outcome.folders += space.folderCount + (group.shared ? 1 : 0)
             }
-            for node in nodes {
-                guard lists.insert(node, intoPinnedOf: profile, at: .end(of: nil)) else { continue }
-                outcome.pinnedItems += [node].flattenedBookmarks.count
-                outcome.folders += [node].allFolders.count
-                touched.insert(profile)
-            }
+            touched.insert(group.profile)
         }
-
-        // Favorites, Arc profile by Arc profile in the order their first imported space comes.
-        var arcProfiles: [ArcSidebar.ArcProfile] = []
-        for space in picked where !arcProfiles.contains(space.profile) {
-            arcProfiles.append(space.profile)
-        }
-        for arcProfile in arcProfiles {
-            guard let first = picked.first(where: { $0.profile == arcProfile }), let profile = picks[first.id] else { continue }
-            for link in sidebar.favorites[arcProfile] ?? [] {
-                let bookmark = Bookmark(title: link.title, url: link.url)
-                lists.insert(bookmark, into: .favorites(profile))
-                guard lists.bookmark(bookmark.id) != nil else { continue }
-                outcome.favorites += 1
-                touched.insert(profile)
-            }
+        for target in favoriteTargets(sidebar, picks: picks) {
+            let count = sidebar.favorites[target.arcProfile]?.count ?? 0
+            outcome.favorites += count
+            if count > 0 { touched.insert(target.profile) }
         }
         outcome.profiles = touched.count
         return outcome
     }
 
-    /// What the Favorites of the picked spaces' Arc profiles would add to each Safari profile, for the preview. The
-    /// same rule as `apply`.
-    nonisolated static func favoritesCount(_ sidebar: ArcSidebar, picks: [String: ProfileKey]) -> Int {
-        var counted = Set<ArcSidebar.ArcProfile>()
-        var count = 0
-        for space in sidebar.spaces where picks[space.id] != nil && counted.insert(space.profile).inserted {
-            count += sidebar.favorites[space.profile]?.count ?? 0
+    /// Adds the picked spaces to `lists`, in one go (`BookmarkLists.append`). `picks`: each imported space's Safari
+    /// profile, by Arc's id for the space; a space not in it isn't imported.
+    @discardableResult
+    static func apply(_ sidebar: ArcSidebar, picks: [String: ProfileKey], to lists: inout BookmarkLists) -> Outcome {
+        let pinned = pinnedGroups(sidebar, picks: picks).map { group -> (ProfileKey, [PinnedNode]) in
+            guard group.shared else { return (group.profile, group.spaces.flatMap { $0.pinned.map(pinnedNode) }) }
+            return (group.profile, group.spaces.map { space in
+                .folder(PinnedFolder(name: space.displayName, isOpen: false, children: space.pinned.map(pinnedNode)))
+            })
         }
-        return count
+        let favorites = favoriteTargets(sidebar, picks: picks).map { target in
+            (target.profile, (sidebar.favorites[target.arcProfile] ?? []).map { Bookmark(title: $0.title, url: $0.url) })
+        }
+        lists.append(pinned: pinned, favorites: favorites)
+        return preview(sidebar, picks: picks)
     }
 
     private static func pinnedNode(_ node: ArcSidebar.Node) -> PinnedNode {

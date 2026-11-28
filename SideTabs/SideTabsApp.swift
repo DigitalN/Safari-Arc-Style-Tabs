@@ -293,7 +293,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return
         }
         let model = ArcImportModel(profiles: safariProfiles, store: store)
-        let view = ArcImportView(model: model) { [weak self] in self?.arcImportWindow?.close() }
+        let view = ArcImportWindow(model: model) { [weak self] in self?.arcImportWindow?.close() }
         let window = makeWindow(title: "Import from Arc", content: view)
         model.bringForward = { [weak self, weak window] in
             guard let window, window.isVisible else { return }

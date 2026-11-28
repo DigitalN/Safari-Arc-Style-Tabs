@@ -233,8 +233,10 @@ separate window that the app keeps attached to Safari's window:
     Safari comes forward.
   - Settings → General's *Import from Arc…* (shown while Arc's `StorableSidebar.json` is there) brings Arc spaces'
     pinned tabs and folders, and Arc profiles' Favorites, into Safari profiles. `ArcSidebar` reads Arc's file, off the
-    main thread and never writing to it; `ArcImport` decides where things land; `ArcImportModel` runs the window, and
-    the "Create Safari profiles for these first?" flow through Safari's Manage Profiles. state.json is copied next to
+    main thread and never writing to it; `ArcImport` decides where things land; `ArcImportFlow` holds the window's rules (which
+    profiles can be picked, when Import is on, the windows opened in new profiles), and `ArcImportModel` carries them
+    out, including "Create Safari profiles for these first?" through Safari's Manage Profiles. Those windows open from
+    File → New Window without a switch, so *Minimize other profiles' windows* doesn't sweep for them. state.json is copied next to
     itself (`state before Arc import <date>.json`) before the import's one save.
   - `FaviconStore` asks the extension for icons and keeps them.
   - `SafariProfiles` runs the profile buttons in the bottom bar. `ProfileReader` reads Safari's
