@@ -17,6 +17,8 @@ import Foundation
 //   out:
 //   - An id that learns a key other than its place's is another profile: a new one, which goes at the end.
 //   - A profile with a new id, or none known before, that learns the key a dropped place had, takes that place.
+//   - Two ids carried over crossed, each to the other's profile, swap places once one's key is known.
+//   Dropped places go when the user moves a profile: their order wins.
 // - A profile that only looks new to Side Tabs (#46, where a changed icon adds a second button for a profile) goes at
 //   the end like any new one, and the one it copies keeps its place.
 
@@ -35,7 +37,18 @@ nonisolated enum ProfileOrder {
 
     /// `saved` kept up to date with Safari's list, `profiles`. Nil while the user hasn't chosen an order.
     static func merged(_ saved: [Place]?, with profiles: [SafariProfile]) -> [Place]? {
-        guard let saved else { return nil }
+        guard var places = saved else { return nil }
+        // One step can leave work for the next, when two profiles' copies became known at once: a place one of them
+        // left for the other. Until nothing changes, which is soon.
+        for _ in 0..<4 {
+            let next = step(places, with: profiles)
+            if next == places { break }
+            places = next
+        }
+        return places
+    }
+
+    private static func step(_ saved: [Place], with profiles: [SafariProfile]) -> [Place] {
         let byID = Dictionary(profiles.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var places: [Place] = []
         var seen = Set<UUID>()
@@ -43,6 +56,8 @@ nonisolated enum ProfileOrder {
         var placed = Set<UUID>()
         /// Profiles to place by their key, or else at the end: new ones, and ids that turned out to be other profiles.
         var unplaced = Set<UUID>()
+        /// The place each id that turned out to be another profile left, by the id.
+        var vacated: [UUID: UUID] = [:]
 
         for var place in saved {
             // A damaged file could list an id twice; it keeps its first place.
@@ -54,7 +69,9 @@ nonisolated enum ProfileOrder {
             }
             if let key = profile.key, let had = place.key, key != had {
                 // Another profile has this id now. Its place stays with the key, for the profile it was.
-                places.append(Place(id: UUID(), key: had))
+                let left = Place(id: UUID(), key: had)
+                places.append(left)
+                vacated[profile.id] = left.id
                 unplaced.insert(profile.id)
                 continue
             }
@@ -78,6 +95,15 @@ nonisolated enum ProfileOrder {
                 // It's the profile that had this place.
                 places[dropped] = Place(id: profile.id, key: key)
                 if let current { places.remove(at: current) }
+            } else if current == nil, let key = profile.key, let left = vacated[profile.id],
+                      let crossed = places.firstIndex(where: { $0.key == key && $0.id != profile.id && byID[$0.id].map { $0.key != key } == true }),
+                      let free = places.firstIndex(where: { $0.id == left }) {
+                // A listed profile's place remembers this key, which that profile doesn't have: the two ids were
+                // carried over crossed, so they swap. The other takes the place this one left, with the key it
+                // remembers, and leaves it in turn for the end once its own copy is known.
+                let other = places[crossed].id
+                places[crossed] = Place(id: profile.id, key: key)
+                places[free] = Place(id: other, key: places[free].key)
             } else if current == nil {
                 places.append(Place(id: profile.id, key: profile.key))
             }
@@ -104,11 +130,11 @@ nonisolated enum ProfileOrder {
         return places.compactMap { byID[$0.id] }
     }
 
-    /// The order after the user puts the profiles shown in the order `ids`: the profiles' places in that order, with
-    /// the dropped places where they were.
+    /// The order after the user puts the profiles shown in the order `ids`: the profiles' places in that order. The
+    /// dropped places go: the user's order wins over a place a profile might turn out later to have had.
     static func reordered(_ saved: [Place]?, to ids: [UUID], profiles: [SafariProfile]) -> [Place] {
         let keys = Dictionary(profiles.map { ($0.id, $0.key) }, uniquingKeysWith: { first, _ in first })
-        guard let current = merged(saved, with: profiles) else {
+        guard let current = merged(saved, with: profiles)?.filter({ keys[$0.id] != nil }) else {
             return ids.map { Place(id: $0, key: keys[$0] ?? nil) }
         }
         let byID = Dictionary(current.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
