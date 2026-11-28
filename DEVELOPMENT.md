@@ -37,7 +37,8 @@ Runs what can be checked without Safari: `background.js` against a stand-in `bro
 `content.js` against a stand-in page and its `MutationObserver` (`Tests/ExtensionChecks`), the extension's
 way to the app against a stand-in for the app's port (`Tests/AppPortChecks`), the Swift logic compiled with small test programs (`TabStore`'s
 handling of messages, its favorites and pinned items, and the folders in Pinned: the tree, the rows it shows,
-where a drop lands and how it's saved; where Safari's tab bar is in a window's Accessibility tree and which
+where a drop lands and how it's saved; the import from Arc, against made-up Arc files (how Arc's sidebar file is read,
+what's skipped, files it doesn't recognise, where each space and its Favorites land, and the backup of state.json); where Safari's tab bar is in a window's Accessibility tree and which
 of its buttons a tab matches and which one Safari has selected, checked against trees kept as data in
 `Tests/TabBarFinderChecks/trees`; which of Safari's windows are browser windows the sidebar
 docks to, and never Settings, against the same trees; what a press on a row turns into; which row is under a
@@ -237,6 +238,13 @@ separate window that the app keeps attached to Safari's window:
   - `TabCleanup` closes tabs nobody has looked at for a while, when that's turned on, and keeps
     the list of them for reopening. `TabCleanupScheduler` runs it every few minutes and when
     Safari comes forward.
+  - Settings → General's *Import from Arc…* (shown while Arc's `StorableSidebar.json` is there) brings Arc spaces'
+    pinned tabs and folders, and Arc profiles' Favorites, into Safari profiles. `ArcSidebar` reads Arc's file, off the
+    main thread and never writing to it; `ArcImport` decides where things land; `ArcImportFlow` holds the window's rules (which
+    profiles can be picked, when Import is on, the windows opened in new profiles), and `ArcImportModel` carries them
+    out, including "Create Safari profiles for these first?" through Safari's Manage Profiles. Those windows open from
+    File → New Window without a switch, so *Minimize other profiles' windows* doesn't sweep for them. state.json is copied next to
+    itself (`state before Arc import <date>.json`) before the import's one save.
   - `FaviconStore` asks the extension for icons and keeps them.
   - `SafariProfiles` runs the profile buttons in the bottom bar. `ProfileReader` reads Safari's
     profiles through Accessibility (File → New Window, and each window's toolbar profile button),

@@ -204,6 +204,42 @@ struct BookmarkLists: Equatable {
         return true
     }
 
+    /// Adds pinned items and folders at the end of profiles' Pinned top levels, and favorites at the end of their
+    /// Favorites, all in one go (an import from Arc, #87). The ids in use are gathered once, so this takes as long as
+    /// the lists are long, however much comes in; an id already in use, or repeated, is given a new one.
+    mutating func append(pinned newPinned: [(ProfileKey, [PinnedNode])], favorites newFavorites: [(ProfileKey, [Bookmark])]) {
+        var taken = Set(all.map(\.id))
+        taken.formUnion(pinned.values.flatMap(\.allFolders).map(\.id))
+        func fresh(_ id: UUID) -> UUID {
+            var id = id
+            while !taken.insert(id).inserted {
+                id = UUID()
+            }
+            return id
+        }
+        func fresh(_ node: PinnedNode) -> PinnedNode {
+            switch node {
+            case .bookmark(var bookmark):
+                bookmark.id = fresh(bookmark.id)
+                return .bookmark(bookmark)
+            case .folder(var folder):
+                folder.id = fresh(folder.id)
+                folder.children = folder.children.map(fresh)
+                return .folder(folder)
+            }
+        }
+        for (profile, nodes) in newPinned where !nodes.isEmpty {
+            pinned[profile, default: []] += nodes.map(fresh)
+        }
+        for (profile, bookmarks) in newFavorites where !bookmarks.isEmpty {
+            favorites[profile, default: []] += bookmarks.map { bookmark in
+                var bookmark = bookmark
+                bookmark.id = fresh(bookmark.id)
+                return bookmark
+            }
+        }
+    }
+
     /// Puts a bookmark back where `location(of:)` said it was, or at the end of its list's top level if the
     /// folder it was in has gone since.
     mutating func insert(_ bookmark: Bookmark, at location: Location) {

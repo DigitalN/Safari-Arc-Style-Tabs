@@ -172,6 +172,21 @@ nonisolated final class ProfileSwitcher: @unchecked Sendable {
         return .raised(milliseconds: milliseconds(since: clickAt), minimized: window.isMinimized)
     }
 
+    /// File → New Window in the request's profile, and nothing more: no window is brought forward in its place and
+    /// nothing is minimized (the import from Arc's new profiles, #87). `completion` runs on a background queue with
+    /// whether a window opened.
+    func openNewWindow(_ request: Request, then completion: @escaping @Sendable (Bool) -> Void) {
+        reader.queue.async { [self] in
+            let (outcome, _) = openWindow(request, clickAt: Date(), isStale: { false })
+            if case .opened = outcome {
+                completion(true)
+            } else {
+                log.notice("no new window for profile \(request.position): \(String(describing: outcome), privacy: .public)")
+                completion(false)
+            }
+        }
+    }
+
     /// Opens a window for the profile; with the outcome, the new window's number.
     private func openWindow(_ request: Request, clickAt: Date, isStale: () -> Bool) -> (Outcome, Int?) {
         var item = ProfileTree.newWindowItem(for: request.profile, at: request.position, among: reader.newWindowItems)

@@ -1,0 +1,113 @@
+{
+  "version": 1,
+  "sidebarSyncState": {"items": [], "spaceModels": []},
+  "firebaseSyncState": {"syncData": {"items": [], "spaceModels": []}},
+  "sidebar": {
+    "containers": [
+      {"global": {}},
+      {
+        "topAppsContainerIDs": [
+          {"default": true}, "top-default",
+          {"custom": {"_0": {"directoryBasename": "Profile 1", "machineID": "00000000-0000-0000-0000-000000000000"}}}, "top-p1"
+        ],
+        "spaces": [
+          "space-home",
+          {
+            "id": "space-home", "title": "Home", "profile": {"default": true},
+            "customInfo": {"iconType": {"icon": "house"}},
+            "containerIDs": ["unpinned", "unpin-home", "pinned", "pin-home"],
+            "newContainerIDs": [{"unpinned": {"_0": {"shared": {}}}}, "unpin-home", {"pinned": {}}, "pin-home"]
+          },
+          "space-work",
+          {
+            "id": "space-work", "title": "  Work  ",
+            "profile": {"custom": {"_0": {"directoryBasename": "Profile 1", "machineID": "00000000-0000-0000-0000-000000000000"}}},
+            "containerIDs": ["unpinned", "unpin-work", "pinned", "pin-work"]
+          },
+          "space-side",
+          {
+            "id": "space-side", "title": "Side Project",
+            "profile": {"custom": {"_0": {"directoryBasename": "Profile 1", "machineID": "00000000-0000-0000-0000-000000000000"}}},
+            "newContainerIDs": [{"pinned": {}}, "pin-side", {"unpinned": {"_0": {"shared": {}}}}, "unpin-side"]
+          }
+        ],
+        "items": [
+          "pin-home", {"id": "pin-home", "parentID": null, "title": null, "isUnread": false, "createdAt": 700000000.0,
+            "data": {"itemContainer": {"containerType": {"spaceItems": {"_0": "space-home"}}}},
+            "childrenIds": ["t-news", "f-recipes", "sv-1", "t-file", "e-1", "t-nolink"]},
+          "t-news", {"id": "t-news", "parentID": "pin-home", "title": "Morning news", "childrenIds": [],
+            "data": {"tab": {"savedURL": "https://news.example.com/", "savedTitle": "News Site", "savedMuteStatus": "allowAudio"}}},
+          "f-recipes", {"id": "f-recipes", "parentID": "pin-home", "title": "Recipes", "childrenIds": ["t-soup", "f-baking"],
+            "data": {"list": {}}},
+          "t-soup", {"id": "t-soup", "parentID": "f-recipes", "title": null, "childrenIds": [],
+            "data": {"tab": {"savedURL": "http://soup.example.org/today", "savedTitle": "Soup of the Day"}}},
+          "f-baking", {"id": "f-baking", "parentID": "f-recipes", "title": "Baking", "childrenIds": ["f-bread"],
+            "data": {"list": {}}},
+          "f-bread", {"id": "f-bread", "parentID": "f-baking", "title": "Bread", "childrenIds": ["t-sourdough"],
+            "data": {"list": {}}},
+          "t-sourdough", {"id": "t-sourdough", "parentID": "f-bread", "title": null, "childrenIds": [],
+            "data": {"tab": {"savedURL": "https://bread.example.com/sourdough", "savedTitle": ""}}},
+          "sv-1", {"id": "sv-1", "parentID": "pin-home", "title": null, "childrenIds": ["t-left", "t-right"],
+            "data": {"splitView": {"layoutOrientation": "horizontal"}}},
+          "t-left", {"id": "t-left", "parentID": "sv-1", "title": null, "childrenIds": [],
+            "data": {"tab": {"savedURL": "https://left.example.com/", "savedTitle": "Left"}}},
+          "t-right", {"id": "t-right", "parentID": "sv-1", "title": null, "childrenIds": [],
+            "data": {"tab": {"savedURL": "https://right.example.com/", "savedTitle": "Right"}}},
+          "t-file", {"id": "t-file", "parentID": "pin-home", "title": null, "childrenIds": [],
+            "data": {"tab": {"savedURL": "file:///Users/someone/notes.txt", "savedTitle": "notes.txt"}}},
+          "e-1", {"id": "e-1", "parentID": "pin-home", "title": "Sketches", "childrenIds": [],
+            "data": {"easel": {"easelID": "made-up"}}},
+          "t-nolink", {"id": "t-nolink", "parentID": "pin-home", "title": "Blank", "childrenIds": [],
+            "data": {"tab": {"savedTitle": "Blank"}}},
+
+          "unpin-home", {"id": "unpin-home", "parentID": null, "title": null, "childrenIds": ["t-today1", "t-today2"],
+            "data": {"itemContainer": {"containerType": {"spaceItems": {"_0": "space-home"}}}}},
+          "t-today1", {"id": "t-today1", "parentID": "unpin-home", "title": null, "childrenIds": [],
+            "data": {"tab": {"savedURL": "https://today.example.com/", "savedTitle": "Today"}}},
+          "t-today2", {"id": "t-today2", "parentID": "unpin-home", "title": null, "childrenIds": [],
+            "data": {"tab": {"savedURL": "https://later.example.com/", "savedTitle": "Later"}}},
+
+          "pin-work", {"id": "pin-work", "parentID": null, "title": null, "childrenIds": ["lf-1", "t-docs", "w-1"],
+            "data": {"itemContainer": {"containerType": {"spaceItems": {"_0": "space-work"}}}}},
+          "lf-1", {"id": "lf-1", "parentID": "pin-work", "title": "Pull Requests", "childrenIds": ["t-pr1"],
+            "data": {"list": {"automaticLiveFolderData": {"dataSource": {"github": {}}, "hiddenItems": [], "lastFetch": 0}, "customInfo": {"iconType": {"emoji": "x"}}}}},
+          "t-pr1", {"id": "t-pr1", "parentID": "lf-1", "title": null, "childrenIds": [],
+            "data": {"tab": {"savedURL": "https://code.example.com/pull/1", "savedTitle": "Fix it", "liveItemID": {"url": "https://code.example.com/pull/1"}}}},
+          "t-docs", {"id": "t-docs", "parentID": "pin-work", "title": null, "childrenIds": [],
+            "data": {"tab": {"savedURL": "https://docs.example.com/", "savedTitle": "Docs"}}},
+          "w-1", {"id": "w-1", "parentID": "pin-work", "title": "Weather", "childrenIds": [],
+            "data": {"widget": {"kind": "made-up"}}},
+          "unpin-work", {"id": "unpin-work", "parentID": null, "title": null, "childrenIds": [],
+            "data": {"itemContainer": {"containerType": {"spaceItems": {"_0": "space-work"}}}}},
+
+          "pin-side", {"id": "pin-side", "parentID": null, "title": null, "childrenIds": ["t-repo"],
+            "data": {"itemContainer": {"containerType": {"spaceItems": {"_0": "space-side"}}}}},
+          "t-repo", {"id": "t-repo", "parentID": "pin-side", "title": "Repo", "childrenIds": [],
+            "data": {"tab": {"savedURL": "https://code.example.com/repo", "savedTitle": "code/repo"}}},
+          "unpin-side", {"id": "unpin-side", "parentID": null, "title": null, "childrenIds": [],
+            "data": {"itemContainer": {"containerType": {"spaceItems": {"_0": "space-side"}}}}},
+
+          "top-default", {"id": "top-default", "parentID": null, "title": null, "childrenIds": ["t-mail", "f-social", "t-favfile"],
+            "data": {"itemContainer": {"containerType": {"topApps": {"_0": {"default": true}}}}}},
+          "t-mail", {"id": "t-mail", "parentID": "top-default", "title": null, "childrenIds": [],
+            "data": {"tab": {"savedURL": "https://mail.example.com/", "savedTitle": "Mail"}}},
+          "f-social", {"id": "f-social", "parentID": "top-default", "title": "Social", "childrenIds": ["t-social1", "f-more"],
+            "data": {"list": {}}},
+          "t-social1", {"id": "t-social1", "parentID": "f-social", "title": null, "childrenIds": [],
+            "data": {"tab": {"savedURL": "https://social.example.com/", "savedTitle": "Social"}}},
+          "f-more", {"id": "f-more", "parentID": "f-social", "title": "More", "childrenIds": ["t-social2"],
+            "data": {"list": {}}},
+          "t-social2", {"id": "t-social2", "parentID": "f-more", "title": "Chat", "childrenIds": [],
+            "data": {"tab": {"savedURL": "https://chat.example.com/", "savedTitle": "Chat Site"}}},
+          "t-favfile", {"id": "t-favfile", "parentID": "top-default", "title": null, "childrenIds": [],
+            "data": {"tab": {"savedURL": "file:///tmp/made-up.txt", "savedTitle": "made-up.txt"}}},
+
+          "top-p1", {"id": "top-p1", "parentID": null, "title": null, "childrenIds": ["t-cal"],
+            "data": {"itemContainer": {"containerType": {"topApps": {"_0": {"custom": {"_0": {"directoryBasename": "Profile 1"}}}}}}}},
+          "t-cal", {"id": "t-cal", "parentID": "top-p1", "title": null, "childrenIds": [],
+            "data": {"tab": {"savedURL": "https://calendar.example.com/", "savedTitle": "Calendar"}}}
+        ]
+      }
+    ]
+  }
+}
