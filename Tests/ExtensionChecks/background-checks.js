@@ -1238,7 +1238,6 @@ async function settled(page) {
             ["active", { active: true }, "is now the active tab"],
             ["audible", { audible: true }, "is playing sound"],
             ["pinned", { pinned: true }, "is pinned"],
-            ["loading", { status: "loading" }, "is loading"],
             ["url", { url: "https://example.com/elsewhere" }, "is on another page than the app saw"],
             ["moved", { windowId: 2 }, "has moved to another window"],
             ["gone", null, "no longer exists"],
@@ -1264,6 +1263,21 @@ async function settled(page) {
             check(logged === `cleanup left 1 of 2 tabs open: 1 ${reason}`, `the log says why, without anything about the tab (${logged})`);
             check(page.states().length >= 1, `the state goes to the app after, so the row left open comes back (${reason})`);
         }
+    }
+
+    {
+        // A tab that's loading is closed: some pages never finish loading (a camera's MJPEG stream), and the app closes
+        // them as 1.4.0 did. Left open, one would be closed and given back on every run.
+        const tabList = [
+            { id: 1, windowId: 1, index: 0, active: true },
+            { id: 2, windowId: 1, index: 1, status: "loading" },
+        ];
+        const page = load({ tabList, queryDelay: 2 });
+        await settled(page);
+        await page.run({ id: "cleanup-loading", action: "close", tabIds: [2], windowId: 1, expect: [{ id: 2, url: "https://example.com/2" }] });
+        await sleep(40);
+        check(JSON.stringify(page.removed) === "[[2]]" && page.ofType("cleanupSkipped").length === 0,
+            `a tab that's still loading is closed, and not reported (removed ${JSON.stringify(page.removed)})`);
     }
 
     {

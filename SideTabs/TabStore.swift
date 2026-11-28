@@ -1989,7 +1989,8 @@ final class TabStore {
         var command: [String: Any] = ["action": "close", "tabIds": Array(ids)]
         if ifStillIdle {
             command["windowId"] = windowId
-            command["expect"] = tabs.map { ["id": $0.id, "url": $0.url ?? NSNull()] as [String: Any] }
+            // Cleanup only closes tabs with a web page's URL; one without would be left open.
+            command["expect"] = tabs.compactMap { tab in tab.url.map { ["id": tab.id, "url": $0] as [String: Any] } }
         }
         send(command, to: instance, window: windowId) { [weak self] in
             guard let self else { return }

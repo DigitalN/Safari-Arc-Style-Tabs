@@ -386,8 +386,8 @@ function handleLateReply(reply, message, milliseconds) {
 }
 
 // Sends a message that the app can safely receive twice, and sends it again, with back-off, until it's
-// delivered or `tries` have failed. Used for `created`: without it, a lost one leaves a bookmark's new
-// tab under Tabs.
+// delivered or `tries` have failed: with 3, the last try ends about 13 s after the first at worst. Used for
+// `created`, without which a lost one leaves a bookmark's new tab under Tabs, and for `cleanupSkipped` (#73).
 async function postUntilDelivered(message, tries = 3) {
     for (let attempt = 0; attempt < tries; attempt++) {
         if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 250 * 2 ** (attempt - 1)));
@@ -639,7 +639,8 @@ function cleanupSkipReason(expected, tab, windowId) {
     if (tab.active) return "active";
     if (tab.audible) return "audible";
     if (tab.pinned) return "pinned";
-    if (tab.status === "loading") return "loading";
+    // Not a tab that's loading: some pages never finish (a camera's MJPEG stream), and would be closed and given back
+    // on every run. A tab just used is active, and one that went to another page has a new URL.
     if ((tab.url ?? null) !== (expected.url ?? null)) return "url";
     return null;
 }
@@ -668,7 +669,7 @@ async function closeIdleTabs(command) {
         }
     }
     if (skipped.length === 0) return;
-    // The app can safely hear this twice, so it's sent again until delivered.
+    // The app can safely hear this twice, so it's tried up to three times, over about 13 s, until delivered.
     postUntilDelivered({ type: "cleanupSkipped", instance, tabIds: skipped.map((entry) => entry.id) });
     // The app took the rows away when it sent the close; the tabs left open come back with the next state.
     scheduleSnapshot(0);
