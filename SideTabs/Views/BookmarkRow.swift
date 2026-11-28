@@ -21,6 +21,8 @@ struct BookmarkRow: View {
     /// Where the "−" is, in sidebar coordinates (the space the row's gesture reports presses in).
     /// Presses on it belong to the button, not the row. Only trusted while the button is showing.
     @State private var closeFrame = CGRect.zero
+    /// Where the speaker is (#89), likewise. Only trusted while it's showing.
+    @State private var muteFrame = CGRect.zero
 
     private var isRenaming: Bool { store.renaming == .bookmark(bookmark.id) }
     private var isSlot: Bool { drag.isSlot(pinned: bookmark.id) }
@@ -32,6 +34,9 @@ struct BookmarkRow: View {
         opensOnRelease = false
         guard !isRenaming else { return false }
         if store.openTab(for: bookmark, inPage: pageWindow) != nil && closeFrame.containsCircle(point) {
+            return false
+        }
+        if store.audio(of: bookmark, inPage: pageWindow)?.shows == true && muteFrame.containsCircle(point) {
             return false
         }
         opensOnRelease = store.pressBookmark(bookmark, command: NSEvent.modifierFlags.contains(.command))
@@ -52,6 +57,7 @@ struct BookmarkRow: View {
 
     var body: some View {
         let openTab = store.openTab(for: bookmark, inPage: pageWindow)
+        let audio = openTab.map { TabAudio([$0]) }
 
         HStack(spacing: 8) {
             FaviconView(iconURL: bookmark.faviconURL, pageURL: bookmark.url)
@@ -65,6 +71,14 @@ struct BookmarkRow: View {
             }
 
             Spacer(minLength: 0)
+
+            if let audio, audio.shows {
+                // Its tab isn't listed under Tabs (#25), so its speaker is here, as on a tab row (#89).
+                SidebarIconButton(systemImage: audio.symbol, help: audio.help, size: 10) {
+                    store.toggleBookmarkTabMute(bookmark.id)
+                }
+                .onSidebarFrame { muteFrame = $0 }
+            }
 
             if openTab != nil && !isRenaming {
                 // Closes the bookmark's tab, like a tab row's close button, and puts the bookmark
@@ -108,7 +122,7 @@ struct BookmarkRow: View {
         // Where the row is, so a middle click on it can be found (SidebarPanel.sendEvent).
         .onWindowFrame { rows.setFrame($0, forBookmark: bookmark.id) }
         .onDisappear { rows.removeBookmark(bookmark.id) }
-        .contextMenu { BookmarkMenu(bookmark: bookmark, isFavorite: false, isOpen: openTab != nil) }
+        .contextMenu { BookmarkMenu(bookmark: bookmark, isFavorite: false, tab: openTab) }
         .help("\(bookmark.title)\n\(bookmark.url)")
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(openTab?.active == true ? [.isButton, .isSelected] : .isButton)
@@ -120,8 +134,8 @@ struct BookmarkRow: View {
 struct BookmarkMenu: View {
     let bookmark: Bookmark
     let isFavorite: Bool
-    /// Whether its tab is open in the window the sidebar shows.
-    let isOpen: Bool
+    /// Its tab in the window the sidebar shows, while it's open there.
+    let tab: BrowserTab?
     @Environment(TabStore.self) private var store
 
     var body: some View {
@@ -139,7 +153,10 @@ struct BookmarkMenu: View {
         } else if !isFavorite, let favorites = store.currentFavoritesList {
             Button("Move to Favorites") { store.moveBookmark(bookmark.id, to: favorites, at: store.bookmarks(in: favorites).count) }
         }
-        if isOpen {
+        if let tab {
+            // Only while its tab is open in the window the sidebar shows (#89).
+            Button("Reload Tab") { store.reloadBookmarkTab(bookmark.id) }
+            Button(tab.muted ? "Unmute Tab" : "Mute Tab") { store.toggleBookmarkTabMute(bookmark.id) }
             Button("Close Tab") { store.closeBookmarkTab(bookmark.id) }
         }
         Button(isFavorite ? "Remove from Favorites" : "Remove from Pinned") { store.removeBookmark(bookmark) }
