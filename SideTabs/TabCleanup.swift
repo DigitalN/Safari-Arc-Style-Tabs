@@ -118,6 +118,7 @@ final class TabCleanup {
     func snapshotsChanged(from old: [String: Snapshot], to new: [String: Snapshot]) {
         guard isOn else { return }
         Self.noteViewing(&lastViewed, from: old, to: new, now: clock())
+        forgetClocksOfTabsInUse(new)
     }
 
     /// What every run does before choosing tabs to close: tabs in use are looked at as of now, so the
@@ -153,9 +154,95 @@ final class TabCleanup {
     }
 
     func remove(_ ids: Set<UUID>) {
+        // An entry taken off the list (reopened, say) isn't listed again by `giveBack`.
+        closing = closing.filter { !ids.contains($0.value.entry.id) }
+        displaced.removeAll { ids.contains($0.entry.id) }
         guard closedTabs.contains(where: { ids.contains($0.id) }) else { return }
         closedTabs.removeAll { ids.contains($0.id) }
         onChange?()
+    }
+
+    /// How long the tabs a run asked the extension to close are remembered, for its report of the ones it left
+    /// open (#73). The extension reports right after closing, and tries twice more, the last about 13 s after the
+    /// first, if it isn't delivered; and after a wake the close itself can take a while to reach the extension.
+    /// Runs come every 5 minutes, and a tab given back gets a fresh clock with its row, so it isn't asked to close
+    /// again within the wait unless its report has come.
+    static let leftOpenReportWait: TimeInterval = 10 * 60
+
+    /// A tab a run asked the extension to close: its entry in the list, and the clock it had, until it's seen in use.
+    struct Closing {
+        let entry: ClosedTab
+        var clock: Date?
+        let sentAt: Date
+    }
+
+    /// The tabs runs asked the extension to close in the last `leftOpenReportWait`, until it says which it left
+    /// open. Not saved: a report never outlives the launch that sent the close.
+    @ObservationIgnored private(set) var closing: [TabKey: Closing] = [:]
+    /// Entries that runs' tabs pushed off the list in the last `leftOpenReportWait` (one entry per page): they come
+    /// back if the tab that took their place is given back.
+    @ObservationIgnored private var displaced: [(entry: ClosedTab, at: Date)] = []
+
+    /// A run is asking the extension to close these tabs, listed as `entries`.
+    func noteClosing(_ entries: [TabKey: ClosedTab]) {
+        let now = clock()
+        closing = closing.filter { now.timeIntervalSince($0.value.sentAt) < Self.leftOpenReportWait }
+        for (key, entry) in entries {
+            closing[key] = Closing(entry: entry, clock: lastViewed[key], sentAt: now)
+        }
+    }
+
+    /// Lists a run's tabs, as `record` does, keeping what they push off the list for `giveBack`.
+    func recordRun(_ closed: [ClosedTab]) {
+        guard !closed.isEmpty else { return }
+        let now = clock()
+        let before = closedTabs
+        record(closed)
+        let kept = Set(closedTabs.map(\.id))
+        displaced = displaced.filter { now.timeIntervalSince($0.at) < Self.leftOpenReportWait }
+            + before.filter { !kept.contains($0.id) }.map { ($0, now) }
+    }
+
+    /// A tab being closed that's seen in use (active, or playing sound) has been looked at since its run: if it's
+    /// given back, it keeps the clock it has now rather than the one from before the run.
+    private func forgetClocksOfTabsInUse(_ snapshots: [String: Snapshot]) {
+        guard closing.contains(where: { $0.value.clock != nil }) else { return }
+        for (instance, snapshot) in snapshots {
+            for window in snapshot.windows where !window.incognito {
+                for tab in window.tabs where Self.isInUse(tab) {
+                    let key = TabKey(instance: instance, tabId: tab.id)
+                    if closing[key]?.clock != nil {
+                        closing[key]?.clock = nil
+                    }
+                }
+            }
+        }
+    }
+
+    /// The extension left these tabs open after all (#73): Safari had them in use, or changed, by the time it
+    /// closed. Off the list, with the clocks they had (unless they've been seen in use since), as for a close that
+    /// didn't reach the extension; and what their entries pushed off the list comes back. Tabs it wasn't asked to
+    /// close in the last `leftOpenReportWait` are left alone, so a report that comes twice changes nothing the second
+    /// time. Says how many it gave back, and how many it left alone.
+    @discardableResult
+    func giveBack(_ keys: [TabKey]) -> (given: Int, ignored: Int) {
+        let now = clock()
+        let found = keys.compactMap { key in
+            closing.removeValue(forKey: key).flatMap { now.timeIntervalSince($0.sentAt) < Self.leftOpenReportWait ? (key, $0) : nil }
+        }
+        guard !found.isEmpty else { return (0, keys.count) }
+        remove(Set(found.map { $0.1.entry.id }))
+        // The list keeps one entry per page: a tab given back may have taken the place of another tab of this run
+        // on the same page, or of an older entry. Those are listed again.
+        let stillClosing = closing.values.filter { now.timeIntervalSince($0.sentAt) < Self.leftOpenReportWait }.map(\.entry)
+        let returning = stillClosing + displaced.filter { now.timeIntervalSince($0.at) < Self.leftOpenReportWait }.map { $0.entry }
+        if !returning.isEmpty {
+            record(returning)
+            let listed = Set(closedTabs.map(\.id))
+            displaced.removeAll { listed.contains($0.entry.id) }
+        }
+        restoreClocks(Dictionary(found.compactMap { key, tab in tab.clock.map { (key, $0) } }, uniquingKeysWith: { max($0, $1) }))
+        return (found.count, keys.count - found.count)
     }
 
     /// Gives tabs back the clocks they had: their close didn't reach the extension (#67), so they're still
@@ -398,19 +485,35 @@ extension TabStore {
             }
         }
         for window in windows {
-            let clocks = cleanup.lastViewed.filter { key, _ in
-                key.instance == window.instance && window.tabs.contains { $0.id == key.tabId }
-            }
-            close(window.tabs, instance: window.instance) { [weak self] in
-                // The tabs are still open (#67): off the list, with the clocks they had, for the next run.
+            // What the sidebar showed can be behind Safari (#73), so the extension closes only the tabs still as
+            // shown, and reports the others (`cleanupLeftOpen`).
+            cleanup.noteClosing(Dictionary(
+                zip(window.tabs, window.closed).map { (TabKey(instance: window.instance, tabId: $0.id), $1) },
+                uniquingKeysWith: { first, _ in first }
+            ))
+            close(window.tabs, instance: window.instance, ifStillIdle: true) { [weak self] in
+                // The tabs are still open (#67): off the list, with the clocks they had, for the next run, as when the
+                // extension leaves them open (and what they pushed off the list comes back).
                 guard let self else { return }
-                cleanup.remove(Set(window.closed.map(\.id)))
-                cleanup.restoreClocks(clocks)
+                cleanup.giveBack(window.tabs.map { TabKey(instance: window.instance, tabId: $0.id) })
                 cleanup.log.notice("\(window.tabs.count) tabs cleanup closed didn't close: the command didn't reach the extension; back in the sidebar and off the list")
             }
         }
-        cleanup.record(closed)
+        cleanup.recordRun(closed)
         cleanup.log.notice("closed \(closed.count) tabs not looked at for \(Int(interval / 3600)) h; \(self.cleanup.closedTabs.count) in the list")
+    }
+
+    /// The extension's report of tabs a run asked it to close that it left open (#73): Safari had them active,
+    /// playing sound or pinned, on another page or in another window, or they were gone. Their rows come back with
+    /// the copy's next state, which the extension sends right after.
+    func cleanupLeftOpen(instance: String, tabIds: [Int]) {
+        let (given, ignored) = cleanup.giveBack(tabIds.map { TabKey(instance: instance, tabId: $0) })
+        if given > 0 {
+            cleanup.log.notice("\(given) tabs cleanup closed were left open: Safari had them in use or changed by then; off the list, with their clocks")
+        }
+        if ignored > 0 {
+            cleanup.log.notice("ignored \(ignored) tabs a report says cleanup left open: none was being closed in the last \(Int(TabCleanup.leftOpenReportWait / 60)) min, or its report came already")
+        }
     }
 
     /// Opens a closed tab's page in a new tab, in a window of the profile it came from if one is open,

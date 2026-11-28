@@ -604,6 +604,23 @@ do {
 }
 
 do {
+    // A press that turns the sidebar on (#91) brings it out once it has its place, as a press does while it's on.
+    check(OverlayReveal.revealsAfterTurningOn(pressedWithSafariInFront: true, safariInFront: true),
+          "turned on with the shortcut over Safari, it comes out")
+    check(!OverlayReveal.revealsAfterTurningOn(pressedWithSafariInFront: false, safariInFront: true),
+          "the menu bar item used from another app only turns it on, even if Safari is in front by the layout")
+    check(!OverlayReveal.revealsAfterTurningOn(pressedWithSafariInFront: false, safariInFront: false),
+          "and with that app still in front")
+    check(!OverlayReveal.revealsAfterTurningOn(pressedWithSafariInFront: true, safariInFront: false),
+          "nor does it come out if another app came to the front before the layout")
+
+    // Brought out that way, it's a fresh overlay's shortcut press: it stays until the pointer has been over it.
+    var reveal = OverlayReveal()
+    check(reveal.toggle() == .reveal && reveal.isPinned, "it comes out as with the shortcut")
+    check(poll(&reveal, overPage) == .none, "and the layout's look at the pointer, away from it, leaves it out")
+}
+
+do {
     // A visit before the shortcut doesn't count for after it.
     var reveal = OverlayReveal()
     _ = poll(&reveal, onStrip)

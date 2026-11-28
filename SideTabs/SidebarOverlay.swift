@@ -205,6 +205,14 @@ nonisolated struct OverlayReveal: Equatable {
         isRevealed || strip.contains(pointer)
     }
 
+    /// After a press of the toolbar button, its shortcut or the menu bar item that turned the sidebar on (#91): whether
+    /// the first layout, when it's an overlay (full screen, or hiding automatically), brings it out, as a press does
+    /// while it's on. Only over Safari: the press came with Safari in front, and Safari still is. The menu bar item used
+    /// from another app turns the sidebar on without bringing it out, since it can't come out over Safari then.
+    static func revealsAfterTurningOn(pressedWithSafariInFront: Bool, safariInFront: Bool) -> Bool {
+        pressedWithSafariInFront && safariInFront
+    }
+
     /// The toolbar button or its shortcut: bring the sidebar out, or put it away.
     mutating func toggle() -> Action {
         if isRevealed {
