@@ -773,6 +773,46 @@ do {
     let settled = ProfileOrder.arranged(oneWork, by: ProfileOrder.merged(twinOrder, with: oneWork))
     check(follow(&twinOrder, oneWork) == ["Work", "Home"] && settled.first?.key == keyB, "its copy is b's: it takes b's place, before Home")
 
+    // Ids carried over crossed. Safari has Personal, A, B, the bar B, Personal, A. In one visit A is deleted, B renamed
+    // B2 and C added: the menu has as many profiles as before, so B2 gets A's id and C gets B's, neither with its copy.
+    // B2 belongs where B was, and C, new, at the end, whichever window shows first.
+    let crossedSafari = [personal, workA, workB]
+    let crossedOrder = ProfileOrder.reordered(nil, to: [workB.id, personal.id, workA.id], profiles: crossedSafari)
+    let crossedRead = ProfileList.reconcile(remembered: crossedSafari, menu: menu([("Personal", true), ("B2", false), ("C", false)]))
+    check(crossedRead.map(\.id) == [personal.id, workA.id, workB.id] && crossedRead.dropFirst().allSatisfy { $0.key == nil },
+          "(B2 gets A's id and C gets B's, without their copies)")
+    let keyC = ProfileKey(rawValue: "CCCCCCCC-0000-0000-0000-000000000000")
+    for b2First in [true, false] {
+        var order: [ProfileOrder.Place]? = crossedOrder
+        var list = crossedRead
+        check(follow(&order, list) == ["C", "Personal", "B2"], "(before either copy is known, each shows in the place of the id it got)")
+        let first: (ProfileKey, UUID) = b2First ? (keyB, workA.id) : (keyC, workB.id)
+        let then: (ProfileKey, UUID) = b2First ? (keyC, workB.id) : (keyB, workA.id)
+        _ = ProfileList.assign(first.0, to: first.1, in: &list)
+        let between = follow(&order, list)
+        check(b2First ? between == ["B2", "Personal", "C"] : between == ["Personal", "B2", "C"],
+              "\(b2First ? "B2" : "C")'s copy known first: \(between)")
+        _ = ProfileList.assign(then.0, to: then.1, in: &list)
+        let settledCrossed = follow(&order, list)
+        check(settledCrossed == ["B2", "Personal", "C"], "\(b2First ? "B2" : "C")'s window first, then the other's: B2 in B's place, C at the end, got \(settledCrossed)")
+        check(follow(&order, list) == settledCrossed, "and it stays")
+    }
+
+    // The user's move wins over a place a profile turns out later to have had: Job, before its copy is known to be
+    // Work's, moved left by the user, stays where they put it.
+    var userMoved: [ProfileOrder.Place]? = ProfileOrder.merged(saved, with: secondRead.profiles)
+    let beforeMove = ProfileOrder.arranged(secondRead.profiles, by: userMoved)
+    check(names(beforeMove) == ["Travel", "Home", "Job", "School"], "(Work's gone, Job still new)")
+    if let jobID = beforeMove.first(where: { $0.name == "Job" })?.id, let left = ProfileOrder.moving(jobID, by: -1, in: beforeMove) {
+        userMoved = ProfileOrder.reordered(userMoved, to: left, profiles: secondRead.profiles)
+        check(userMoved?.count == 4, "a move by the user forgets the dropped places")
+        var withKey = secondRead.profiles
+        _ = ProfileList.assign(keyW, to: jobID, in: &withKey)
+        check(follow(&userMoved, withKey) == ["Travel", "Job", "Home", "School"], "Job's copy turning out to be Work's doesn't undo the move")
+    } else {
+        check(false, "Job can move left")
+    }
+
     // A damaged order: ids listed twice, or ones Safari doesn't have.
     let damaged = [ProfileOrder.Place(id: work.id, key: keyW), ProfileOrder.Place(id: UUID(), key: nil),
                    ProfileOrder.Place(id: work.id, key: keyW), ProfileOrder.Place(id: home.id, key: nil)]
