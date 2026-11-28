@@ -103,9 +103,9 @@ private struct ProfileButtons: View {
 
 /// A profile's SF Symbol in one neutral tint, or its first letter while the symbol hasn't been seen.
 /// Hovering shows its name (names aren't unique, so two can show the same one). It switches on
-/// mouse-down, like every other click in the sidebar. Right-clicking it, or Control-clicking, opens
-/// Move Left and Move Right (#88) without switching or bringing Safari forward. It has no drag: Settings
-/// → Profiles has the list to drag.
+/// mouse-down, like every other click in the sidebar. Right-clicking it opens Move Left and Move Right
+/// (#88) without switching or bringing Safari forward. It has no drag: Settings → Profiles has the list
+/// to drag.
 private struct ProfileButton: View {
     let profile: SafariProfile
     let isCurrent: Bool
@@ -133,15 +133,10 @@ private struct ProfileButton: View {
                     .onChanged { _ in
                         guard !pressed else { return }
                         pressed = true
-                        // Runs while the mouse-down is being dispatched. A Control-click is a right-click: the
-                        // menu below, and no switch.
-                        guard NSApp.currentEvent?.modifierFlags.contains(.control) != true else { return }
                         action()
                     }
                     .onEnded { _ in pressed = false }
             )
-            // The panel doesn't bring Safari forward for a Control-click here, as for a right-click.
-            .controlClickKeepsSafariBehind()
             .contextMenu {
                 Button("Move Left") { move(-1) }
                     .disabled(!canMoveLeft)

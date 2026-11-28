@@ -2,10 +2,11 @@ import SwiftUI
 
 /// Settings → Profiles' list of the profiles, each with its symbol and name, to drag into the order of the buttons
 /// (#88). It's the way to reorder when the bar shows the dropdown in place of the buttons, and works whatever the bar
-/// shows. With one profile there's nothing to order, and it doesn't show.
+/// shows.
 ///
-/// A list of its own, a few rows tall and scrolling past that, so Settings doesn't grow past the screen with many
-/// profiles.
+/// Like the rest of Settings, it doesn't change with what Safari reports: it shows with one profile, or before any is
+/// known, and is always the same height. A list of its own, a few rows tall and scrolling past that, so Settings
+/// doesn't grow with the number of profiles.
 struct ProfileOrderList: View {
     @Environment(SafariProfiles.self) private var profiles
 
@@ -15,32 +16,40 @@ struct ProfileOrderList: View {
 
     var body: some View {
         let shown = profiles.ordered
-        if shown.count > 1 {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Order")
-                Text("Drag the profiles into the order you want for the buttons at the bottom of the sidebar.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                List {
-                    ForEach(shown) { profile in
-                        ProfileOrderRow(profile: profile)
-                            .frame(height: Self.rowHeight)
-                            .accessibilityActions {
-                                if profiles.canMove(profile, by: -1) {
-                                    Button("Move Up") { profiles.move(profile, by: -1) }
-                                }
-                                if profiles.canMove(profile, by: 1) {
-                                    Button("Move Down") { profiles.move(profile, by: 1) }
-                                }
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Order")
+            Text("Drag the profiles into the order you want for the buttons at the bottom of the sidebar.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            List {
+                ForEach(shown) { profile in
+                    ProfileOrderRow(profile: profile)
+                        .frame(height: Self.rowHeight)
+                        .accessibilityActions {
+                            if profiles.canMove(profile, by: -1) {
+                                Button("Move Up") { profiles.move(profile, by: -1) }
                             }
-                    }
-                    .onMove { offsets, destination in
-                        profiles.move(fromOffsets: offsets, toOffset: destination)
-                    }
+                            if profiles.canMove(profile, by: 1) {
+                                Button("Move Down") { profiles.move(profile, by: 1) }
+                            }
+                        }
                 }
-                .listStyle(.bordered(alternatesRowBackgrounds: true))
-                .environment(\.defaultMinListRowHeight, Self.rowHeight)
-                .frame(height: CGFloat(min(shown.count, Self.visibleRows)) * Self.rowHeight + 8)
+                .onMove { offsets, destination in
+                    profiles.move(fromOffsets: offsets, toOffset: destination)
+                }
+            }
+            .listStyle(.bordered(alternatesRowBackgrounds: true))
+            .environment(\.defaultMinListRowHeight, Self.rowHeight)
+            .frame(height: CGFloat(Self.visibleRows) * Self.rowHeight + 8)
+            .overlay {
+                if shown.isEmpty {
+                    // Side Tabs reads Safari's profiles once it has Accessibility access and Safari is open.
+                    Text("Safari's profiles show here once Side Tabs has read them.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding()
+                }
             }
         }
     }

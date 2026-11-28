@@ -331,9 +331,21 @@ extension ProfileList {
 nonisolated struct ProfilesFile: Codable, Equatable {
     /// In Safari's order.
     var profiles: [SafariProfile]
-    /// The order the user put the profiles in, by id (#88, ProfileOrder). Left out of the file until the user moves
-    /// a profile, and optional so a version without it still reads the file.
-    var order: [UUID]?
+    /// The order the user put the profiles in (#88, ProfileOrder). Left out of the file until the user moves a
+    /// profile, and optional so a version without it still reads the file. Read leniently: a damaged order is
+    /// dropped, and the profiles show in Safari's order, rather than losing the file.
+    var order: [ProfileOrder.Place]?
+
+    init(profiles: [SafariProfile], order: [ProfileOrder.Place]? = nil) {
+        self.profiles = profiles
+        self.order = order
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        profiles = try container.decode([SafariProfile].self, forKey: .profiles)
+        order = (try? container.decodeIfPresent([ProfileOrder.Place].self, forKey: .order)) ?? nil
+    }
 
     static var defaultURL: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -352,7 +364,7 @@ nonisolated struct ProfilesFile: Codable, Equatable {
         return file
     }
 
-    static func save(_ profiles: [SafariProfile], order: [UUID]? = nil, to url: URL) throws {
+    static func save(_ profiles: [SafariProfile], order: [ProfileOrder.Place]? = nil, to url: URL) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]

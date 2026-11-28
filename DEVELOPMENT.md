@@ -239,7 +239,9 @@ separate window that the app keeps attached to Safari's window:
     `ProfileBarLayout` keeps the buttons centred and says when a dropdown takes their place.
     `ProfileOrder` keeps the user's order of the buttons (Move Left and Move Right on a button, the
     list in Settings → Profiles) as Safari's profiles change; the buttons, the dropdown and swipe
-    follow it, while switching still finds a profile by its place in File → New Window.
+    follow it, while switching still finds a profile by its place in File → New Window. Log lines
+    name a profile by that place, counting from 0, and add its place in the bar when the user's order
+    puts it elsewhere: `profile 2 (bar 0)`. Never by name.
     When the docked window is one its profile's extension copy can't see (Safari keeps windows that were
     open when the extension reloaded from it), `UnseenWindowTabs` lists its tabs from its tab bar instead.
     What it learns (names, symbols, Safari's order, each profile's extension copy) and the user's order

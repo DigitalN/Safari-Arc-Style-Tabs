@@ -5,32 +5,118 @@ import Foundation
 //
 // Side Tabs keeps Safari's profiles in Safari's order, the order of File → New Window, which a switch needs to find a
 // profile's item there (ProfileSwitcher). The order the buttons, the dropdown's menu, swipe's neighbours and the list
-// in Settings show is kept beside it, as profile ids (`SafariProfile.id`), in profiles.json. Until the user moves a
-// profile there's none, and they show Safari's order.
+// in Settings show is kept beside it in profiles.json, as places, each a profile id (`SafariProfile.id`) and the key of
+// the profile's extension copy once known. Until the user moves a profile there's none, and they show Safari's order.
 //
-// As Safari's profiles change, the order follows by id: a profile Side Tabs still knows keeps its place whatever its
-// name or symbol becomes, a new one goes at the end, and a deleted one drops out. A profile that only looks new to
-// Side Tabs (#46, where a changed icon adds a second button for a profile) goes at the end like any new one, and the
-// one it copies keeps its place.
+// As Safari's profiles change, the order follows them:
+// - A profile Side Tabs still knows keeps its place, whatever its name or symbol becomes.
+// - A new one goes at the end, and a deleted one drops out.
+// - The key, Safari's own UUID for the profile, settles what the id can't. `ProfileList.reconcile` carries an id over
+//   by position, so when several things change in one visit to Safari's Settings a new profile can get a deleted one's
+//   id, or a renamed one a new id. So each place remembers its key, and keeps it for a while after its profile drops
+//   out:
+//   - An id that learns a key other than its place's is another profile: a new one, which goes at the end.
+//   - A profile with a new id, or none known before, that learns the key a dropped place had, takes that place.
+// - A profile that only looks new to Side Tabs (#46, where a changed icon adds a second button for a profile) goes at
+//   the end like any new one, and the one it copies keeps its place.
 
 nonisolated enum ProfileOrder {
-    /// `saved` kept up to date with Safari's list, `profiles`: the ids still listed, in the saved order, then the ones
-    /// it doesn't have yet, in Safari's order. Nil while the user hasn't chosen an order.
-    static func merged(_ saved: [UUID]?, with profiles: [SafariProfile]) -> [UUID]? {
+    /// One place in the order.
+    struct Place: Codable, Equatable, Sendable {
+        /// The profile's id. A dropped place's is its last profile's, which no profile has any longer.
+        var id: UUID
+        /// The profile's extension copy, once known. Kept when the profile forgets it (a rename learns it again).
+        var key: ProfileKey?
+    }
+
+    /// How many dropped places are kept, for profiles that turn out later to be the ones that had them. Past that,
+    /// the ones nearest the start go first.
+    static let droppedKept = 16
+
+    /// `saved` kept up to date with Safari's list, `profiles`. Nil while the user hasn't chosen an order.
+    static func merged(_ saved: [Place]?, with profiles: [SafariProfile]) -> [Place]? {
         guard let saved else { return nil }
-        let listed = Set(profiles.map(\.id))
+        let byID = Dictionary(profiles.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var places: [Place] = []
         var seen = Set<UUID>()
-        // A damaged file could list an id twice; it keeps its first place.
-        var order = saved.filter { listed.contains($0) && seen.insert($0).inserted }
-        order += profiles.map(\.id).filter { !seen.contains($0) }
-        return order
+        /// Listed profiles that keep the place they had.
+        var placed = Set<UUID>()
+        /// Profiles to place by their key, or else at the end: new ones, and ids that turned out to be other profiles.
+        var unplaced = Set<UUID>()
+
+        for var place in saved {
+            // A damaged file could list an id twice; it keeps its first place.
+            guard seen.insert(place.id).inserted else { continue }
+            guard let profile = byID[place.id] else {
+                // Dropped: kept for its key.
+                if place.key != nil { places.append(place) }
+                continue
+            }
+            if let key = profile.key, let had = place.key, key != had {
+                // Another profile has this id now. Its place stays with the key, for the profile it was.
+                places.append(Place(id: UUID(), key: had))
+                unplaced.insert(profile.id)
+                continue
+            }
+            if place.key == nil, profile.key != nil {
+                // A place with no key known yet may be the one a dropped place's key says it is.
+                unplaced.insert(profile.id)
+            }
+            place.key = profile.key ?? place.key
+            places.append(place)
+            placed.insert(place.id)
+        }
+
+        // New profiles, in Safari's order.
+        for profile in profiles where !placed.contains(profile.id) {
+            unplaced.insert(profile.id)
+        }
+        for profile in profiles where unplaced.contains(profile.id) {
+            let current = places.firstIndex { $0.id == profile.id }
+            if let key = profile.key,
+               let dropped = places.firstIndex(where: { $0.key == key && $0.id != profile.id && byID[$0.id] == nil }) {
+                // It's the profile that had this place.
+                places[dropped] = Place(id: profile.id, key: key)
+                if let current { places.remove(at: current) }
+            } else if current == nil {
+                places.append(Place(id: profile.id, key: profile.key))
+            }
+        }
+
+        // A dropped place whose key a listed profile has is no one's: that profile kept its own place.
+        let listedKeys = Set(places.filter { byID[$0.id] != nil }.compactMap(\.key))
+        places.removeAll { byID[$0.id] == nil && ($0.key.map(listedKeys.contains) ?? true) }
+        var excess = places.filter { byID[$0.id] == nil }.count - droppedKept
+        if excess > 0 {
+            places.removeAll { place in
+                guard excess > 0, byID[place.id] == nil else { return false }
+                excess -= 1
+                return true
+            }
+        }
+        return places
     }
 
     /// `profiles`, in Safari's order, put in the order shown: `saved`'s, with any it lacks after it in Safari's order.
-    static func arranged(_ profiles: [SafariProfile], by saved: [UUID]?) -> [SafariProfile] {
-        guard let order = merged(saved, with: profiles) else { return profiles }
+    static func arranged(_ profiles: [SafariProfile], by saved: [Place]?) -> [SafariProfile] {
+        guard let places = merged(saved, with: profiles) else { return profiles }
         let byID = Dictionary(profiles.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        return order.compactMap { byID[$0] }
+        return places.compactMap { byID[$0.id] }
+    }
+
+    /// The order after the user puts the profiles shown in the order `ids`: the profiles' places in that order, with
+    /// the dropped places where they were.
+    static func reordered(_ saved: [Place]?, to ids: [UUID], profiles: [SafariProfile]) -> [Place] {
+        let keys = Dictionary(profiles.map { ($0.id, $0.key) }, uniquingKeysWith: { first, _ in first })
+        guard let current = merged(saved, with: profiles) else {
+            return ids.map { Place(id: $0, key: keys[$0] ?? nil) }
+        }
+        let byID = Dictionary(current.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var next = ids.makeIterator()
+        return current.map { place in
+            guard keys[place.id] != nil, let id = next.next() else { return place }
+            return byID[id] ?? Place(id: id, key: keys[id] ?? nil)
+        }
     }
 
     /// Whether the profile `id` can move `offset` places (-1 left, 1 right) in `shown`, the order shown. Not past
@@ -40,8 +126,8 @@ nonisolated enum ProfileOrder {
         return shown.indices.contains(index + offset) && offset != 0
     }
 
-    /// The order after the profile `id` moves `offset` places in `shown`: Move Left and Move Right on its button.
-    /// Nil when it can't move that way.
+    /// The ids in the order shown after the profile `id` moves `offset` places in `shown`: Move Left and Move Right on
+    /// its button. Nil when it can't move that way.
     static func moving(_ id: UUID, by offset: Int, in shown: [SafariProfile]) -> [UUID]? {
         guard canMove(id, by: offset, in: shown), let index = shown.firstIndex(where: { $0.id == id }) else { return nil }
         var order = shown.map(\.id)
@@ -49,8 +135,8 @@ nonisolated enum ProfileOrder {
         return order
     }
 
-    /// The order after the profiles at `offsets` in `shown` are dragged to `destination`, as SwiftUI's `onMove` says
-    /// it: the position before which they land, counted in the list as it was.
+    /// The ids in the order shown after the profiles at `offsets` in `shown` are dragged to `destination`, as SwiftUI's
+    /// `onMove` says it: the position before which they land, counted in the list as it was.
     static func moving(fromOffsets offsets: IndexSet, toOffset destination: Int, in shown: [SafariProfile]) -> [UUID] {
         let ids = shown.map(\.id)
         let moved = offsets.filter { ids.indices.contains($0) }.map { ids[$0] }
