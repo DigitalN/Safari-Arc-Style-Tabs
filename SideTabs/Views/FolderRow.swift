@@ -3,14 +3,17 @@ import SwiftUI
 /// A folder in the Pinned list (#76). A click anywhere on the row opens or closes it, when the button goes up, so a
 /// press that turns into a drag doesn't. Like every left click on the sidebar, it brings Safari forward
 /// (SidebarPanel). While it's collapsed, a count on the right says how many tabs of the items inside are open in this
-/// window: those tabs aren't listed under Tabs (#25), so without it they'd be shown nowhere.
+/// window: those tabs aren't listed under Tabs (#25), so without it they'd be shown nowhere. For the same reason, while
+/// any of them plays sound or is muted, a speaker beside the count shows it, and a click on it mutes or unmutes them
+/// (#89).
 struct FolderRow: View {
     let folder: PinnedFolder
     let depth: Int
     /// Whether its contents show: it's open, or sprang open during a drag.
     let expanded: Bool
-    /// The tabs of the items inside it, at any depth, that are open in this window.
-    let openTabs: Int
+    /// The tabs of the items inside it, at any depth, that are open in this window, from the pass that lays out the
+    /// rows (`PinnedOutline`).
+    let openTabs: [BrowserTab]
     let list: BookmarkList
 
     @Environment(TabStore.self) private var store
@@ -18,12 +21,42 @@ struct FolderRow: View {
     @Environment(SidebarDrag.self) private var drag
     @State private var hovering = false
     @State private var rowTop: CGFloat = 0
+    /// Where the speaker is, in sidebar coordinates (the space the row's gesture reports presses in). Presses on it
+    /// belong to the speaker, not the row. Only trusted while it's showing.
+    @State private var muteFrame = CGRect.zero
+    /// Whether the press in progress opens or closes the folder when the button goes up: not when it landed on the
+    /// speaker. Every press the row sees sets it.
+    @State private var togglesOnRelease = false
 
     private var isRenaming: Bool { store.renaming == .folder(folder.id) }
     private var isSlot: Bool { drag.isSlot(pinned: folder.id) }
     private var isTucked: Bool { drag.isTucked(folder.id) }
     private var isDropTarget: Bool { drag.pinnedDrop == .into(folder.id) }
-    private var showsCount: Bool { !expanded && openTabs > 0 && !isRenaming }
+    private var showsCount: Bool { !expanded && !openTabs.isEmpty && !isRenaming }
+
+    /// The speaker for the tabs inside, while the folder is collapsed and so doesn't show their rows. Nil when it
+    /// doesn't show.
+    private var audio: TabAudio? {
+        guard showsCount else { return nil }
+        let audio = TabAudio(openTabs)
+        return audio.shows ? audio : nil
+    }
+
+    private func pressBegan(at point: CGPoint) -> Bool {
+        togglesOnRelease = false
+        guard !isRenaming else { return false }
+        if audio != nil && muteFrame.containsCircle(point) {
+            return false
+        }
+        togglesOnRelease = true
+        return true
+    }
+
+    private func released() {
+        guard togglesOnRelease else { return }
+        togglesOnRelease = false
+        toggle()
+    }
 
     private func toggle() {
         guard !isRenaming else { return }
@@ -31,6 +64,8 @@ struct FolderRow: View {
     }
 
     var body: some View {
+        let audio = self.audio
+
         HStack(spacing: 8) {
             // Open while something would be dropped into it, too.
             FolderIcon(isOpen: expanded || isDropTarget, onAccent: isDropTarget)
@@ -45,9 +80,20 @@ struct FolderRow: View {
 
             Spacer(minLength: 0)
 
+            if let audio {
+                // Where a tab row's speaker sits, left of the count.
+                SidebarIconButton(
+                    systemImage: audio.symbol, help: audio.help, size: 10,
+                    style: isDropTarget ? AnyShapeStyle(.white.opacity(0.85)) : AnyShapeStyle(.secondary)
+                ) {
+                    store.toggleMute(inFolder: folder.id)
+                }
+                .onSidebarFrame { muteFrame = $0 }
+            }
+
             if showsCount {
                 // Where a pinned row's "−" sits. It does nothing on hover.
-                Text("\(openTabs)")
+                Text("\(openTabs.count)")
                     .font(.system(size: 11).monospacedDigit())
                     .foregroundStyle(isDropTarget ? AnyShapeStyle(.white.opacity(0.85)) : AnyShapeStyle(.secondary))
                     .frame(minWidth: 20)
@@ -76,18 +122,23 @@ struct FolderRow: View {
             settings: settings,
             rowTop: rowTop,
             dragEnabled: !isRenaming,
-            onPress: { _ in !isRenaming },
-            onClick: toggle
+            onPress: pressBegan(at:),
+            onClick: released
         )
         .onSidebarTop { rowTop = $0 }
-        .contextMenu { FolderMenu(folder: folder, list: list, hasOpenTabs: openTabs > 0) }
+        .contextMenu { FolderMenu(folder: folder, list: list, hasOpenTabs: !openTabs.isEmpty) }
         .help(folder.name)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(folder.name)
-        .accessibilityValue(openTabs > 0 ? "\(expanded ? "expanded" : "collapsed"), \(openTabs) open" : expanded ? "expanded" : "collapsed")
+        .accessibilityValue(!openTabs.isEmpty ? "\(expanded ? "expanded" : "collapsed"), \(openTabs.count) open" : expanded ? "expanded" : "collapsed")
         .accessibilityAddTraits(.isButton)
         .accessibilityAction { toggle() }
         .accessibilityAction(named: expanded ? "Collapse" : "Expand") { toggle() }
+        .accessibilityActions {
+            if let audio {
+                Button(audio.help) { store.toggleMute(inFolder: folder.id) }
+            }
+        }
         .tucked(isTucked)
     }
 }

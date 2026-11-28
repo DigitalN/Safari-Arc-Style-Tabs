@@ -127,7 +127,8 @@ private struct TileGrid: Layout {
 
 /// A favorite's tile: its site's icon. Its tab is like a pinned item's, with #25's rules: the tile
 /// shows a soft tint while its tab is open in this window and a highlight while that tab is active.
-/// There's no room for a "−": a middle click or Close Tab in its menu closes the tab.
+/// There's no room for a "−": a middle click or Close Tab in its menu closes the tab. While its tab plays
+/// sound or is muted, a small speaker badge in the corner shows it, and a click on the badge toggles mute (#89).
 struct FavoriteTile: View {
     static let cornerRadius: CGFloat = 9
     static let iconSize: CGFloat = 20
@@ -144,6 +145,9 @@ struct FavoriteTile: View {
     /// Whether the press in progress opens the favorite when the button goes up (see
     /// `TabStore.pressBookmark`). Every press sets it.
     @State private var opensOnRelease = false
+    /// Where the speaker badge is, in sidebar coordinates (the space the tile's gesture reports presses in). Presses on
+    /// it belong to the badge, not the tile. Only trusted while it's showing.
+    @State private var badgeFrame = CGRect.zero
 
     private var isRenaming: Bool { store.renaming == .bookmark(favorite.id) }
     private var isSlot: Bool { drag.isSlot(favorite: favorite) }
@@ -151,6 +155,9 @@ struct FavoriteTile: View {
     private func pressBegan(at point: CGPoint) -> Bool {
         opensOnRelease = false
         guard !isRenaming else { return false }
+        if store.audio(of: favorite, inPage: pageWindow)?.shows == true && badgeFrame.containsCircle(point) {
+            return false
+        }
         opensOnRelease = store.pressBookmark(favorite, command: NSEvent.modifierFlags.contains(.command))
         return true
     }
@@ -174,6 +181,7 @@ struct FavoriteTile: View {
     var body: some View {
         let openTab = store.openTab(for: favorite, inPage: pageWindow)
         let isActive = openTab?.active == true
+        let audio = openTab.map { TabAudio([$0]) }
         let shape = RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
 
         FaviconView(iconURL: favorite.faviconURL, pageURL: favorite.url, size: Self.iconSize)
@@ -182,6 +190,13 @@ struct FavoriteTile: View {
             .overlay {
                 if isActive {
                     shape.strokeBorder(Color.accentColor.opacity(0.55), lineWidth: 1)
+                }
+            }
+            .overlay(alignment: .topTrailing) {
+                if let audio, audio.shows, !isSlot {
+                    SpeakerBadge(audio: audio) { store.toggleBookmarkTabMute(favorite.id) }
+                        .onSidebarFrame { badgeFrame = $0 }
+                        .padding(3)
                 }
             }
             .opacity(isSlot ? 0 : 1)
@@ -209,12 +224,43 @@ struct FavoriteTile: View {
             // Where the tile is, so a middle click on it can be found (SidebarPanel.sendEvent).
             .onWindowFrame { rows.setFrame($0, forBookmark: favorite.id) }
             .onDisappear { rows.removeBookmark(favorite.id) }
-            .contextMenu { BookmarkMenu(bookmark: favorite, isFavorite: true, isOpen: openTab != nil) }
+            .contextMenu { BookmarkMenu(bookmark: favorite, isFavorite: true, tab: openTab) }
             .help(favorite.title)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(favorite.title)
             .accessibilityAddTraits(isActive ? [.isButton, .isSelected] : .isButton)
             .accessibilityAction { store.open(favorite) }
+            .accessibilityActions {
+                if let audio, audio.shows {
+                    Button(audio.help) { store.toggleBookmarkTabMute(favorite.id) }
+                }
+            }
+    }
+}
+
+/// A favorite's speaker (#89): a tab row's symbol, small, on a disc in the tile's corner so it reads over the tile's
+/// fill in light and dark. Its own button, which the tile's press leaves alone.
+private struct SpeakerBadge: View {
+    static let size: CGFloat = 18
+
+    let audio: TabAudio
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: audio.symbol)
+                .font(.system(size: 8, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: Self.size, height: Self.size)
+                .background(Circle().fill(.background.opacity(hovering ? 1 : 0.85)))
+                .overlay(Circle().strokeBorder(Color.primary.opacity(hovering ? 0.2 : 0.1), lineWidth: 0.5))
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .background(MouseTracking(onHover: { hovering = $0 }))
+        .help(audio.help)
+        .accessibilityLabel(audio.help)
     }
 }
 
