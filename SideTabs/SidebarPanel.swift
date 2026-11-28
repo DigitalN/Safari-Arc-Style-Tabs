@@ -127,10 +127,12 @@ final class SidebarPanel: NSPanel {
     /// nothing about which is on top; so they say where they are instead. Weak, so a gone one drops out.
     fileprivate let safariStaysBehindAreas = NSHashTable<KeepsSafariBehindArea>.weakObjects()
 
-    /// Whether the click lands where a left click leaves Safari where it is (`keepsSafariBehind()`).
+    /// Whether the click lands where a left click leaves Safari where it is (`keepsSafariBehind()`), or a
+    /// Control-click does (`controlClickKeepsSafariBehind()`).
     private func keepsSafariBehind(at event: NSEvent) -> Bool {
-        safariStaysBehindAreas.allObjects.contains { area in
-            area.window === self && !area.isHiddenOrHasHiddenAncestor
+        let control = event.modifierFlags.contains(.control)
+        return safariStaysBehindAreas.allObjects.contains { area in
+            area.window === self && !area.isHiddenOrHasHiddenAncestor && (control || !area.onlyControlClicks)
                 && area.bounds.contains(area.convert(event.locationInWindow, from: nil))
         }
     }
@@ -150,13 +152,22 @@ extension View {
     /// that brings one of Side Tabs' own windows forward (the Settings gear, #43), which Safari would cover.
     /// The click still goes to the SwiftUI view; this only marks where it lands for the panel.
     func keepsSafariBehind() -> some View {
-        background(KeepsSafariBehindMarker())
+        background(KeepsSafariBehindMarker(onlyControlClicks: false))
+    }
+
+    /// A Control-click here doesn't bring Safari forward: it's a right-click, which opens the view's context menu
+    /// (a profile button's Move Left and Move Right, #88) and leaves Safari where it is. Plain clicks still do.
+    func controlClickKeepsSafariBehind() -> some View {
+        background(KeepsSafariBehindMarker(onlyControlClicks: true))
     }
 }
 
 /// The area `keepsSafariBehind()` marks, as big as the view it's behind. It never takes a click, like the
 /// hover views (MouseTracking), so the button in front of it gets every one; it tells the panel it's there.
 final class KeepsSafariBehindArea: NSView {
+    /// Only a Control-click leaves Safari behind (`controlClickKeepsSafariBehind()`).
+    var onlyControlClicks = false
+
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     override func viewDidMoveToWindow() {
@@ -166,8 +177,17 @@ final class KeepsSafariBehindArea: NSView {
 }
 
 private struct KeepsSafariBehindMarker: NSViewRepresentable {
-    func makeNSView(context: Context) -> KeepsSafariBehindArea { KeepsSafariBehindArea() }
-    func updateNSView(_ view: KeepsSafariBehindArea, context: Context) {}
+    let onlyControlClicks: Bool
+
+    func makeNSView(context: Context) -> KeepsSafariBehindArea {
+        let area = KeepsSafariBehindArea()
+        area.onlyControlClicks = onlyControlClicks
+        return area
+    }
+
+    func updateNSView(_ view: KeepsSafariBehindArea, context: Context) {
+        view.onlyControlClicks = onlyControlClicks
+    }
 }
 
 /// Background and clipping for the sidebar content.

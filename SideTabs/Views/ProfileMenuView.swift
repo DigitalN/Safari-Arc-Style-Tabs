@@ -6,7 +6,7 @@ import AppKit
 /// unless a choice in the menu does that itself.
 protocol OpensMenuOnMouseDown: NSView {}
 
-/// The profile dropdown's clickable part (#39): opens a menu of every profile, in Safari's order, each
+/// The profile dropdown's clickable part (#39): opens a menu of every profile, in the bar's order (#88), each
 /// with its symbol (or letter) and name, the current one checked. Choosing one switches to it exactly as
 /// its button would (`SafariProfiles.select`). Reads as a pop-up button: "Profile", and the profile's name.
 final class ProfileMenuView: NSView, OpensMenuOnMouseDown {

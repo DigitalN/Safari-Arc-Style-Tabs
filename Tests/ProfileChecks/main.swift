@@ -3,7 +3,8 @@ import Foundation
 // Checks for the profile buttons (#33): reading Safari's profile identifiers, finding them in its
 // Accessibility tree, keeping the list up to date, telling which profile a window is in, which
 // extension copy is a profile's, when Side Tabs counts as off in a profile, which window a switch
-// brings forward, and what profiles.json keeps across a restart. No Safari involved.
+// brings forward, what profiles.json keeps across a restart, and the user's order of the buttons (#88).
+// No Safari involved.
 //
 // The trees are in ../TabBarFinderChecks/trees, recorded by #28 on Safari 27 with three profiles: the
 // default "Personal" (person.fill), a second "Personal" (person.lanyardcard.fill) and "Work"
@@ -623,6 +624,126 @@ do {
           "after a restart, the same menu keeps everything")
     try? Data("not json".utf8).write(to: url)
     check(ProfilesFile.load(from: url).isEmpty, "a damaged file: no profiles, nothing breaks")
+}
+
+// MARK: - The user's order of the buttons (#88)
+
+do {
+    let home = SafariProfile(name: "Home", isDefault: true, symbol: "house.fill")
+    let work = SafariProfile(name: "Work", isDefault: false, symbol: workSymbol, key: keyW)
+    let travel = SafariProfile(name: "Travel", isDefault: false, symbol: "airplane", key: keyX)
+    let safari = [home, work, travel]
+    func ids(_ list: [SafariProfile]) -> [UUID] { list.map(\.id) }
+    func names(_ list: [SafariProfile]) -> [String] { list.map(\.name) }
+
+    // Until the user moves one, Safari's order.
+    check(ProfileOrder.merged(nil, with: safari) == nil, "no order until the user moves a profile")
+    check(ProfileOrder.arranged(safari, by: nil) == safari, "without one, Safari's order")
+
+    // Move Left and Move Right, disabled at the ends.
+    check(!ProfileOrder.canMove(home.id, by: -1, in: safari) && ProfileOrder.canMove(home.id, by: 1, in: safari), "the first can only move right")
+    check(ProfileOrder.canMove(travel.id, by: -1, in: safari) && !ProfileOrder.canMove(travel.id, by: 1, in: safari), "the last can only move left")
+    check(ProfileOrder.canMove(work.id, by: -1, in: safari) && ProfileOrder.canMove(work.id, by: 1, in: safari), "one in the middle moves either way")
+    check(ProfileOrder.moving(home.id, by: -1, in: safari) == nil && ProfileOrder.moving(travel.id, by: 1, in: safari) == nil, "nothing moves past an end")
+    check(!ProfileOrder.canMove(UUID(), by: 1, in: safari) && !ProfileOrder.canMove(work.id, by: 0, in: safari), "an unknown profile, or no move, can't move")
+    let travelLeft = ProfileOrder.moving(travel.id, by: -1, in: safari)
+    check(travelLeft == [home.id, travel.id, work.id], "Move Left swaps with the one before")
+    let saved = travelLeft!
+    let shown = ProfileOrder.arranged(safari, by: saved)
+    check(names(shown) == ["Home", "Travel", "Work"], "the bar shows the user's order")
+    check(ProfileOrder.moving(home.id, by: 1, in: shown) == [travel.id, home.id, work.id], "Move Right swaps with the one after, in the order shown")
+    check(safari.firstIndex { $0.id == travel.id } == 2, "Safari's list, which a switch finds File → New Window's item by, keeps its own order")
+
+    // The list in Settings: SwiftUI's onMove, whose destination is the place before which the rows land, counted in
+    // the list as it was.
+    let a = SafariProfile(name: "A", isDefault: true), b = SafariProfile(name: "B", isDefault: false)
+    let c = SafariProfile(name: "C", isDefault: false), d = SafariProfile(name: "D", isDefault: false)
+    let four = [a, b, c, d]
+    func dragged(_ offsets: [Int], to destination: Int) -> [String] {
+        let order = ProfileOrder.moving(fromOffsets: IndexSet(offsets), toOffset: destination, in: four)
+        return names(ProfileOrder.arranged(four, by: order))
+    }
+    check(dragged([0], to: 2) == ["B", "A", "C", "D"], "the first dragged down one place")
+    check(dragged([0], to: 4) == ["B", "C", "D", "A"], "the first dragged to the end")
+    check(dragged([3], to: 0) == ["D", "A", "B", "C"], "the last dragged to the top")
+    check(dragged([1], to: 1) == ["A", "B", "C", "D"] && dragged([1], to: 2) == ["A", "B", "C", "D"], "dropped where it was: no change")
+    check(dragged([0, 2], to: 4) == ["B", "D", "A", "C"], "two rows at once keep their order")
+    check(dragged([1], to: 9) == ["A", "C", "D", "B"] && dragged([7], to: 0) == ["A", "B", "C", "D"], "out-of-range drops stay in the list")
+
+    // New profiles go at the end, wherever Safari puts them, in Safari's order; and stay there.
+    let office = SafariProfile(name: "Office", isDefault: false)
+    let school = SafariProfile(name: "School", isDefault: false)
+    let withOffice = [home, office, work, travel]
+    let grown = ProfileOrder.merged(saved, with: withOffice)!
+    check(names(ProfileOrder.arranged(withOffice, by: grown)) == ["Home", "Travel", "Work", "Office"], "a new profile goes at the end, though Safari lists it second")
+    let withBoth = [home, school, office, work, travel]
+    let grownAgain = ProfileOrder.merged(grown, with: withBoth)!
+    check(names(ProfileOrder.arranged(withBoth, by: grownAgain)) == ["Home", "Travel", "Work", "Office", "School"],
+          "a second new one goes after it, though Safari lists it before: the first new one's place was kept")
+    check(names(ProfileOrder.arranged([home, school, office, work, travel], by: saved)) == ["Home", "Travel", "Work", "School", "Office"],
+          "two new at once: at the end, in Safari's order")
+
+    // Deleted profiles drop out; the rest keep their order.
+    let withoutTravel = [home, work]
+    let shrunk = ProfileOrder.merged(saved, with: withoutTravel)!
+    check(shrunk == [home.id, work.id] && ProfileOrder.arranged(withoutTravel, by: saved) == [home, work], "a deleted profile drops out of the order")
+    check(ProfileOrder.merged(saved, with: [home]) == [home.id], "down to one profile")
+
+    // Renamed, and a changed icon: the same profile to Side Tabs, so it keeps its place.
+    let renamedMenu = ProfileList.reconcile(remembered: safari, menu: menu([("Home", true), ("Work", false), ("Holidays", false)]))
+    check(names(ProfileOrder.arranged(renamedMenu, by: saved)) == ["Home", "Holidays", "Work"], "a renamed profile keeps its place")
+    var newIcon = safari
+    newIcon[1].symbol = "star.fill"
+    check(ids(ProfileOrder.arranged(newIcon, by: saved)) == ids(shown), "a profile whose icon changed keeps its place")
+    // #46: a changed icon can make a profile look new, adding a second button for it. The original keeps its place
+    // and the copy goes at the end, like any new profile.
+    let iconRead = ProfileList.update(safari, read: menu([("Home", true), ("Work", false), ("Travel", false)]),
+                                      evidence: ProfileEvidence(toolbars: [.profile(name: "Work", symbol: "star.fill")]),
+                                      missingSince: [:], now: Date(), mayDrop: true)
+    let afterIcon = ProfileOrder.arranged(iconRead.profiles, by: ProfileOrder.merged(saved, with: iconRead.profiles))
+    check(ids(Array(afterIcon.prefix(3))) == ids(shown), "after an icon change, the profiles known before keep their places")
+    check(Set(ids(Array(afterIcon.dropFirst(3)))) == Set(ids(iconRead.profiles)).subtracting(ids(shown)), "and anything that looks new is after them")
+
+    // Two profiles with the same name keep their own places, by id.
+    let personal = SafariProfile(name: "Personal", isDefault: true, symbol: personalSymbol)
+    let second = SafariProfile(name: "Personal", isDefault: false, symbol: secondSymbol, key: keyB)
+    let job = SafariProfile(name: "Work", isDefault: false, symbol: workSymbol, key: keyW)
+    let twins = [personal, second, job]
+    let twinsOrder = [job.id, second.id, personal.id]
+    check(ProfileOrder.arranged(twins, by: twinsOrder).map(\.symbol) == [workSymbol, secondSymbol, personalSymbol], "two named alike, each in its own place")
+    let sameMenu = ProfileList.reconcile(remembered: twins, menu: menu([("Personal", true), ("Personal", false), ("Work", false)]))
+    check(ids(ProfileOrder.arranged(sameMenu, by: twinsOrder)) == twinsOrder, "the same menu read again keeps them apart")
+    let safariMoved = ProfileList.reconcile(remembered: twins, menu: menu([("Personal", true), ("Work", false), ("Personal", false)]))
+    check(ids(ProfileOrder.arranged(safariMoved, by: twinsOrder)) == twinsOrder, "Safari's own order changing doesn't move the buttons")
+    let oneGone = ProfileList.reconcile(remembered: twins, menu: menu([("Personal", true), ("Work", false)]))
+    let left = ProfileOrder.arranged(oneGone, by: ProfileOrder.merged(twinsOrder, with: oneGone))
+    check(left.count == 2 && ids(left) == twinsOrder.filter { id in oneGone.contains { $0.id == id } }, "one of the two deleted: the others keep their order")
+    let thirdTwin = ProfileList.reconcile(remembered: twins, menu: menu([("Personal", true), ("Personal", false), ("Work", false), ("Personal", false)]))
+    let withThird = ProfileOrder.arranged(thirdTwin, by: ProfileOrder.merged(twinsOrder, with: thirdTwin))
+    check(ids(Array(withThird.prefix(3))) == twinsOrder && withThird.count == 4 && withThird[safe: 3]?.name == "Personal", "a third of that name goes at the end")
+
+    // A damaged order: ids listed twice, or ones Safari doesn't have.
+    let damaged = [work.id, UUID(), work.id, home.id]
+    check(ProfileOrder.merged(damaged, with: safari) == [work.id, home.id, travel.id], "a damaged order is cleaned up and still complete")
+
+    // profiles.json keeps the order across a restart, and a version without the key still reads the file.
+    let folder = FileManager.default.temporaryDirectory.appending(path: "profile-order-checks-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let url = folder.appending(path: "profiles.json")
+    do {
+        try ProfilesFile.save(safari, order: saved, to: url)
+    } catch {
+        check(false, "saving failed: \(error)")
+    }
+    let file = ProfilesFile.read(from: url)
+    check(file.profiles == safari && file.order == saved, "the order comes back after a restart, beside Safari's")
+    check(ProfilesFile.load(from: url) == safari, "the profiles alone, in Safari's order")
+    struct EarlierFile: Decodable { var profiles: [SafariProfile] }
+    let earlier = (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode(EarlierFile.self, from: $0) }
+    check(earlier?.profiles == safari, "a version without the order (1.4.0) still reads the file")
+    try? ProfilesFile.save(safari, to: url)
+    let text = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+    check(ProfilesFile.read(from: url).order == nil && !text.contains("\"order\""), "without an order, the key is left out")
 }
 
 // MARK: - Where the buttons go in the bottom bar, and when the dropdown takes over (#39)

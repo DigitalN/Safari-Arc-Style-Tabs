@@ -21,8 +21,17 @@ import os.log
 /// window, and whose switches (the Dock icon, a closed tab reopening) run here like the buttons'.
 @Observable
 final class SafariProfiles {
-    /// In Safari's order.
-    private(set) var profiles: [SafariProfile]
+    /// In Safari's order, the order of File → New Window, which a switch finds a profile's item by. What the bar shows
+    /// is `ordered`.
+    private(set) var profiles: [SafariProfile] {
+        didSet { followSafari() }
+    }
+    /// The user's order (#88), by id: nil until they move a profile. Kept up to date with `profiles` as Safari's
+    /// profiles change (ProfileOrder).
+    private(set) var order: [UUID]? = nil
+    /// The profiles in the order the buttons, the dropdown's menu, swipe and Settings show them: the user's, else
+    /// Safari's.
+    var ordered: [SafariProfile] { ProfileOrder.arranged(profiles, by: order) }
     /// The docked window's profile. Nil for a private window, and while it isn't known.
     private(set) var dockedProfileID: UUID?
     /// The front window's profile while Side Tabs is off in it: the sidebar shows a row to turn it on.
@@ -131,7 +140,9 @@ final class SafariProfiles {
         self.store = store
         self.settings = settings
         self.fileURL = fileURL
-        profiles = ProfilesFile.load(from: fileURL)
+        let file = ProfilesFile.read(from: fileURL)
+        profiles = file.profiles
+        order = ProfileOrder.merged(file.order, with: file.profiles)
         unseenTabs = UnseenWindowTabs(tracker: tracker, store: store)
     }
 
@@ -192,7 +203,7 @@ final class SafariProfiles {
         saveWork?.cancel()
         saveWork = nil
         do {
-            try ProfilesFile.save(profiles, to: fileURL)
+            try ProfilesFile.save(profiles, order: order, to: fileURL)
         } catch {
             log.error("could not save profiles.json: \(error.localizedDescription, privacy: .public)")
         }
@@ -203,6 +214,37 @@ final class SafariProfiles {
         let work = DispatchWorkItem { [weak self] in self?.save() }
         saveWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
+    }
+
+    // MARK: - The user's order (#88)
+
+    /// A profile added goes at the end, one deleted drops out. Saved with the change to `profiles` that caused it.
+    private func followSafari() {
+        let merged = ProfileOrder.merged(order, with: profiles)
+        if merged != order { order = merged }
+    }
+
+    /// Move Left (-1) and Move Right (1) on a profile button.
+    func canMove(_ profile: SafariProfile, by offset: Int) -> Bool {
+        ProfileOrder.canMove(profile.id, by: offset, in: ordered)
+    }
+
+    func move(_ profile: SafariProfile, by offset: Int) {
+        guard let moved = ProfileOrder.moving(profile.id, by: offset, in: ordered) else { return }
+        setOrder(moved)
+    }
+
+    /// A drag in Settings → Profiles' list, which shows `ordered`.
+    func move(fromOffsets offsets: IndexSet, toOffset destination: Int) {
+        setOrder(ProfileOrder.moving(fromOffsets: offsets, toOffset: destination, in: ordered))
+    }
+
+    private func setOrder(_ moved: [UUID]) {
+        // Dropped where it was: nothing changes, and Safari's order isn't fixed in place by it.
+        guard moved != ordered.map(\.id) else { return }
+        order = moved
+        log.notice("the profiles' order changed")
+        scheduleSave()
     }
 
     private func safariQuit() {
@@ -835,7 +877,7 @@ final class SafariProfiles {
     /// way to, else the front window's), in the bar's order, built from what the store has now: nothing here waits on
     /// Safari. Nil when no profile is current (a private window): the swipe does nothing.
     func swipePages() -> (previous: SwipePage?, next: SwipePage?)? {
-        guard let neighbors = ProfileSwipeRules.neighbors(of: highlightedID, in: profiles.map(\.id)) else { return nil }
+        guard let neighbors = ProfileSwipeRules.neighbors(of: highlightedID, in: ordered.map(\.id)) else { return nil }
         let copies = Array(store.liveSnapshots.values)
         func page(_ id: UUID?) -> SwipePage? {
             guard let id, let profile = profiles.first(where: { $0.id == id }) else { return nil }

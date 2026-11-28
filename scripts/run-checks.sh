@@ -127,11 +127,12 @@ swiftc -o "$WORK/overlay-checks" Tests/SidebarOverlayChecks/main.swift SideTabs/
 # Safari's profiles (#33): their identifiers in File → New Window and each window's toolbar, found in
 # trees #28 recorded; keeping the list and profiles.json; which profile a window is in, which extension
 # copy is a profile's, when Side Tabs counts as off in a profile, and which window a switch brings forward.
-# Also where the profile buttons go in the bottom bar, and when a dropdown takes their place (#39).
+# Also where the profile buttons go in the bottom bar, and when a dropdown takes their place (#39), and the user's
+# order of them (#88): Move Left and Move Right, the list in Settings, and keeping it as Safari's profiles change.
 echo "== profiles"
 swiftc -o "$WORK/profile-checks" \
     Tests/ProfileChecks/main.swift SideTabs/ProfileKey.swift SideTabs/SafariProfile.swift \
-    SideTabs/ProfileTree.swift SideTabs/ProfileRules.swift SideTabs/ProfileBarLayout.swift
+    SideTabs/ProfileTree.swift SideTabs/ProfileRules.swift SideTabs/ProfileBarLayout.swift SideTabs/ProfileOrder.swift
 "$WORK/profile-checks"
 
 # "Minimize other profiles' windows" (#42): the current profile, which windows a change of profile minimizes and

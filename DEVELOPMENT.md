@@ -55,7 +55,8 @@ minimizes and brings back, which window a switch brings forward, the list of win
 and how it's matched after a restart, and when a click on Safari's Dock icon opens a window and which presses
 the Dock is asked about at all; what the
 sidebar shows while a switch's window comes back from the Dock, and when Safari's report ends it, or another window
-coming to the front does, and what clicks act on meanwhile; swiping between profiles (which way a gesture goes, the
+coming to the front does, and what clicks act on meanwhile; the user's order of the profile buttons
+and how it follows Safari's profiles as they're added, deleted and renamed; swiping between profiles (which way a gesture goes, the
 halfway-or-flick rule, the ends, what the incoming page shows, which window comes forward, and what the sidebar shows
 after the fingers lift);
 what Check for Updates… shows in each of the updater's states, in the menu and in Settings;
@@ -236,10 +237,13 @@ separate window that the app keeps attached to Safari's window:
     `ProfileSwitcher` brings a profile's window forward in place of the current one, and
     `ProfileRules` decides which profile a window is in and when Side Tabs counts as off in one.
     `ProfileBarLayout` keeps the buttons centred and says when a dropdown takes their place.
+    `ProfileOrder` keeps the user's order of the buttons (Move Left and Move Right on a button, the
+    list in Settings → Profiles) as Safari's profiles change; the buttons, the dropdown and swipe
+    follow it, while switching still finds a profile by its place in File → New Window.
     When the docked window is one its profile's extension copy can't see (Safari keeps windows that were
     open when the extension reloaded from it), `UnseenWindowTabs` lists its tabs from its tab bar instead.
-    What it learns (names, symbols, order, each profile's extension copy) is kept in
-    `profiles.json`, beside `state.json`.
+    What it learns (names, symbols, Safari's order, each profile's extension copy) and the user's order
+    are kept in `profiles.json`, beside `state.json`.
   - With *Minimize other profiles' windows* on, `MinimizeOtherProfiles` keeps the current profile and
     decides when to sweep, `WindowMinimizer` minimizes the other profiles' windows and brings the
     current one's back, on `ProfileReader`'s queue one window at a time, and `MinimizeRules` holds the

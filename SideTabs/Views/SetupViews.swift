@@ -341,6 +341,7 @@ struct SettingsView: View {
             // Shown even with one profile, where it does nothing, so Settings doesn't change with
             // what Safari reports.
             Section("Profiles") {
+                ProfileOrderList()
                 Toggle(isOn: $settings.minimizesOtherProfiles) {
                     Text("Minimize other profiles' windows")
                     Text("When you switch profiles, the other profiles' windows are minimized, so Mission Control shows only the profile you're using. Private and full-screen windows stay open.")

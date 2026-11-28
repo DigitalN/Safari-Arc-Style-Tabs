@@ -3,7 +3,7 @@ import SwiftUI
 
 /// The bar along the bottom of the sidebar. On the left, where Arc keeps its Archive, is the button
 /// for the tabs cleanup closed (while cleanup is on). In the middle, one button per Safari profile,
-/// in Safari's order (#33); on the right, a + for a new profile, with the Settings gear directly
+/// in the user's order, else Safari's (#33, #88); on the right, a + for a new profile, with the Settings gear directly
 /// above it (#43). The + and the gear always show, so the bar is always there; with a single
 /// profile, only they show.
 ///
@@ -86,8 +86,14 @@ private struct ProfileButtons: View {
 
     var body: some View {
         HStack(spacing: ProfileBarLayout.buttonSpacing) {
-            ForEach(profiles.profiles) { profile in
-                ProfileButton(profile: profile, isCurrent: profile.id == profiles.highlightedID) {
+            ForEach(profiles.ordered) { profile in
+                ProfileButton(
+                    profile: profile,
+                    isCurrent: profile.id == profiles.highlightedID,
+                    canMoveLeft: profiles.canMove(profile, by: -1),
+                    canMoveRight: profiles.canMove(profile, by: 1),
+                    move: { profiles.move(profile, by: $0) }
+                ) {
                     profiles.select(profile)
                 }
             }
@@ -97,10 +103,16 @@ private struct ProfileButtons: View {
 
 /// A profile's SF Symbol in one neutral tint, or its first letter while the symbol hasn't been seen.
 /// Hovering shows its name (names aren't unique, so two can show the same one). It switches on
-/// mouse-down, like every other click in the sidebar.
+/// mouse-down, like every other click in the sidebar. Right-clicking it, or Control-clicking, opens
+/// Move Left and Move Right (#88) without switching or bringing Safari forward. It has no drag: Settings
+/// → Profiles has the list to drag.
 private struct ProfileButton: View {
     let profile: SafariProfile
     let isCurrent: Bool
+    let canMoveLeft: Bool
+    let canMoveRight: Bool
+    /// Moves the profile one place: -1 left, 1 right.
+    let move: (Int) -> Void
     let action: () -> Void
     @State private var hovering = false
     @State private var pressed = false
@@ -121,22 +133,41 @@ private struct ProfileButton: View {
                     .onChanged { _ in
                         guard !pressed else { return }
                         pressed = true
+                        // Runs while the mouse-down is being dispatched. A Control-click is a right-click: the
+                        // menu below, and no switch.
+                        guard NSApp.currentEvent?.modifierFlags.contains(.control) != true else { return }
                         action()
                     }
                     .onEnded { _ in pressed = false }
             )
+            // The panel doesn't bring Safari forward for a Control-click here, as for a right-click.
+            .controlClickKeepsSafariBehind()
+            .contextMenu {
+                Button("Move Left") { move(-1) }
+                    .disabled(!canMoveLeft)
+                Button("Move Right") { move(1) }
+                    .disabled(!canMoveRight)
+            }
             .help(profile.name)
             .accessibilityElement()
             .accessibilityLabel(profile.name)
             .accessibilityAddTraits(isCurrent ? [.isButton, .isSelected] : .isButton)
             .accessibilityAction { action() }
+            .accessibilityActions {
+                if canMoveLeft {
+                    Button("Move Left") { move(-1) }
+                }
+                if canMoveRight {
+                    Button("Move Right") { move(1) }
+                }
+            }
     }
 
 }
 
 /// A profile's SF Symbol, or its first letter while the symbol hasn't been seen (or doesn't exist on
-/// this macOS). Without a profile (a private window), a neutral symbol.
-private struct ProfileIcon: View {
+/// this macOS). Without a profile (a private window), a neutral symbol. Settings → Profiles' list shows it too.
+struct ProfileIcon: View {
     let profile: SafariProfile?
 
     var body: some View {
@@ -188,7 +219,7 @@ private struct ProfileDropdown: View {
         .background(MouseTracking(onHover: { hovering = $0 }))
         // The view on top gets the click; it reads as the pop-up button.
         .accessibilityHidden(true)
-        .overlay(ProfileMenuTarget(profiles: profiles.profiles, currentID: profiles.highlightedID, name: current?.name) { profile in
+        .overlay(ProfileMenuTarget(profiles: profiles.ordered, currentID: profiles.highlightedID, name: current?.name) { profile in
             profiles.select(profile)
         })
     }
