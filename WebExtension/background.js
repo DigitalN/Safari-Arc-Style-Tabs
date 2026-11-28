@@ -670,7 +670,8 @@ async function closeIdleTabs(command) {
     }
     if (skipped.length === 0) return;
     // The app can safely hear this twice, so it's tried up to three times, over about 13 s, until delivered.
-    postUntilDelivered({ type: "cleanupSkipped", instance, tabIds: skipped.map((entry) => entry.id) });
+    // `run` says which of the app's runs this answers, so a late try can't match a later run's close of the same tab.
+    postUntilDelivered({ type: "cleanupSkipped", instance, run: command.run ?? null, tabIds: skipped.map((entry) => entry.id) });
     // The app took the rows away when it sent the close; the tabs left open come back with the next state.
     scheduleSnapshot(0);
     const reasons = new Map();

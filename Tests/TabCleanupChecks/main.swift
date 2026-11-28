@@ -584,6 +584,12 @@ func closeCommands(_ commands: [[String: Any]]) -> [[String: Any]] {
     commands.filter { $0["action"] as? String == "close" }
 }
 
+/// The extension's report that it left `tabIds` open, answering the last close cleanup sent.
+func leftOpen(_ store: TabStore, _ commands: [[String: Any]], _ tabIds: [Int], instance: String = "A") {
+    let run = closeCommands(commands).last?["run"] as? String ?? ""
+    send(store, ["type": "cleanupSkipped", "instance": instance, "run": run, "tabIds": tabIds])
+}
+
 func expected(_ command: [String: Any]) -> [String] {
     (command["expect"] as? [[String: Any]] ?? []).map { "\($0["id"] as? Int ?? -1) \($0["url"] as? String ?? "nil")" }
 }
@@ -602,7 +608,7 @@ do {
           "cleanup's close says which window the tabs are in, and the URL the sidebar saw for each (\(expected(close)))")
     check(store.cleanup.closedTabs.count == 2 && tabIds(store) == [1], "the rows go at once, and the tabs are listed")
 
-    send(store, ["type": "cleanupSkipped", "instance": "A", "tabIds": [2, 3]])
+    leftOpen(store, commands(), [2, 3])
     check(store.cleanup.closedTabs.isEmpty, "tabs the extension left open leave the list")
     check(store.cleanup.lastViewed[key(2)] == start && store.cleanup.lastViewed[key(3)] == start,
           "and get back the clocks they had, so they aren't taken for tabs just seen")
@@ -612,7 +618,7 @@ do {
     check(tabIds(store) == [1, 2, 3], "the rows come back with the copy's next state")
     check(store.cleanup.lastViewed[key(2)] == now && store.cleanup.lastViewed[key(3)] == now, "tabs in use are being looked at")
 
-    send(store, ["type": "cleanupSkipped", "instance": "A", "tabIds": [2, 3]])
+    leftOpen(store, commands(), [2, 3])
     check(store.cleanup.closedTabs.isEmpty && store.cleanup.lastViewed[key(2)] == now, "the same report again changes nothing")
 
     now = start + 3 * day + hour
@@ -638,19 +644,19 @@ do {
         windowObject(2, [tabObject(4, window: 2, active: true)]),
     ]))
     check(store.cleanup.lastViewed[key(3)] == now, "the row comes back before the report, as a tab just seen")
-    send(store, ["type": "cleanupSkipped", "instance": "A", "tabIds": [3]])
+    leftOpen(store, commands(), [3])
     check(Set(store.cleanup.closedTabs.map(\.url)) == ["https://example.com/2", "https://example.com/5"],
           "only the tab left open leaves the list")
     check(store.cleanup.lastViewed[key(3)] == now, "and, seen active since the run, it keeps the clock it has now")
 
     // A report about tabs cleanup didn't ask to close, or another copy's, changes nothing.
-    send(store, ["type": "cleanupSkipped", "instance": "A", "tabIds": [1, 4]])
-    send(store, ["type": "cleanupSkipped", "instance": "B", "tabIds": [2, 5]])
+    leftOpen(store, commands(), [1, 4])
+    leftOpen(store, commands(), [2, 5], instance: "B")
     check(store.cleanup.closedTabs.count == 2, "a report of tabs that weren't being closed changes nothing")
 
     // Nor one that comes long after the close.
     now += TabCleanup.leftOpenReportWait + 1
-    send(store, ["type": "cleanupSkipped", "instance": "A", "tabIds": [2]])
+    leftOpen(store, commands(), [2])
     check(store.cleanup.closedTabs.contains { $0.url == "https://example.com/2" }, "a report after the wait is ignored")
     now = start
 }
@@ -693,7 +699,7 @@ do {
     let leftTab2 = now
     send(store, snapshotObject(seq: 3, [windowObject(1, [tabObject(1, active: true), tabObject(2), tabObject(3)])]))
     now += 10
-    send(store, ["type": "cleanupSkipped", "instance": "A", "tabIds": [2, 3]])
+    leftOpen(store, commands(), [2, 3])
     check(store.cleanup.closedTabs.isEmpty, "the late report still takes both off the list")
     check(store.cleanup.lastViewed[key(2)] == leftTab2, "a tab seen in use since the run keeps the clock it has now")
     check(store.cleanup.lastViewed[key(3)] == start, "one that wasn't gets back the clock from before the run")
@@ -717,11 +723,11 @@ do {
     store.runCleanup(after: day)
     check(closedIds(commands()) == [[2, 3]] && store.cleanup.closedTabs.filter { $0.url == same }.count == 1,
           "both close, and the list has one entry for their page")
-    send(store, ["type": "cleanupSkipped", "instance": "A", "tabIds": [2]])
+    leftOpen(store, commands(), [2])
     let entries = store.cleanup.closedTabs.filter { $0.url == same }
     check(entries.count == 1 && entries[0].closedAt == now, "tab 3, which did close, is still listed, so it can be reopened")
     check(store.cleanup.closedTabs.contains(otherPage), "and the rest of the list is as it was")
-    send(store, ["type": "cleanupSkipped", "instance": "A", "tabIds": [3]])
+    leftOpen(store, commands(), [3])
     check(store.cleanup.closedTabs.filter { $0.url == same } == [older],
           "if both were left open, the older entry their page pushed off the list comes back")
     now = start
@@ -731,27 +737,139 @@ do {
     // A report can come minutes late: the close itself can take a while after a wake, and the report is tried three
     // times. One within the wait is taken; one after it is ignored.
     now = start
-    let (store, _) = makeStore()
+    let (store, commands) = makeStore()
     send(store, simpleSnapshot(seq: 1, active: 1))
     now = start + 2 * day
     store.runCleanup(after: day)
     now += 5 * minute
-    send(store, ["type": "cleanupSkipped", "instance": "A", "tabIds": [2]])
+    leftOpen(store, commands(), [2])
     check(store.cleanup.closedTabs.map(\.url) == ["https://example.com/3"], "a report five minutes after the close is taken")
     now += TabCleanup.leftOpenReportWait
-    send(store, ["type": "cleanupSkipped", "instance": "A", "tabIds": [3]])
+    leftOpen(store, commands(), [3])
     check(store.cleanup.closedTabs.map(\.url) == ["https://example.com/3"], "one after the wait is ignored")
 
     // An entry reopened from the list isn't listed again by a later report about another tab of its run.
     now = start
-    let (other, _) = makeStore()
+    let (other, otherCommands) = makeStore()
     send(other, simpleSnapshot(seq: 1, active: 1))
     now = start + 2 * day
     other.runCleanup(after: day)
     let reopened = other.cleanup.closedTabs.first { $0.url == "https://example.com/3" }!
     other.reopen(reopened)
-    send(other, ["type": "cleanupSkipped", "instance": "A", "tabIds": [2]])
+    leftOpen(other, otherCommands(), [2])
     check(other.cleanup.closedTabs.isEmpty, "a tab reopened from the list doesn't come back to it")
+    now = start
+}
+
+do {
+    // An entry the user takes off the list doesn't come back when a report gives back another tab: neither an older
+    // entry for its page that a run pushed off the list, nor another tab of the run on its page.
+    now = start
+    let p = "https://example.com/p"
+    let q = "https://example.com/q"
+
+    // Remove from List, with an older entry for the page pushed off.
+    let (store, commands) = makeStore()
+    store.cleanup.record([ClosedTab(title: "Older", url: p, closedAt: start - hour)])
+    send(store, snapshotObject(seq: 1, [windowObject(1, [tabObject(1, active: true), tabObject(2, url: p), tabObject(3, url: q)])]))
+    now = start + 2 * day
+    store.runCleanup(after: day)
+    let removed = store.cleanup.closedTabs.first { $0.url == p }!
+    store.cleanup.remove(removed.id)
+    leftOpen(store, commands(), [3])
+    check(store.cleanup.closedTabs.isEmpty, "a page removed from the list stays off it, older entry and all (\(store.cleanup.closedTabs.map(\.title)))")
+
+    // Reopened, with another tab of the run on the page.
+    now = start
+    let (other, otherCommands) = makeStore()
+    send(other, snapshotObject(seq: 1, [windowObject(1, [tabObject(1, active: true), tabObject(2, url: p), tabObject(3, url: p), tabObject(4, url: q)])]))
+    now = start + 2 * day
+    other.runCleanup(after: day)
+    other.reopen(other.cleanup.closedTabs.first { $0.url == p }!)
+    leftOpen(other, otherCommands(), [4])
+    check(other.cleanup.closedTabs.isEmpty, "a page reopened from the list stays off it, though another tab on it closed too")
+    now = start
+}
+
+do {
+    // The row of a tab left open comes back idle before the report: it gets the clock from before the run once the
+    // report comes. Looked at in between, it keeps the newer clock; and without a report it keeps the new one.
+    now = start
+    let (store, commands) = makeStore()
+    send(store, snapshotObject(seq: 1, [windowObject(1, [tabObject(1, active: true), tabObject(2), tabObject(3), tabObject(4)])]))
+    now = start + 2 * day
+    store.runCleanup(after: day)
+    let back = now
+    send(store, snapshotObject(seq: 2, [windowObject(1, [tabObject(1, active: true), tabObject(2), tabObject(3), tabObject(4)])]))
+    check(store.cleanup.lastViewed[key(2)] == back, "rows that come back start new clocks, as for tabs just seen")
+    now += minute
+    send(store, snapshotObject(seq: 3, [windowObject(1, [tabObject(1), tabObject(2), tabObject(3, active: true), tabObject(4)])]))
+    now += minute
+    let leftTab3 = now
+    send(store, snapshotObject(seq: 4, [windowObject(1, [tabObject(1, active: true), tabObject(2), tabObject(3), tabObject(4)])]))
+    now += minute
+    leftOpen(store, commands(), [2, 3])
+    check(store.cleanup.lastViewed[key(2)] == start, "an idle tab gets the clock from before the run with the report")
+    check(store.cleanup.lastViewed[key(3)] == leftTab3, "one looked at since its row came back keeps the newer clock")
+    check(store.cleanup.lastViewed[key(4)] == back, "and one with no report keeps the clock it came back with")
+    now = start
+}
+
+do {
+    // A report is tried again if its reply is late. A try that lands after the next run closed the same tab again
+    // answers the first run, and doesn't take back the second's close.
+    now = start
+    let (store, commands) = makeStore()
+    send(store, simpleSnapshot(seq: 1, active: 1))
+    now = start + 2 * day
+    store.runCleanup(after: day)
+    let firstRun = closeCommands(commands()).last?["run"] as? String
+    check(firstRun != nil, "cleanup's close names its run")
+    let firstReport: [String: Any] = ["type": "cleanupSkipped", "instance": "A", "run": firstRun ?? "", "tabIds": [2]]
+    send(store, firstReport)
+    // Tab 2 was on another page by then; it's back, idle, with the clock from before the run.
+    send(store, snapshotObject(seq: 2, [windowObject(1, [tabObject(1, active: true), tabObject(2)])]))
+    check(store.cleanup.lastViewed[key(2)] == start, "a tab given back before its row returns keeps the clock from before the run")
+    now += 5
+    store.runCleanup(after: day)
+    let secondRun = closeCommands(commands()).last?["run"] as? String
+    check(closedIds(commands()).last == [2] && secondRun != firstRun, "the next run closes it again, as a run of its own")
+    send(store, firstReport)
+    check(store.cleanup.closedTabs.map(\.url) == ["https://example.com/2", "https://example.com/3"],
+          "the first run's report, tried again, doesn't take back the second run's close")
+    now = start
+}
+
+do {
+    // Entries listed again after a give-back come out in the same order every time: newest first, then by page.
+    var orders: Set<[String]> = []
+    for _ in 0..<20 {
+        now = start
+        let (store, commands) = makeStore()
+        let p = "https://example.com/p"
+        let r = "https://example.com/r"
+        send(store, snapshotObject(seq: 1, [windowObject(1, [tabObject(1, active: true), tabObject(2, url: r), tabObject(3, url: r),
+                                                             tabObject(4, url: p), tabObject(5, url: p)])]))
+        now = start + 2 * day
+        store.runCleanup(after: day)
+        leftOpen(store, commands(), [2, 4])
+        orders.insert(store.cleanup.closedTabs.map(\.url))
+    }
+    check(orders == [["https://example.com/p", "https://example.com/r"]], "the list's order doesn't depend on chance (\(orders))")
+    now = start
+}
+
+do {
+    // A close that doesn't reach the extension gives its tabs back however late that's known (#67).
+    now = start
+    let (store, _, failures) = makeFailingStore()
+    send(store, simpleSnapshot(seq: 1, active: 1))
+    now = start + 2 * day
+    store.runCleanup(after: day)
+    now += TabCleanup.leftOpenReportWait + hour
+    failures().last?()
+    check(store.cleanup.closedTabs.isEmpty && store.cleanup.lastViewed[key(2)] == start,
+          "a failure known after the report wait still takes the tabs off the list, with their clocks")
     now = start
 }
 
