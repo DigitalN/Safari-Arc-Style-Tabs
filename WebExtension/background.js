@@ -564,7 +564,11 @@ async function runCommand(command, via = "unknown") {
             break;
 
         case "close":
-            await browser.tabs.remove(command.tabIds ?? [command.tabId]);
+            if (Array.isArray(command.expect)) {
+                await closeIdleTabs(command);
+            } else {
+                await browser.tabs.remove(command.tabIds ?? [command.tabId]);
+            }
             break;
 
         case "create": {
@@ -622,6 +626,55 @@ async function runCommand(command, via = "unknown") {
         // Whatever the app assumed is now wrong; send it the truth.
         scheduleSnapshot(0);
     }
+}
+
+// Tab cleanup's close (#73). The app picks the tabs nobody has looked at from what this copy last told it, which can
+// be behind Safari: a tab clicked in Safari's own tab bar right after the Mac wakes, the screen unlocks or Safari is
+// shown again is active in Safari before the report of that click reaches the app. So each tab is read from Safari
+// just before closing, and left open if it's no longer what the app saw. `expect` has each tab's id and the URL the
+// app saw; `windowId` is the window they were in. Returns why a tab stays open, or null to close it.
+function cleanupSkipReason(expected, tab, windowId) {
+    if (!tab) return "gone";
+    if (tab.windowId !== windowId) return "moved";
+    if (tab.active) return "active";
+    if (tab.audible) return "audible";
+    if (tab.pinned) return "pinned";
+    if (tab.status === "loading") return "loading";
+    if ((tab.url ?? null) !== (expected.url ?? null)) return "url";
+    return null;
+}
+
+// Closes the tabs in a cleanup's `close` that are still as the app saw them, and tells the app which ones it left open,
+// so it takes them off its list of closed tabs and gives them back their clocks. Safari is read once per tab, all at
+// once, with no further message to the app before the close.
+async function closeIdleTabs(command) {
+    const expected = command.expect.filter((entry) => entry && Number.isInteger(entry.id));
+    const current = await Promise.all(expected.map((entry) => browser.tabs.get(entry.id).catch(() => null)));
+    const skipped = [];
+    const closing = [];
+    expected.forEach((entry, i) => {
+        const reason = cleanupSkipReason(entry, current[i], command.windowId);
+        if (reason) skipped.push({ id: entry.id, reason });
+        else closing.push(entry.id);
+    });
+    if (closing.length > 0) {
+        try {
+            await browser.tabs.remove(closing);
+        } catch (error) {
+            console.warn("Side Tabs: cleanup could not close tabs", error);
+            // Whichever are still there stayed open too.
+            const left = await Promise.all(closing.map((id) => browser.tabs.get(id).then((tab) => (tab ? id : null), () => null)));
+            left.filter((id) => id != null).forEach((id) => skipped.push({ id, reason: "failed" }));
+        }
+    }
+    if (skipped.length === 0) return;
+    // The app can safely hear this twice, so it's sent again until delivered.
+    postUntilDelivered({ type: "cleanupSkipped", instance, tabIds: skipped.map((entry) => entry.id) });
+    // The app took the rows away when it sent the close; the tabs left open come back with the next state.
+    scheduleSnapshot(0);
+    const reasons = new Map();
+    skipped.forEach((entry) => reasons.set(entry.reason, (reasons.get(entry.reason) ?? 0) + 1));
+    logToApp(`cleanup left ${skipped.length} of ${expected.length} tabs open: ${[...reasons].map(([reason, count]) => `${count} ${reason}`).join(", ")}`);
 }
 
 async function duplicateTab(tabId) {

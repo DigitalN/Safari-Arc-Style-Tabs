@@ -578,6 +578,83 @@ do {
     now = start
 }
 
+// MARK: - Tabs Safari had in use by the time of the close (#73)
+
+func closeCommands(_ commands: [[String: Any]]) -> [[String: Any]] {
+    commands.filter { $0["action"] as? String == "close" }
+}
+
+func expected(_ command: [String: Any]) -> [String] {
+    (command["expect"] as? [[String: Any]] ?? []).map { "\($0["id"] as? Int ?? -1) \($0["url"] as? String ?? "nil")" }
+}
+
+do {
+    // A run whose tabs are all left open: the Mac woke, and before the copy's report of it reached the app the user
+    // clicked tab 2 in Safari's own tab bar, and tab 3 started playing sound. The extension reads each tab from Safari
+    // before closing it, and says it left both open.
+    now = start
+    let (store, commands) = makeStore()
+    send(store, simpleSnapshot(seq: 1, active: 1))
+    now = start + 2 * day
+    store.runCleanup(after: day)
+    let close = closeCommands(commands()).last ?? [:]
+    check(close["windowId"] as? Int == 1 && expected(close) == ["2 https://example.com/2", "3 https://example.com/3"],
+          "cleanup's close says which window the tabs are in, and the URL the sidebar saw for each (\(expected(close)))")
+    check(store.cleanup.closedTabs.count == 2 && tabIds(store) == [1], "the rows go at once, and the tabs are listed")
+
+    send(store, ["type": "cleanupSkipped", "instance": "A", "tabIds": [2, 3]])
+    check(store.cleanup.closedTabs.isEmpty, "tabs the extension left open leave the list")
+    check(store.cleanup.lastViewed[key(2)] == start && store.cleanup.lastViewed[key(3)] == start,
+          "and get back the clocks they had, so they aren't taken for tabs just seen")
+
+    // The copy's next state brings the rows back, with tab 2 now active and 3 playing sound.
+    send(store, snapshotObject(seq: 2, [windowObject(1, [tabObject(1), tabObject(2, active: true), tabObject(3, audible: true)])]))
+    check(tabIds(store) == [1, 2, 3], "the rows come back with the copy's next state")
+    check(store.cleanup.lastViewed[key(2)] == now && store.cleanup.lastViewed[key(3)] == now, "tabs in use are being looked at")
+
+    send(store, ["type": "cleanupSkipped", "instance": "A", "tabIds": [2, 3]])
+    check(store.cleanup.closedTabs.isEmpty && store.cleanup.lastViewed[key(2)] == now, "the same report again changes nothing")
+
+    now = start + 3 * day + hour
+    store.runCleanup(after: day)
+    check(closedIds(commands()).last == [1], "a later run leaves the tabs in use open, as the sidebar now shows")
+    now = start
+}
+
+do {
+    // Some tabs left open, in one window of two, and the report coming after the copy's next state.
+    now = start
+    let (store, commands) = makeStore()
+    send(store, snapshotObject(seq: 1, [
+        windowObject(1, [tabObject(1, active: true), tabObject(2), tabObject(3)]),
+        windowObject(2, [tabObject(4, window: 2, active: true), tabObject(5, window: 2)]),
+    ]))
+    now = start + 2 * day
+    store.runCleanup(after: day)
+    check(closedIds(commands()) == [[2, 3], [5]], "cleanup closes each window's idle tabs")
+    // Tab 3 had become the active tab; 2 and 5 closed.
+    send(store, snapshotObject(seq: 2, [
+        windowObject(1, [tabObject(1), tabObject(3, active: true)]),
+        windowObject(2, [tabObject(4, window: 2, active: true)]),
+    ]))
+    check(store.cleanup.lastViewed[key(3)] == now, "the row comes back before the report, as a tab just seen")
+    send(store, ["type": "cleanupSkipped", "instance": "A", "tabIds": [3]])
+    check(Set(store.cleanup.closedTabs.map(\.url)) == ["https://example.com/2", "https://example.com/5"],
+          "only the tab left open leaves the list")
+    check(store.cleanup.lastViewed[key(3)] == start, "and it gets its clock back")
+
+    // A report about tabs cleanup didn't ask to close, or another copy's, changes nothing.
+    send(store, ["type": "cleanupSkipped", "instance": "A", "tabIds": [1, 4]])
+    send(store, ["type": "cleanupSkipped", "instance": "B", "tabIds": [2, 5]])
+    check(store.cleanup.closedTabs.count == 2, "a report of tabs that weren't being closed changes nothing")
+
+    // Nor one that comes long after the close.
+    now += TabCleanup.leftOpenReportWait + 1
+    send(store, ["type": "cleanupSkipped", "instance": "A", "tabIds": [2]])
+    check(store.cleanup.closedTabs.contains { $0.url == "https://example.com/2" }, "a report after the wait is ignored")
+    now = start
+}
+
 // MARK: - Copies of the extension that go quiet (#31)
 
 do {

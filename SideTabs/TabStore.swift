@@ -364,6 +364,13 @@ final class TabStore {
             onToggleSidebar?()
             return [:]
 
+        case "cleanupSkipped":
+            // Tabs cleanup asked to close that Safari had in use or changed by then (#73).
+            if let instance = object["instance"] as? String, let tabIds = object["tabIds"] as? [Int] {
+                cleanupLeftOpen(instance: instance, tabIds: tabIds)
+            }
+            return [:]
+
         case "created":
             if let requestId = object["requestId"] as? String,
                let instance = object["instance"] as? String,
@@ -1960,8 +1967,9 @@ final class TabStore {
     }
 
     /// Closes tabs of one window. The rows go at once; if the command can't reach the extension, they come back
-    /// (#67), and `ifFailed` runs.
-    func close(_ tabs: [BrowserTab], instance: String, ifFailed: (() -> Void)? = nil) {
+    /// (#67), and `ifFailed` runs. `ifStillIdle` (tab cleanup, #73): the extension closes only the tabs Safari still has
+    /// as the sidebar showed them, and reports the others (`cleanupLeftOpen`).
+    func close(_ tabs: [BrowserTab], instance: String, ifStillIdle: Bool = false, ifFailed: (() -> Void)? = nil) {
         guard let windowId = tabs.first?.windowId else { return }
         let ids = Set(tabs.map(\.id))
         mutateWindow(instance: instance, windowId: windowId) { window in
@@ -1978,7 +1986,12 @@ final class TabStore {
         // A bookmark whose tab this was is closed again at once, so a click on it opens its saved page.
         var unlinked = BookmarkTabs.Unlinked()
         changeBookmarkTabs { unlinked = $0.unlink(ids.map { TabKey(instance: instance, tabId: $0) }) }
-        send(["action": "close", "tabIds": Array(ids)], to: instance, window: windowId) { [weak self] in
+        var command: [String: Any] = ["action": "close", "tabIds": Array(ids)]
+        if ifStillIdle {
+            command["windowId"] = windowId
+            command["expect"] = tabs.map { ["id": $0.id, "url": $0.url ?? NSNull()] as [String: Any] }
+        }
+        send(command, to: instance, window: windowId) { [weak self] in
             guard let self else { return }
             // The tabs are still open, and still their bookmarks'.
             let bookmarks = Set(bookmarkLists.all.map(\.id))
