@@ -367,7 +367,7 @@ final class TabStore {
         case "cleanupSkipped":
             // Tabs cleanup asked to close that Safari had in use or changed by then (#73).
             if let instance = object["instance"] as? String, let tabIds = object["tabIds"] as? [Int] {
-                cleanupLeftOpen(instance: instance, tabIds: tabIds)
+                cleanupLeftOpen(instance: instance, tabIds: tabIds, run: object["run"] as? String)
             }
             return [:]
 
@@ -1967,9 +1967,9 @@ final class TabStore {
     }
 
     /// Closes tabs of one window. The rows go at once; if the command can't reach the extension, they come back
-    /// (#67), and `ifFailed` runs. `ifStillIdle` (tab cleanup, #73): the extension closes only the tabs Safari still has
+    /// (#67), and `ifFailed` runs. `cleanupRun` (tab cleanup, #73): the extension closes only the tabs Safari still has
     /// as the sidebar showed them, and reports the others (`cleanupLeftOpen`).
-    func close(_ tabs: [BrowserTab], instance: String, ifStillIdle: Bool = false, ifFailed: (() -> Void)? = nil) {
+    func close(_ tabs: [BrowserTab], instance: String, cleanupRun: String? = nil, ifFailed: (() -> Void)? = nil) {
         guard let windowId = tabs.first?.windowId else { return }
         let ids = Set(tabs.map(\.id))
         mutateWindow(instance: instance, windowId: windowId) { window in
@@ -1987,7 +1987,8 @@ final class TabStore {
         var unlinked = BookmarkTabs.Unlinked()
         changeBookmarkTabs { unlinked = $0.unlink(ids.map { TabKey(instance: instance, tabId: $0) }) }
         var command: [String: Any] = ["action": "close", "tabIds": Array(ids)]
-        if ifStillIdle {
+        if let cleanupRun {
+            command["run"] = cleanupRun
             command["windowId"] = windowId
             // Cleanup only closes tabs with a web page's URL; one without would be left open.
             command["expect"] = tabs.compactMap { tab in tab.url.map { ["id": tab.id, "url": $0] as [String: Any] } }

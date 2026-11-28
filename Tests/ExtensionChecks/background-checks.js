@@ -1251,7 +1251,7 @@ async function settled(page) {
             const page = load({ tabList, queryDelay: 2 });
             await settled(page);
             await page.run({
-                id: `cleanup-${reason}`, action: "close", tabIds: [2, 3], windowId: 1,
+                id: `cleanup-${reason}`, action: "close", tabIds: [2, 3], windowId: 1, run: `run-${reason}`,
                 expect: [{ id: 2, url: "https://example.com/2" }, { id: 3, url: "https://example.com/3" }],
             });
             await sleep(40);
@@ -1259,6 +1259,7 @@ async function settled(page) {
             const reports = page.ofType("cleanupSkipped");
             check(reports.length === 1 && JSON.stringify(reports[0].tabIds) === "[3]" && reports[0].instance === "test-instance",
                 `a tab that ${what} is reported as left open (${JSON.stringify(reports)})`);
+            check(reports[0]?.run === `run-${reason}`, `the report names the app's run it answers (${reports[0]?.run})`);
             const logged = page.ofType("log").map((message) => message.message).find((message) => message.startsWith("cleanup left"));
             check(logged === `cleanup left 1 of 2 tabs open: 1 ${reason}`, `the log says why, without anything about the tab (${logged})`);
             check(page.states().length >= 1, `the state goes to the app after, so the row left open comes back (${reason})`);
