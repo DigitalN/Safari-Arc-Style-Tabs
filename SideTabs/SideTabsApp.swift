@@ -29,6 +29,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let rows = SidebarRows()
     private(set) lazy var updater = Updater(settings: settings)
     private lazy var tabCleanup = TabCleanupScheduler(store: store, settings: settings)
+    /// "Close folders when Safari opens" (#90).
+    private lazy var foldersOnSafariLaunch = FoldersOnSafariLaunch(store: store) { [settings] in settings.closesFoldersWhenSafariOpens }
 
     private let bridge = ExtensionBridge()
     private let tracker = SafariTracker()
@@ -53,6 +55,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if !AppLocation.isInApplicationsFolder, AppLocation.offerToMove() {
             return
         }
+        // Before the sidebar first shows, so it never shows folders that are about to close.
+        foldersOnSafariLaunch.start()
 
         let panel = SidebarPanel(rootView: SidebarView()
             .environment(store)

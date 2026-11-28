@@ -323,6 +323,7 @@ struct SettingsView: View {
                     Text("Every tab").tag(AppSettings.CloseButtonMode.always)
                 }
                 Toggle("Show Favorites and Pinned", isOn: $settings.showBookmarks)
+                Toggle("Close folders when Safari opens", isOn: $settings.closesFoldersWhenSafariOpens)
             }
 
             Section("Tabs") {

@@ -34,6 +34,11 @@ final class AppSettings {
         didSet { defaults.set(showBookmarks, forKey: "showBookmarks") }
     }
 
+    /// Close every folder in every profile's Pinned list each time Safari launches (#90, FoldersOnSafariLaunch).
+    var closesFoldersWhenSafariOpens: Bool {
+        didSet { defaults.set(closesFoldersWhenSafariOpens, forKey: "closeFoldersWhenSafariOpens") }
+    }
+
     /// Close tabs nobody has looked at for `unviewedTabInterval` (TabCleanup.swift).
     var closesUnviewedTabs: Bool {
         didSet { defaults.set(closesUnviewedTabs, forKey: "closeUnviewedTabs") }
@@ -97,6 +102,7 @@ final class AppSettings {
             "sidebarWidth": 260.0,
             "closeButtonMode": CloseButtonMode.hover.rawValue,
             "showBookmarks": true,
+            "closeFoldersWhenSafariOpens": false,
             "closeUnviewedTabs": false,
             "closeUnviewedTabsAfter": CleanupInterval.oneDay.rawValue,
             "minimizesOtherProfiles": false,
@@ -108,6 +114,7 @@ final class AppSettings {
         width = defaults.double(forKey: "sidebarWidth").clamped(to: Self.widthRange)
         closeButtonMode = CloseButtonMode(rawValue: defaults.string(forKey: "closeButtonMode") ?? "") ?? .hover
         showBookmarks = defaults.bool(forKey: "showBookmarks")
+        closesFoldersWhenSafariOpens = defaults.bool(forKey: "closeFoldersWhenSafariOpens")
         closesUnviewedTabs = defaults.bool(forKey: "closeUnviewedTabs")
         unviewedTabInterval = CleanupInterval(rawValue: defaults.string(forKey: "closeUnviewedTabsAfter") ?? "") ?? .oneDay
         minimizesOtherProfiles = defaults.bool(forKey: "minimizesOtherProfiles")

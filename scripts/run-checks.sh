@@ -26,7 +26,7 @@ swiftc -o "$WORK/store-checks" \
     Tests/StoreChecks/main.swift SideTabs/TabStore.swift SideTabs/Models.swift SideTabs/TabBarMatcher.swift \
     SideTabs/BookmarkTabs.swift Shared/Bridge.swift SideTabs/TabCleanup.swift SideTabs/FavoritesReveal.swift \
     SideTabs/BookmarkLists.swift SideTabs/PinnedTree.swift SideTabs/ProfileKey.swift SideTabs/SwitchPreviewRules.swift SideTabs/CopySilence.swift \
-    SideTabs/ExtensionCopyCheck.swift SideTabs/TabAudio.swift
+    SideTabs/ExtensionCopyCheck.swift SideTabs/TabAudio.swift SideTabs/FoldersOnSafariLaunch.swift
 "$WORK/store-checks"
 
 # Which tabs cleanup closes, the clocks it keeps, its list of closed tabs and reopening them (#27).

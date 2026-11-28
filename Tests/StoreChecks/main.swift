@@ -4261,6 +4261,90 @@ do {
     check(spaces.commands.count == sent, "nor to reload")
 }
 
+// MARK: - Closing Pinned's folders when Safari opens (#90)
+
+do {
+    // The launch-date rule.
+    let launch = Date(timeIntervalSinceReferenceDate: 800_000_000)
+    check(!SafariLaunchRule.isNewLaunch(launch, lastSeen: launch, sawItLaunch: false), "a Safari still running since the launch last seen isn't a new one")
+    check(!SafariLaunchRule.isNewLaunch(launch, lastSeen: launch.addingTimeInterval(0.4), sawItLaunch: false),
+          "nor when the saved date comes back a fraction of a second off")
+    check(SafariLaunchRule.isNewLaunch(launch.addingTimeInterval(3_600), lastSeen: launch, sawItLaunch: false),
+          "a Safari launched since then is, though Side Tabs only found it running (as after a Mac restart)")
+    check(SafariLaunchRule.isNewLaunch(launch.addingTimeInterval(60), lastSeen: launch, sawItLaunch: true), "and one Side Tabs saw launch is")
+    check(!SafariLaunchRule.isNewLaunch(launch, lastSeen: launch, sawItLaunch: true), "one launch seen both ways counts once")
+    check(SafariLaunchRule.isNewLaunch(launch, lastSeen: nil, sawItLaunch: true), "with nothing saved, a launch seen happening counts")
+    check(!SafariLaunchRule.isNewLaunch(launch, lastSeen: nil, sawItLaunch: false), "but a Safari found running can't be told apart, so it doesn't")
+}
+
+do {
+    // In the store: every folder, in every profile, at every depth, closes and is saved; the active item still shows.
+    let file = stateFolder.appending(path: "launch-folders-\(UUID().uuidString).json")
+    let spaces = Spaces(stateURL: file)
+    let store = spaces.store
+    let list = BookmarkList.pinned(.defaultProfile)
+    let workList = BookmarkList.pinned(work)
+    store.newFolder(in: list, .end)
+    store.cancelRename()
+    let outer = store.pinnedTree(in: list)[0].id
+    store.newFolder(in: list, .inside(outer))
+    store.cancelRename()
+    let middle = store.folder(outer)!.children[0].id
+    store.newFolder(in: list, .inside(middle))
+    store.cancelRename()
+    let innermost = store.folder(middle)!.children[0].id
+    let deep = bookmark(store, news, to: list)
+    store.moveToPinned(deep.id, list: list, in: .end(of: innermost))
+    store.newFolder(in: workList, .end)
+    store.cancelRename()
+    let workFolder = store.pinnedTree(in: workList)[0].id
+    store.newFolder(in: list, .end)
+    store.cancelRename()
+    let alreadyClosed = store.pinnedTree(in: list)[1].id
+    store.setFolderOpen(alreadyClosed, false)
+    spaces.openAndCreate(deep, tabId: 10)
+    let folders = [outer, middle, innermost, workFolder]
+    check(folders.allSatisfy { store.folder($0)?.isOpen == true }, "folders open in two profiles, three deep")
+
+    // Off: a launch leaves them alone, but is remembered.
+    var seen: Date?
+    var isOn = false
+    let memory = FoldersOnSafariLaunch.LaunchMemory(load: { seen }, save: { seen = $0 })
+    let first = Date(timeIntervalSinceReferenceDate: 800_000_000)
+    FoldersOnSafariLaunch(store: store, isOn: { isOn }, memory: memory).safariIsRunning(launchedAt: first, sawItLaunch: true)
+    check(folders.allSatisfy { store.folder($0)?.isOpen == true } && seen == first, "with the setting off, a launch changes nothing, and its date is kept")
+
+    // On: Side Tabs restarting while that Safari keeps running.
+    isOn = true
+    FoldersOnSafariLaunch(store: store, isOn: { isOn }, memory: memory).safariIsRunning(launchedAt: first, sawItLaunch: false)
+    check(folders.allSatisfy { store.folder($0)?.isOpen == true }, "restarting Side Tabs while Safari keeps running leaves the folders as they were")
+
+    // Safari quitting and opening again while Side Tabs runs.
+    let watcher = FoldersOnSafariLaunch(store: store, isOn: { isOn }, memory: memory)
+    let second = first.addingTimeInterval(3_600)
+    watcher.safariIsRunning(launchedAt: second, sawItLaunch: true)
+    check(folders.allSatisfy { store.folder($0)?.isOpen == false } && store.folder(alreadyClosed)?.isOpen == false,
+          "reopening Safari closes every folder in every profile, at every depth")
+    check(seen == second, "and its launch is remembered")
+    let shown = outline(store.pinnedTree(in: list), active: store.openTab(for: deep)?.active == true ? deep.id : nil)
+    check(describe(shown).contains("*\(deep.title)"), "a closed folder still shows its active item under it")
+    let reloaded = Spaces(stateURL: file, tabsOf: spaces).store
+    check(folders.allSatisfy { reloaded.folder($0)?.isOpen == false }, "and it's saved")
+
+    // Opened again by hand, they stay open until the next launch: one seen both ways counts once.
+    store.setFolderOpen(outer, true)
+    watcher.safariIsRunning(launchedAt: second, sawItLaunch: false)
+    check(store.folder(outer)?.isOpen == true, "the same launch never closes them twice")
+    watcher.safariIsRunning(launchedAt: nil, sawItLaunch: true)
+    check(store.folder(outer)?.isOpen == true && seen == second, "nor does a launch with no date")
+
+    // Side Tabs starting after Safari launched since it last ran, as after a Mac restart.
+    let third = second.addingTimeInterval(86_400)
+    FoldersOnSafariLaunch(store: store, isOn: { isOn }, memory: memory).safariIsRunning(launchedAt: third, sawItLaunch: false)
+    check(store.folder(outer)?.isOpen == false && seen == third, "starting Side Tabs after Safari launched since closes them")
+    check(store.closeEveryPinnedFolder() == 0, "with every folder closed there's nothing to close")
+}
+
 // MARK: - A rename ends on a click outside its field (#76 hand test)
 
 do {

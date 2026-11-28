@@ -221,7 +221,11 @@ separate window that the app keeps attached to Safari's window:
     changes the sidebar at once; if its command doesn't reach the extension, the window goes
     back to how its copy last reported it. `BookmarkLists` keeps each profile's Favorites and
     Pinned list; a Pinned list is a tree of pinned items and folders (`PinnedTree`), and
-    `PinnedOutline` is the rows it shows and where a drop among them lands.
+    `PinnedOutline` is the rows it shows and where a drop among them lands. `TabAudio` is the speaker of a pinned
+    row, a favorite's tile and a collapsed folder, whose tabs aren't listed under Tabs (#89).
+    `FoldersOnSafariLaunch` closes every Pinned folder when Safari launches, with *Close folders when Safari
+    opens* on (#90); it keeps the launch date it last saw in the app's defaults (`safariLaunchSeen`), so a restart
+    of Side Tabs alone isn't a launch.
   - `ExtensionCopyCheck` tells when Safari runs another copy's extension: a message whose
     `extensionPath` isn't inside the running app, or a command that fails with
     `SFErrorNoExtensionFound`. `ExtensionRegistration` then unregisters the other copies from
