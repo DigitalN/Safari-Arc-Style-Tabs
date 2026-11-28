@@ -311,8 +311,8 @@ private struct PinnedSection: View {
     private var slots: [Slot] {
         let tree = tree
         let active = active
-        let isOpen = { (bookmark: Bookmark) in store.openTab(for: bookmark, inPage: pageWindow) != nil }
-        let shown = drag.pinnedOutline(tree: tree, active: active, isOpen: isOpen, hidingDragged: false)
+        let openTab = { (bookmark: Bookmark) in store.openTab(for: bookmark, inPage: pageWindow) }
+        let shown = drag.pinnedOutline(tree: tree, active: active, openTab: openTab, hidingDragged: false)
         let drop = drag.pinnedDrop
         let room = drag.pinnedSpacer
         guard let dragged = drag.draggedNode, let drop else {
@@ -329,7 +329,7 @@ private struct PinnedSection: View {
             }
             return slots
         }
-        let others = drag.pinnedOutline(tree: tree, active: active, isOpen: isOpen, hidingDragged: true)
+        let others = drag.pinnedOutline(tree: tree, active: active, openTab: openTab, hidingDragged: true)
         var slots = others.rows.map(Slot.row)
         guard let row = shown.rows.first(where: { $0.kind.node == dragged }) else { return slots }
         switch drop {

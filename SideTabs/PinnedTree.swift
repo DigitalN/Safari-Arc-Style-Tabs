@@ -275,9 +275,9 @@ struct PinnedOutline: Equatable {
     struct Row: Equatable, Identifiable {
         enum Kind: Equatable {
             case bookmark(Bookmark)
-            /// `expanded` says whether its contents show; `openTabs` counts the tabs inside it, at any depth, that
-            /// are open in the window shown.
-            case folder(PinnedFolder, expanded: Bool, openTabs: Int)
+            /// `expanded` says whether its contents show; `openTabs` are the tabs of the items inside it, at any depth,
+            /// that are open in the window shown (counted beside it, and its speaker, #89).
+            case folder(PinnedFolder, expanded: Bool, openTabs: [BrowserTab])
             /// The item of a collapsed folder whose tab is active: it stays in view, under the folder. For drops it
             /// counts as part of the folder's row.
             case activeUnder(Bookmark, folder: UUID)
@@ -305,7 +305,7 @@ struct PinnedOutline: Equatable {
     let rows: [Row]
 
     /// - `isExpanded`: whether a folder shows its contents (it's open, or sprang open during a drag).
-    /// - `isOpen`: whether a pinned item's tab is open in the window shown.
+    /// - `openTab`: a pinned item's tab in the window shown, while it's open there.
     /// - `active`: the pinned item whose tab is the window's active one, if any.
     /// - `hiding`: a node left out with everything inside it, as if it weren't there: the one being dragged, when
     ///   working out where it would land. Places are then those of the tree without it.
@@ -313,7 +313,7 @@ struct PinnedOutline: Equatable {
     init(
         tree: [PinnedNode],
         isExpanded: (PinnedFolder) -> Bool,
-        isOpen: (Bookmark) -> Bool,
+        openTab: (Bookmark) -> BrowserTab?,
         active: UUID?,
         hiding hidden: UUID? = nil,
         drawnCollapsed: UUID? = nil
@@ -333,7 +333,7 @@ struct PinnedOutline: Equatable {
                     let dragged = folder.id == drawnCollapsed
                     let expanded = !dragged && isExpanded(folder)
                     let inside = folder.children.flattenedBookmarks
-                    rows.append(Row(kind: .folder(folder, expanded: expanded, openTabs: inside.filter(isOpen).count), depth: depth, steps: own))
+                    rows.append(Row(kind: .folder(folder, expanded: expanded, openTabs: inside.compactMap(openTab)), depth: depth, steps: own))
                     if expanded {
                         if folder.children.isEmpty {
                             rows.append(Row(kind: .empty(folder: folder.id), depth: depth + 1, steps: own))

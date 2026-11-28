@@ -61,7 +61,9 @@ after the fingers lift);
 what Check for Updates… shows in each of the updater's states, in the menu and in Settings;
 what a command that doesn't reach the extension puts back, and when the extension Safari runs is another
 copy's and the app registers its own), a check that no log line carries a window or tab title or a page's
-URL, that commands only go to the extension one way, and a compile check of the app's sources. It doesn't touch the
+URL, that commands only go to the extension one way, and a compile check of the app's sources. The store checks also
+cover the speakers of pinned rows, favorites' tiles and collapsed folders and what a click on each mutes, and which of
+Safari's launches close Pinned's folders, by the launch date Side Tabs last saw. It doesn't touch the
 installed app, Safari, or your saved bookmarks and names. Anything that needs the real
 Safari (clicks, windows, timing) still has to be tried by hand.
 

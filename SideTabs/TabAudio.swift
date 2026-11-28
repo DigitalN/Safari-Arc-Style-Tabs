@@ -29,9 +29,9 @@ nonisolated struct TabAudio: Equatable {
     /// A tab row's symbols (TabRow).
     var symbol: String { isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill" }
 
-    /// The tooltip, and the name VoiceOver reads: for one tab or several, by how many have the speaker.
+    /// The tooltip, and the name VoiceOver reads: for one tab or several, by how many a click changes.
     var help: String {
-        if playing.count + muted.count == 1 {
+        if (click?.tabIds.count ?? 1) == 1 {
             return isMuted ? "Unmute Tab" : "Mute Tab"
         }
         return isMuted ? "Unmute Tabs" : "Mute Tabs"
@@ -54,12 +54,6 @@ extension TabStore {
     /// has none there.
     func audio(of bookmark: Bookmark, inPage page: SidebarPageWindow?) -> TabAudio? {
         openTab(for: bookmark, inPage: page).map { TabAudio([$0]) }
-    }
-
-    /// The speaker for the tabs of the items inside a folder, at any depth, in the window a page of the sidebar
-    /// shows.
-    func audio(ofFolder id: UUID, inPage page: SidebarPageWindow?) -> TabAudio {
-        TabAudio(openTabs(inFolder: id, inPage: page))
     }
 
     /// A click on a pinned row's or favorite's speaker, or Mute Tab and Unmute Tab in its menu: mutes or unmutes its

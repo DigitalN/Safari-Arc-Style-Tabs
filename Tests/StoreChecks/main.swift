@@ -3631,15 +3631,19 @@ func describe(_ outline: PinnedOutline) -> String {
         let indent = String(repeating: ".", count: row.depth)
         switch row.kind {
         case .bookmark(let bookmark): return indent + bookmark.title
-        case .folder(let folder, let expanded, let openTabs): return indent + folder.name + (expanded ? "/" : "+") + (!expanded && openTabs > 0 ? "\(openTabs)" : "")
+        case .folder(let folder, let expanded, let openTabs): return indent + folder.name + (expanded ? "/" : "+") + (!expanded && !openTabs.isEmpty ? "\(openTabs.count)" : "")
         case .activeUnder(let bookmark, _): return indent + "*" + bookmark.title
         case .empty: return indent + "(empty)"
         }
     }.joined(separator: " ")
 }
 
+/// The tab `outline` gives each open item: only whether there is one matters there.
+let outlineTab = BrowserTab(id: 1, windowId: 1, index: 0, title: nil, url: nil, active: false, pinned: false, audible: false, muted: false,
+                            loading: false, favIconUrl: nil)
+
 func outline(_ tree: [PinnedNode], active: UUID? = nil, open: Set<UUID> = [], hiding: UUID? = nil, collapsed: UUID? = nil) -> PinnedOutline {
-    PinnedOutline(tree: tree, isExpanded: \.isOpen, isOpen: { open.contains($0.id) }, active: active, hiding: hiding, drawnCollapsed: collapsed)
+    PinnedOutline(tree: tree, isExpanded: \.isOpen, openTab: { open.contains($0.id) ? outlineTab : nil }, active: active, hiding: hiding, drawnCollapsed: collapsed)
 }
 
 /// The id of the item or folder called `name`, at any depth.
@@ -3894,7 +3898,7 @@ do {
     let x = item("x"), y = item("y")
     let springTree: [PinnedNode] = [.bookmark(item("s")), folderNode("G", open: false, [.bookmark(x), .bookmark(y)]), .bookmark(item("t"))]
     let closed = outline(springTree, active: x.id) // s G+ .*x t
-    let opened = PinnedOutline(tree: springTree, isExpanded: { _ in true }, isOpen: { _ in false }, active: x.id) // s G/ .x .y t
+    let opened = PinnedOutline(tree: springTree, isExpanded: { _ in true }, openTab: { _ in nil }, active: x.id) // s G/ .x .y t
     check(describe(closed) == "s G+ .*x t" && PinnedOutline.spacer(3, from: closed, to: opened) == 2,
           "the room below a collapsed folder's active item goes just inside the folder when it springs open")
 }
@@ -3948,7 +3952,7 @@ do {
     let h = folderNode("H", open: false, [.bookmark(item("p")), .bookmark(item("q"))])
     let springTree: [PinnedNode] = [.bookmark(item("s")), h, .bookmark(item("t"))]
     let closed = outline(springTree)
-    let opened = PinnedOutline(tree: springTree, isExpanded: { _ in true }, isOpen: { _ in false }, active: nil)
+    let opened = PinnedOutline(tree: springTree, isExpanded: { _ in true }, openTab: { _ in nil }, active: nil)
     check(PinnedOutline.spacer(2, from: closed, to: opened) == 2, "the room below a folder that springs open goes just inside it")
     check(PinnedOutline.spacer(1, from: closed, to: opened) == 1, "the room above it stays above it")
     check(PinnedOutline.spacer(4, from: opened, to: closed) == 2, "and when it closes again, the room comes back up after it")
@@ -4177,6 +4181,10 @@ do {
     check(allMuted.isMuted && allMuted.help == "Unmute Tabs", "a folder whose sound is all muted shows muted")
     check(allMuted.click?.tabIds == [1, 2] && allMuted.click?.mute == false, "and a click unmutes them all")
     check(!TabAudio([audioTab(3, audible: false, muted: false)]).shows && !TabAudio([]).shows, "a folder with nothing playing or muted has none")
+    let oneToMute = TabAudio([audioTab(1, audible: true, muted: false), audioTab(2, audible: false, muted: true)])
+    check(oneToMute.help == "Mute Tab", "its tooltip counts the tabs a click changes: one to mute here, beside a muted one")
+    let oneToUnmute = TabAudio([audioTab(2, audible: true, muted: true)])
+    check(oneToUnmute.help == "Unmute Tab", "and one to unmute")
 }
 
 do {
@@ -4203,7 +4211,7 @@ do {
     spaces.openAndCreate(favorite, tabId: 13)
     store.setFolderOpen(folder, false)
 
-    check(store.audio(of: loose, inPage: page)?.shows == false && !store.audio(ofFolder: folder, inPage: page).shows,
+    check(store.audio(of: loose, inPage: page)?.shows == false && !TabAudio(store.openTabs(inFolder: folder, inPage: page)).shows,
           "nothing playing: no speakers")
     check(store.audio(of: Bookmark(title: "Closed", url: "https://closed.example/"), inPage: page) == nil, "a closed item has no tab, so no speaker")
 
@@ -4211,7 +4219,13 @@ do {
     spaces.show(.personal)
     check(store.audio(of: loose, inPage: page)?.shows == true && store.audio(of: favorite, inPage: page)?.shows == true,
           "a pinned item's and a favorite's tab playing sound shows their speaker")
-    check(store.audio(ofFolder: folder, inPage: page).playing == [11], "and a collapsed folder's, for a tab two folders down")
+    check(TabAudio(store.openTabs(inFolder: folder, inPage: page)).playing == [11], "and a collapsed folder's, for a tab two folders down")
+    let rows = PinnedOutline(tree: store.pinnedTree(in: list), isExpanded: \.isOpen, openTab: { store.openTab(for: $0, inPage: page) }, active: nil).rows
+    let folderTabs = rows.compactMap { row -> [BrowserTab]? in
+        if case .folder(let shown, _, let tabs) = row.kind, shown.id == folder { tabs } else { nil }
+    }.first
+    check(folderTabs.map { Set($0.map(\.id)) } == [10, 11] && folderTabs.map { TabAudio($0).playing } == [11],
+          "the rows' own pass gives the folder's row its tabs, so its speaker needs no lookup of its own")
 
     // A pinned row's speaker: muted at once, before Safari says so.
     check(store.toggleBookmarkTabMute(loose.id), "a click on the pinned row's speaker")
@@ -4236,7 +4250,7 @@ do {
     check(store.toggleMute(inFolder: folder), "a click on the folder's speaker")
     check(store.openTab(for: deep)?.muted == true && store.openTab(for: top)?.muted == true, "mutes the tab playing, deep inside, at once")
     check(mutes(spaces.commands).dropFirst(before).map(\.tabId) == [11], "and only asks Safari to mute the one that was playing")
-    check(store.audio(ofFolder: folder, inPage: page).isMuted, "the folder's speaker shows muted")
+    check(TabAudio(store.openTabs(inFolder: folder, inPage: page)).isMuted, "the folder's speaker shows muted")
     spaces.muted = [10, 11]
     spaces.show(.personal)
     let again = mutes(spaces.commands).count
@@ -4275,6 +4289,8 @@ do {
     check(!SafariLaunchRule.isNewLaunch(launch, lastSeen: launch, sawItLaunch: true), "one launch seen both ways counts once")
     check(SafariLaunchRule.isNewLaunch(launch, lastSeen: nil, sawItLaunch: true), "with nothing saved, a launch seen happening counts")
     check(!SafariLaunchRule.isNewLaunch(launch, lastSeen: nil, sawItLaunch: false), "but a Safari found running can't be told apart, so it doesn't")
+    check(SafariLaunchRule.isSameLaunch(launch, lastSeen: launch.addingTimeInterval(-0.4)) && !SafariLaunchRule.isSameLaunch(launch, lastSeen: nil),
+          "the same launch is one within a second of the date saved; with none saved, nothing is")
 }
 
 do {
@@ -4335,14 +4351,31 @@ do {
     store.setFolderOpen(outer, true)
     watcher.safariIsRunning(launchedAt: second, sawItLaunch: false)
     check(store.folder(outer)?.isOpen == true, "the same launch never closes them twice")
-    watcher.safariIsRunning(launchedAt: nil, sawItLaunch: true)
-    check(store.folder(outer)?.isOpen == true && seen == second, "nor does a launch with no date")
+    watcher.safariIsRunning(launchedAt: nil, sawItLaunch: false)
+    check(store.folder(outer)?.isOpen == true && seen == second, "nor does a Safari found running with no launch date")
 
     // Side Tabs starting after Safari launched since it last ran, as after a Mac restart.
     let third = second.addingTimeInterval(86_400)
     FoldersOnSafariLaunch(store: store, isOn: { isOn }, memory: memory).safariIsRunning(launchedAt: third, sawItLaunch: false)
     check(store.folder(outer)?.isOpen == false && seen == third, "starting Side Tabs after Safari launched since closes them")
     check(store.closeEveryPinnedFolder() == 0, "with every folder closed there's nothing to close")
+
+    // A launch seen happening with no date is one all the same, saved as now.
+    store.setFolderOpen(outer, true)
+    let beforeNow = Date()
+    watcher.safariIsRunning(launchedAt: nil, sawItLaunch: true)
+    check(store.folder(outer)?.isOpen == false && (seen.map { $0 >= beforeNow } ?? false), "a launch seen happening with no date closes them, and now is saved")
+
+    // Nothing saved yet, Safari found running (as after an update through Check for Updates): not a launch, but its
+    // date is saved, so the next launch counts even if Side Tabs only finds Safari running then.
+    seen = nil
+    store.setFolderOpen(outer, true)
+    let updated = third.addingTimeInterval(600)
+    FoldersOnSafariLaunch(store: store, isOn: { isOn }, memory: memory).safariIsRunning(launchedAt: updated, sawItLaunch: false)
+    check(store.folder(outer)?.isOpen == true && seen == updated, "with nothing saved, a Safari found running leaves the folders, and its date is saved")
+    let nextLogin = updated.addingTimeInterval(86_400)
+    FoldersOnSafariLaunch(store: store, isOn: { isOn }, memory: memory).safariIsRunning(launchedAt: nextLogin, sawItLaunch: false)
+    check(store.folder(outer)?.isOpen == false && seen == nextLogin, "then a Safari found running with another launch date closes them")
 }
 
 // MARK: - A rename ends on a click outside its field (#76 hand test)

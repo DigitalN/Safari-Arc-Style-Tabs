@@ -126,6 +126,11 @@ struct BookmarkRow: View {
         .help("\(bookmark.title)\n\(bookmark.url)")
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(openTab?.active == true ? [.isButton, .isSelected] : .isButton)
+        .accessibilityActions {
+            if let audio, audio.shows {
+                Button(audio.help) { store.toggleBookmarkTabMute(bookmark.id) }
+            }
+        }
         .tucked(isTucked)
     }
 }
