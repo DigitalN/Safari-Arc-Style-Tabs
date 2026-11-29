@@ -53,8 +53,9 @@ brings it out and puts it away, which pointer movements it needs to look at, and
 again (only while it's out, right after it comes out, and as the pointer nears the edge); which tabs cleanup closes, the clocks it keeps, its list of closed tabs
 and where they reopen; with *Minimize other profiles' windows* on, which windows a change of profile
 minimizes and brings back, which window a switch brings forward, the list of windows Side Tabs minimized
-and how it's matched after a restart, and when a click on Safari's Dock icon opens a window and which presses
-the Dock is asked about at all; what the
+and how it's matched after a restart, windows still on their way into or out of the Dock, when a sweep gives way to
+a window the user clicked, when a click on Safari's Dock icon opens a window and which presses the Dock is asked about
+at all, and what the window Safari opened on that click must look like right before it's closed; what the
 sidebar shows while a switch's window comes back from the Dock, and when Safari's report ends it, or another window
 coming to the front does, and what clicks act on meanwhile; the user's order of the profile buttons
 and how it follows Safari's profiles as they're added, deleted and renamed; swiping between profiles (which way a gesture goes, the

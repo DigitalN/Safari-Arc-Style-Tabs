@@ -172,20 +172,53 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
         setList(MinimizedList())
     }
 
+    /// What became of the Dock icon's blank window.
+    enum BlankClose: Equatable, Sendable {
+        case closed
+        /// Not closed, and why: it's minimized instead, as any other profile's window.
+        case kept(String)
+    }
+
     /// Closes Safari's window `number` with its close button: the blank window Safari opened on a click on its
-    /// Dock icon (DockIconBlankWindow), and nothing else. Only while it's still open and not full screen, as it
-    /// was when its copy reported it untouched. Says whether the press went through. Call on `reader.queue`.
+    /// Dock icon (DockIconBlankWindow), and nothing else. Looks at it first, right before pressing close (#56): its
+    /// copy's report may be older than what the user has done since, and the close may have waited behind a sweep.
+    /// It closes only when the look says it's still blank (DockIconBlankWindow.lookKeeps); otherwise, or if Safari
+    /// doesn't answer, it stays to be minimized. `copyTabCount`: the tabs its copy reports. Call on `reader.queue`.
     ///
     /// The close button rather than the extension: it acts on exactly the window Accessibility knows by that
     /// number, with no matching to the copy's window ids, and doesn't wait on the extension, which can run
     /// seconds late under load. A window with one tab closes without Safari asking.
-    func closeBlankWindow(_ number: Int, application: AXUIElement) -> Bool {
+    func closeBlankWindow(_ number: Int, copyTabCount: Int?, application: AXUIElement) -> BlankClose {
+        if let reason = DockIconBlankWindow.lookKeeps(lookAtBlankWindow(number, application: application), copyTabCount: copyTabCount) {
+            return .kept(reason.rawValue)
+        }
         query.clearTimedOut()
         guard let window = query.elements(application, kAXWindowsAttribute).first(where: { reader.number(of: $0) == number }),
-              let state = query.copyMultiple(window, [kAXMinimizedAttribute, "AXFullScreen"]), state.count == 2,
-              state[0] as? Bool != true, state[1] as? Bool != true,
-              let button = query.element(window, kAXCloseButtonAttribute) else { return false }
-        return query.perform(button, kAXPressAction) == .success
+              let button = query.element(window, kAXCloseButtonAttribute) else { return .kept("its close button wasn't found") }
+        return query.perform(button, kAXPressAction) == .success ? .closed : .kept("pressing its close button failed")
+    }
+
+    /// The look at the blank window right before the close: nil if it's gone or Safari didn't answer. Never reads out
+    /// the address field's text, only whether it's empty.
+    private func lookAtBlankWindow(_ number: Int, application: AXUIElement) -> DockIconBlankWindow.Look? {
+        query.clearTimedOut()
+        guard let window = query.elements(application, kAXWindowsAttribute).first(where: { reader.number(of: $0) == number }),
+              let state = query.copyMultiple(window, [kAXMinimizedAttribute, "AXFullScreen", kAXMainAttribute, kAXFocusedAttribute]),
+              state.count == 4, !query.timedOut else { return nil }
+        guard let node = AXTabBarNode(window, query: query) else { return nil }
+        let bar = TabBarFinder.tabBar(in: node)
+        let tabCount = bar.map { TabBarFinder.buttons(in: $0).count }
+        // With more than one tab it stays whatever the field says.
+        var empty: Bool?
+        if (tabCount ?? 0) <= 1, let field = TabBarFinder.addressField(in: node) {
+            empty = (query.copy(field.element, kAXValueAttribute) as? String).map(\.isEmpty)
+        }
+        guard !query.timedOut else { return nil }
+        return DockIconBlankWindow.Look(
+            isMinimized: state[0] as? Bool == true, isFullScreen: state[1] as? Bool == true,
+            isMain: state[2] as? Bool == true, isFocused: state[3] as? Bool == true,
+            tabCount: tabCount, addressFieldIsEmpty: empty
+        )
     }
 
     /// Whether window `number`, which Safari says it has just created, is a new window open behind the front one

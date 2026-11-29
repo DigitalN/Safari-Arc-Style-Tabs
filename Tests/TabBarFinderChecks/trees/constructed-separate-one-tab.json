@@ -1,0 +1,22 @@
+{"role":"AXWindow","subrole":"AXStandardWindow","identifier":"SafariWindow?IsSecure=false&UUID=00000000-0000-0000-0000-000000000000","children":[
+  {"role":"AXSplitGroup","children":[
+    {"role":"AXSplitter"},
+    {"role":"AXTabGroup","children":[
+      {"role":"AXGroup","identifier":"BrowserView?tab=1","children":[
+        {"role":"AXWebArea","children":[
+          {"role":"AXTextField","identifier":"WEB_BROWSER_ADDRESS_AND_SEARCH_FIELD","description":"a decoy in the page"}
+        ]}
+      ]}
+    ]}
+  ]},
+  {"role":"AXToolbar","children":[
+    {"role":"AXButton","identifier":"SidebarButton","actions":["AXPress"]},
+    {"role":"AXMenuButton","identifier":"TabGroupPickerButton?Profile=Work&Icon=briefcase.fill","actions":["AXPress"]},
+    {"role":"AXGroup","children":[
+      {"role":"AXButton","identifier":"UnifiedField._magnifyingGlassButton"},
+      {"role":"AXTextField","identifier":"WEB_BROWSER_ADDRESS_AND_SEARCH_FIELD","description":"the address field"}
+    ]},
+    {"role":"AXButton","identifier":"NewTabButton","actions":["AXPress"]}
+  ]},
+  {"role":"AXButton","subrole":"AXCloseButton"}
+]}

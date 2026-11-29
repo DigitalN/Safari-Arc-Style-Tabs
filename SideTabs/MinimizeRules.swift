@@ -560,6 +560,67 @@ nonisolated enum DockIconBlankWindow {
         guard newWindows.count == 1 else { return .keep(.unclear) }
         return verdict(of: newWindows[0])
     }
+
+    // MARK: - Right before the close (#56)
+
+    /// Whether the close may go ahead, on the main thread, once the copy's verdict is `.close`: not while the window
+    /// is the one in front (the user picked it: the copy's report is older than that), and not once the current
+    /// profile has changed since the switch. Either way it stays open, as a normal change of profile.
+    static func mayClose(candidate: Int, front: Int?, currentAtSwitch: UUID?, currentNow: UUID?) -> Bool {
+        candidate != front && currentAtSwitch == currentNow
+    }
+
+    /// What the window looks like through Accessibility right before the close, read when its turn on the reader's
+    /// queue comes: the copy's report may be older than what the user has done since. Never the address field's text.
+    struct Look: Equatable, Sendable {
+        var isMinimized = false
+        var isFullScreen = false
+        /// Safari's main or focused window: the user picked it.
+        var isMain = false
+        var isFocused = false
+        /// The tab bar's tab buttons, nil when the window has no tab bar (the separate tab layout hides it for a lone
+        /// tab).
+        var tabCount: Int?
+        /// The address field is empty: nothing typed and no page's address. Nil when it wasn't found or Safari didn't
+        /// give its value.
+        var addressFieldIsEmpty: Bool?
+
+        init(isMinimized: Bool = false, isFullScreen: Bool = false, isMain: Bool = false, isFocused: Bool = false, tabCount: Int?, addressFieldIsEmpty: Bool?) {
+            self.isMinimized = isMinimized
+            self.isFullScreen = isFullScreen
+            self.isMain = isMain
+            self.isFocused = isFocused
+            self.tabCount = tabCount
+            self.addressFieldIsEmpty = addressFieldIsEmpty
+        }
+    }
+
+    /// Why the look keeps the window, for the log.
+    enum LookReason: String, Equatable, Sendable {
+        case noAnswer = "Safari didn't answer for it"
+        case notOpen = "it's minimized or in full screen"
+        case front = "it's Safari's main or focused window"
+        case severalTabs = "its tab bar has more than one tab"
+        case tabsUnclear = "it shows no tab bar, and its copy doesn't say it has one tab"
+        case addressField = "its address field isn't empty, or wasn't found"
+    }
+
+    /// Whether the look lets the window close: an open window that isn't Safari's main or focused one, with at most one
+    /// tab (no tab bar counts as one only when its copy says one, `copyTabCount`), and an empty address field. Text
+    /// typed there and not submitted is something in the window. Nil `look`: Safari didn't answer. When in doubt, the
+    /// window is minimized, never closed (#56).
+    static func lookKeeps(_ look: Look?, copyTabCount: Int?) -> LookReason? {
+        guard let look else { return .noAnswer }
+        if look.isMinimized || look.isFullScreen { return .notOpen }
+        if look.isMain || look.isFocused { return .front }
+        if let tabs = look.tabCount {
+            if tabs > 1 { return .severalTabs }
+        } else if copyTabCount != 1 {
+            return .tabsUnclear
+        }
+        guard look.addressFieldIsEmpty == true else { return .addressField }
+        return nil
+    }
 }
 
 // MARK: - Remembering the list

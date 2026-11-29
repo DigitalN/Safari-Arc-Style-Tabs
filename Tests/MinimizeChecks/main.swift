@@ -595,6 +595,39 @@ do {
           "any other window in front is the user's click, which wins: the switch counts as not done")
 }
 
+// MARK: - The Dock icon's blank window, right before the close (#56)
+
+do {
+    // A blank report that has gone stale: the copy said untouched, but the user has picked the window since.
+    check(!DockIconBlankWindow.mayClose(candidate: 7, front: 7, currentAtSwitch: work, currentNow: work),
+          "a stale blank report, with the window now in front: no close")
+    check(!DockIconBlankWindow.mayClose(candidate: 7, front: 3, currentAtSwitch: work, currentNow: home),
+          "the current profile changed since the switch: no close")
+    check(DockIconBlankWindow.mayClose(candidate: 7, front: 3, currentAtSwitch: work, currentNow: work), "otherwise the look decides")
+
+    typealias Look = DockIconBlankWindow.Look
+    let blank = Look(tabCount: 1, addressFieldIsEmpty: true)
+    check(DockIconBlankWindow.lookKeeps(blank, copyTabCount: 1) == nil, "an open window behind, one tab, an empty address field: closed")
+    check(DockIconBlankWindow.lookKeeps(nil, copyTabCount: 1) == .noAnswer, "Safari doesn't answer: minimized")
+    check(DockIconBlankWindow.lookKeeps(Look(isMain: true, tabCount: 1, addressFieldIsEmpty: true), copyTabCount: 1) == .front,
+          "Safari's main window: minimized, never closed")
+    check(DockIconBlankWindow.lookKeeps(Look(isFocused: true, tabCount: 1, addressFieldIsEmpty: true), copyTabCount: 1) == .front, "nor its focused one")
+    check(DockIconBlankWindow.lookKeeps(Look(tabCount: 2, addressFieldIsEmpty: true), copyTabCount: 1) == .severalTabs,
+          "two tabs in its tab bar, whatever the copy reported: minimized")
+    check(DockIconBlankWindow.lookKeeps(Look(tabCount: nil, addressFieldIsEmpty: true), copyTabCount: 1) == nil,
+          "no tab bar (the separate tab layout hides it for a lone tab) counts as one tab when the copy agrees")
+    check(DockIconBlankWindow.lookKeeps(Look(tabCount: nil, addressFieldIsEmpty: true), copyTabCount: 2) == .tabsUnclear
+          && DockIconBlankWindow.lookKeeps(Look(tabCount: nil, addressFieldIsEmpty: true), copyTabCount: nil) == .tabsUnclear,
+          "and only then")
+    check(DockIconBlankWindow.lookKeeps(Look(tabCount: 1, addressFieldIsEmpty: false), copyTabCount: 1) == .addressField,
+          "text in the address field, typed and not submitted, is something in the window: minimized")
+    check(DockIconBlankWindow.lookKeeps(Look(tabCount: 1, addressFieldIsEmpty: nil), copyTabCount: 1) == .addressField,
+          "an address field not found, or whose value Safari didn't give: minimized")
+    check(DockIconBlankWindow.lookKeeps(Look(isMinimized: true, tabCount: 1, addressFieldIsEmpty: true), copyTabCount: 1) == .notOpen
+          && DockIconBlankWindow.lookKeeps(Look(isFullScreen: true, tabCount: 1, addressFieldIsEmpty: true), copyTabCount: 1) == .notOpen,
+          "a window minimized or in full screen meanwhile isn't closed")
+}
+
 if failures > 0 {
     print("\(failures) minimize check(s) failed")
     exit(1)

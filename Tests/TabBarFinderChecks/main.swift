@@ -224,6 +224,29 @@ do {
     }
 }
 
+// MARK: - The address field (#56)
+
+do {
+    reads = []
+    let startPage = TabBarFinder.addressField(in: tree("window-work-new-window-start-page"))
+    check(startPage?.role == "AXTextField" && startPage?.identifier == TabBarFinder.addressFieldIdentifier,
+          "a new window's address field is found inside its one tab's button, in the compact layout")
+    check(!reads.contains { $0.hasPrefix("AXTabGroup#") || $0.hasPrefix("AXScrollArea#") }, "without reading the page")
+    check(TabBarFinder.addressField(in: tree("window-personal-test-page")) != nil, "and in a window with a page open")
+
+    reads = []
+    check(TabBarFinder.addressField(in: tree("compact-window")) == nil, "a tree without the field: none")
+    let tabButtonsRead = reads.filter { $0.hasPrefix("AXRadioButton#") }
+    check(tabButtonsRead.count <= 1, "only the selected tab's button is looked inside, not the other 29: \(tabButtonsRead.count)")
+
+    // Made up: the separate tab layout with one tab, no tab bar, and the field in the toolbar.
+    reads = []
+    let separate = tree("constructed-separate-one-tab")
+    check(TabBarFinder.tabBar(in: separate) == nil, "the separate layout hides the tab bar for a lone tab")
+    check(TabBarFinder.addressField(in: separate)?.descriptionText == "the address field", "the field in the toolbar is found, never one in the page")
+    check(!reads.contains { $0.hasPrefix("AXTabGroup#") || $0.hasPrefix("AXWebArea#") }, "and the page isn't read")
+}
+
 // MARK: - Identifiers
 
 check(TabBarFinder.isTabBar(identifier: "TabBar?isSeparate=false", subrole: nil), "TabBar? is the tab bar")

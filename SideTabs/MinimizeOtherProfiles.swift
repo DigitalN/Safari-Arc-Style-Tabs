@@ -585,7 +585,7 @@ final class MinimizeOtherProfiles {
         if inFlight.reason == .dockIcon {
             if succeeded {
                 // The current profile's window is in front: now the window Safari brought out goes.
-                settleBlankCandidate(waitingUntil: Date().addingTimeInterval(DockIconBlankWindow.reportWait))
+                settleBlankCandidate(waitingUntil: Date().addingTimeInterval(DockIconBlankWindow.reportWait), currentAtSwitch: currentProfileID)
             } else {
                 blankCandidate = nil
             }
@@ -729,17 +729,19 @@ final class MinimizeOtherProfiles {
     /// (DockIconBlankWindow): closes it if Safari opened it on the click and its copy reports it untouched, and
     /// otherwise minimizes it with a sweep, as before. Waits a little for the copy's report, and for Safari's word
     /// that the window was created, if they haven't come yet.
-    private func settleBlankCandidate(waitingUntil deadline: Date) {
+    /// `currentAtSwitch`: the current profile once the switch was done; a change since leaves the window open (#56).
+    private func settleBlankCandidate(waitingUntil deadline: Date, currentAtSwitch: UUID?) {
         guard let candidate = blankCandidate else { return }
         let createdAt = windowCreatedAt[candidate.number]
+        let newWindows = newCopyWindows(of: candidate.profile)
         let verdict = DockIconBlankWindow.verdict(
             onList: list.contains(candidate.number), createdAt: createdAt, clickAt: candidate.clickAt,
-            newWindows: newCopyWindows(of: candidate.profile)
+            newWindows: newWindows
         )
         let waiting = verdict == .keep(.noReport) || (verdict == .keep(.notNew) && createdAt == nil)
         if waiting, Date() < deadline {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
-                self?.settleBlankCandidate(waitingUntil: deadline)
+                self?.settleBlankCandidate(waitingUntil: deadline, currentAtSwitch: currentAtSwitch)
             }
             return
         }
@@ -747,17 +749,27 @@ final class MinimizeOtherProfiles {
         let position = position(candidate.profile)
         switch verdict {
         case .close:
+            // The copy's report may be older than what the user has done since: a window they picked, or a change of
+            // profile, stays open, and that change's sweep does the rest (#56).
+            guard DockIconBlankWindow.mayClose(candidate: candidate.number, front: trackerFront,
+                                               currentAtSwitch: currentAtSwitch, currentNow: currentProfileID) else {
+                log.notice("left the window Safari brought out in profile \(position, privacy: .public) on the Dock click open: \(self.trackerFront == candidate.number ? "it's in front now" : "the current profile has changed since", privacy: .public)")
+                return
+            }
             guard let app = host.application else { return }
             let minimizer = minimizer
+            let copyTabCount = newWindows?.first?.tabs.count
             reader.queue.async { [weak self] in
-                let closed = minimizer.closeBlankWindow(candidate.number, application: app.element)
+                let result = minimizer.closeBlankWindow(candidate.number, copyTabCount: copyTabCount, application: app.element)
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
                         guard let self else { return }
-                        if closed {
+                        switch result {
+                        case .closed:
                             self.log.notice("closed the blank window Safari opened in profile \(position, privacy: .public) on the Dock click")
-                        } else {
-                            self.log.notice("couldn't close the blank window Safari opened in profile \(position, privacy: .public) on the Dock click; minimizing it instead")
+                        case .kept(let reason):
+                            // When in doubt, minimize; never close (#56).
+                            self.log.notice("didn't close the window Safari opened in profile \(position, privacy: .public) on the Dock click: \(reason, privacy: .public); minimizing it instead")
                             self.wantSweep(.dockIcon, left: nil)
                         }
                     }
