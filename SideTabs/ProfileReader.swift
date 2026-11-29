@@ -149,7 +149,7 @@ nonisolated final class ProfileReader: @unchecked Sendable {
         mirror.withLock { $0.forgetsComing > 0 ? nil : $0.toolbars[number] }
     }
 
-    /// A `forgetToolbars()` has been queued: until it runs, the mirror says nothing (#51 review). Any thread; call it
+    /// A `carryOutForgetToolbars()` has been queued: until it runs, the mirror says nothing (#51 review). Any thread; call it
     /// right before queueing the forget (SafariProfiles.forgetToolbars does both).
     func forgetComing() {
         mirror.withLock { $0.forgetsComing += 1 }
@@ -235,7 +235,10 @@ nonisolated final class ProfileReader: @unchecked Sendable {
 
     /// Forgets each window's profile, which changes when a profile is renamed or given another symbol
     /// in Settings. Call on `queue`.
-    func forgetToolbars() {
+    ///
+    /// Named apart from `SafariProfiles.forgetToolbars()`, which is the only caller: a forget queued on its own would
+    /// leave the mirror and the reads asked for after it unaware (#51 review).
+    func carryOutForgetToolbars() {
         toolbars = [:]
         mirror.withLock { $0.forgetsComing = max(0, $0.forgetsComing - 1) }
     }

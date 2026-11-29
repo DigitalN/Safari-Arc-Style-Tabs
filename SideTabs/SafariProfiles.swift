@@ -352,13 +352,13 @@ final class SafariProfiles {
     /// Forgets every window's toolbar, the reader's cache and its mirror, when a profile's name or symbol may have
     /// changed (#51 review). The mirror says nothing from now until the forget has run on the reader's queue, and reads
     /// still queued no longer count as duplicates: every read asked for after this, `backgroundRead` or not, runs
-    /// after the forget and reads the toolbars afresh. Always forget through this, never `reader.forgetToolbars()`
-    /// on its own.
+    /// after the forget and reads the toolbars afresh. Always forget through this: the reader's own forget is
+    /// `carryOutForgetToolbars()`, for this alone.
     func forgetToolbars() {
         let reader = reader
         reader.forgetComing()
         queuedReads.withLock { $0.removeAll() }
-        reader.queue.async { reader.forgetToolbars() }
+        reader.queue.async { reader.carryOutForgetToolbars() }
     }
 
     nonisolated private static func runAside(_ key: String, queued: OSAllocatedUnfairLock<Set<String>>, reader: ProfileReader,
@@ -950,8 +950,13 @@ final class SafariProfiles {
                     self.switchFinished(outcome, pending: pending, position: position, since: since)
                     let succeeded: Bool
                     var front: Int?
+                    var raisedAgain = false
                     switch outcome {
-                    case .raised(_, _, let window), .opened(_, let window):
+                    case .raised(_, _, let window, let again):
+                        succeeded = true
+                        front = window
+                        raisedAgain = again
+                    case .opened(_, let window):
                         succeeded = true
                         front = window
                     case .menuOutOfDate, .superseded, .failed: succeeded = false
@@ -961,7 +966,8 @@ final class SafariProfiles {
                     } else if !succeeded, self.store.switchPreview?.id == previewID {
                         self.store.endSwitchPreview(because: "the switch didn't work")
                     }
-                    self.minimizing.switchFinished(token: sweepStart.token, profile: profileID, succeeded: succeeded, front: front)
+                    self.minimizing.switchFinished(token: sweepStart.token, profile: profileID, succeeded: succeeded, front: front,
+                                                   raisedAgain: raisedAgain)
                     then?(succeeded)
                 }
             }
@@ -1004,7 +1010,7 @@ final class SafariProfiles {
     /// `since`: what the times are from, for the log.
     private func switchFinished(_ outcome: ProfileSwitcher.Outcome, pending: PendingSwitch, position: Int, since: String) {
         switch outcome {
-        case .raised(let milliseconds, let minimized, _):
+        case .raised(let milliseconds, let minimized, _, _):
             log.notice("switched to profile \(self.logPlace(position), privacy: .public): its window was Safari's main window \(milliseconds) ms after \(since, privacy: .public)\(minimized ? " (it was minimized)" : "", privacy: .public)")
             if minimized {
                 // How long a minimized window takes to land, for the next fade (#44).

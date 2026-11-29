@@ -239,6 +239,37 @@ nonisolated enum MinimizeRules {
         return isMinimizing(number, inFlight: inFlight, now: now) ? .sendKeepingListed : .alreadyBack
     }
 
+    /// Side Tabs asked Safari to bring window `number` back less than `animationAllowance` ago: if Safari reports it
+    /// minimized, it may be on its way out of the Dock still.
+    static func isRestoring(_ number: Int, inFlight: [Int: WindowInFlight], now: Date) -> Bool {
+        guard let flight = inFlight[number] else { return false }
+        return !flight.minimized && now.timeIntervalSince(flight.at) < animationAllowance
+    }
+
+    /// What a sweep's step to minimize a window does, after looking at it once more (#53 review), as `restoreLook` for
+    /// the other way: one that reads as minimized while Side Tabs brought it back a moment ago is on its way out of the
+    /// Dock, and is minimized all the same (and listed). `minimizedNow` nil: Safari didn't answer.
+    enum MinimizeLook: Equatable, Sendable {
+        case send
+        /// It's minimized or full screen already.
+        case already
+        /// Safari's main window: the user clicked it (#55).
+        case spared
+    }
+
+    static func minimizeLook(_ number: Int, minimizedNow: Bool?, fullScreen: Bool?, main: Bool?, inFlight: [Int: WindowInFlight], now: Date) -> MinimizeLook {
+        if fullScreen == true { return .already }
+        if minimizedNow == true, !isRestoring(number, inFlight: inFlight, now: now) { return .already }
+        if main == true { return .spared }
+        return .send
+    }
+
+    /// Turning the setting off: the list once the windows have come back. A window whose un-minimize Safari didn't
+    /// confirm, or that was still on its way into the Dock, stays on it until a read shows it open (#53 review).
+    static func afterTurnOff(_ list: MinimizedList, awaitingOpen: Set<Int>) -> MinimizedList {
+        MinimizedList(list.windows.filter { awaitingOpen.contains($0.number) })
+    }
+
     /// Safari says a window has come out of the Dock (its deminiaturized notification): one kept on the list until a
     /// read showed it open, after an un-minimize that timed out (`awaitingOpen`), comes off now, so a ⌘M from the
     /// user afterwards is theirs and isn't undone.
@@ -347,16 +378,40 @@ nonisolated enum MinimizeRules {
     /// The window docked at the request counts as fresh again once the tracker has docked to the sweep's own front
     /// window (`sweepFront`: a switch's target, the Dock icon's new window) since the request and then back to it
     /// (`dockedSince`, in order): the user clicked the window being left, or the one macOS brought out (#55 review).
-    static func freshFront(_ published: PublishedFront?, dockedAtRequest: Int?, sweepFront: Int? = nil, dockedSince: [Int?] = []) -> PublishedFront? {
+    ///
+    /// `ignoringFirstReturn`: the first return to it after the target isn't the user's but the click's own activation
+    /// of Safari (the switch raised its target again over it), or Safari making the window macOS brought out main
+    /// again as its animation ends (the Dock icon's flow). Only a return after the tracker docked the target again
+    /// counts then (#55 review).
+    static func freshFront(_ published: PublishedFront?, dockedAtRequest: Int?, sweepFront: Int? = nil, dockedSince: [Int?] = [],
+                           ignoringFirstReturn: Bool = false) -> PublishedFront? {
         guard let published else { return nil }
         if published.number != dockedAtRequest { return published }
-        return cameBack(to: published.number, after: sweepFront, dockedSince: dockedSince) ? published : nil
+        return cameBack(to: published.number, after: sweepFront, dockedSince: dockedSince, ignoringFirstReturn: ignoringFirstReturn) ? published : nil
     }
 
-    /// Whether the tracker docked to `target` and, after that, to `number` again, in `dockedSince`.
-    static func cameBack(to number: Int, after target: Int?, dockedSince: [Int?]) -> Bool {
-        guard let target, target != number, let index = dockedSince.lastIndex(of: target) else { return false }
-        return dockedSince[(index + 1)...].contains(number)
+    /// Whether the tracker docked to `target` and, after that, to `number` again, in `dockedSince`; with
+    /// `ignoringFirstReturn`, twice over (target, number, target, number).
+    static func cameBack(to number: Int, after target: Int?, dockedSince: [Int?], ignoringFirstReturn: Bool = false) -> Bool {
+        guard let target, target != number else { return false }
+        var returns = 0
+        var sawTarget = false
+        for docked in dockedSince {
+            if docked == target {
+                sawTarget = true
+            } else if docked == number, sawTarget {
+                returns += 1
+                sawTarget = false
+            }
+        }
+        return returns >= (ignoringFirstReturn ? 2 : 1)
+    }
+
+    /// Whether a switch's own sweep covers a sweep that waited while the switch ran (#56 review): not a Dock icon
+    /// sweep when the switch's sweep spared the Dock icon's window, which waited for its verdict then. That one runs
+    /// after the switch, or the window would stay open until the next change.
+    static func switchCovers(deferred: MinimizeReason, switchSpared: Set<Int>) -> Bool {
+        !(deferred == .dockIcon && !switchSpared.isEmpty)
     }
 
     /// A sweep's step leaves the window the tracker docks to alone, once it's a fresh one (`freshFront`): it's in
@@ -501,20 +556,52 @@ nonisolated enum DockIconRule {
     }
 }
 
+/// The holds the Dock icon rule last decided with (#54 review): a change of them takes a look, and nothing else that
+/// HoldWatcher reports does (every app's hiding, unhiding and quitting). Seeded by every decision, so holds that
+/// were there when Side Tabs started, and end, are a change.
+nonisolated struct HoldGate: Equatable, Sendable {
+    private var last: Set<CopySilence.Hold> = []
+
+    init() {}
+
+    /// The rule decided with these holds.
+    mutating func decided(with holds: Set<CopySilence.Hold>) {
+        last = DockIconRule.holdsThatCount(holds)
+    }
+
+    /// HoldWatcher reported a change: whether the holds the rule uses changed, which takes a look.
+    mutating func changed(to holds: Set<CopySilence.Hold>) -> Bool {
+        let counted = DockIconRule.holdsThatCount(holds)
+        guard counted != last else { return false }
+        last = counted
+        return true
+    }
+}
+
 /// How often a window is looked at again after its animation (#53 review): a window whose un-minimize Safari never
 /// carries out would otherwise be looked at again every second for good. Past that, the next change tries again.
 nonisolated struct LookAgainBudget: Equatable, Sendable {
     static let looks = 3
     private var spent: [Int: Int] = [:]
+    /// The windows counted for the look again being asked for: each counts once per round, however many times a
+    /// sweep asks for it (#53 review).
+    private var round: Set<Int> = []
 
     init() {}
 
-    /// Whether window `number` may be looked at again once more; if so, that look is counted.
+    /// Whether window `number` may be looked at again once more; if so, that look is counted, once per round.
     mutating func spend(_ number: Int) -> Bool {
+        if round.contains(number) { return true }
         let count = spent[number, default: 0]
         guard count < Self.looks else { return false }
         spent[number] = count + 1
+        round.insert(number)
         return true
+    }
+
+    /// The look again asked for has run: the next request starts a new round.
+    mutating func newRound() {
+        round = []
     }
 
     /// It settled (came off the list, or Safari answered for it): the count starts over.

@@ -22,8 +22,9 @@ import os
 nonisolated final class ProfileSwitcher: @unchecked Sendable {
     enum Outcome: Sendable {
         /// The profile's window, `window`, was brought forward and was Safari's main window this many ms
-        /// after the click.
-        case raised(milliseconds: Int, minimized: Bool, window: Int)
+        /// after the click. `raisedAgain`: the window docked at the click came back in front meanwhile (the click
+        /// bringing Safari forward with it), and the switch raised its window over it once more (#55 review).
+        case raised(milliseconds: Int, minimized: Bool, window: Int, raisedAgain: Bool)
         /// A new window, `window`, was opened for the profile; it appeared this many ms after the click.
         case opened(milliseconds: Int, window: Int)
         /// File → New Window has no item for the profile: the list is out of date.
@@ -152,6 +153,15 @@ nonisolated final class ProfileSwitcher: @unchecked Sendable {
         switch outcome {
         case .raised, .opened:
             sweep.front = front
+            // The window docked at the click coming back in front once is the click's doing when the switch raised its
+            // window again over it, and may be Safari's in the Dock icon's flow (the window macOS brought out made main
+            // as its animation ends): not the user's click (#55 review).
+            if case .raised(_, _, _, true) = outcome {
+                sweep.ignoresFirstReturn = true
+            }
+            if sweep.reason == .dockIcon {
+                sweep.ignoresFirstReturn = true
+            }
             minimizer.sweep(sweep, generation: request.sweepGeneration)
         case .menuOutOfDate, .superseded, .failed:
             break
@@ -172,7 +182,7 @@ nonisolated final class ProfileSwitcher: @unchecked Sendable {
             // With the short timeout: the switch doesn't wait for the animation (#51). Also when Safari still
             // reports the window open, on its way into the Dock: the set brings it back.
             let error = minimizer.unminimize(window.element, number: window.number, application: request.application)
-            minimizer.broughtBack(window.number, confirmed: error == .success)
+            minimizer.broughtBack(window.number, element: window.element, confirmed: error == .success)
         }
         if let frame { setFrame(frame, of: window.element) }
         guard !isStale() else { return .superseded }
@@ -180,8 +190,8 @@ nonisolated final class ProfileSwitcher: @unchecked Sendable {
         activate(request.processIdentifier)
         let wait = Self.mainWindowWait * 2 + (minimized ? Self.unminimizeAllowance : 0)
         switch waitUntilMain(window, request: request, within: wait, isStale: isStale) {
-        case .main:
-            return .raised(milliseconds: milliseconds(since: clickAt), minimized: minimized, window: window.number)
+        case .main(let raisedAgain):
+            return .raised(milliseconds: milliseconds(since: clickAt), minimized: minimized, window: window.number, raisedAgain: raisedAgain)
         case .stale:
             return .superseded
         case .lost:
@@ -410,7 +420,7 @@ nonisolated final class ProfileSwitcher: @unchecked Sendable {
     }
 
     private enum MainWait {
-        case main
+        case main(raisedAgain: Bool)
         case stale
         /// Another window than the target or the one docked at the click came to the front: the user's (#55).
         case lost
@@ -428,7 +438,7 @@ nonisolated final class ProfileSwitcher: @unchecked Sendable {
             if let main = query.element(request.application, kAXMainWindowAttribute), let number = reader.number(of: main) {
                 switch ProfileRules.switchWait(main: number, target: window.number, dockedAtClick: request.dockedAtClick, raisedAgain: raisedAgain) {
                 case .landed:
-                    return .main
+                    return .main(raisedAgain: raisedAgain)
                 case .raiseAgain:
                     raisedAgain = true
                     raise(window.element, application: request.application)

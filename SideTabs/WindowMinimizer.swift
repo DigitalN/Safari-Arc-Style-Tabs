@@ -40,6 +40,12 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
         var dockedAtRequest: Int?
         /// `WindowMinimizer.frontSerial()` at the request.
         var frontSerialAtRequest = 0
+        /// The first return to the window docked at the request, after the sweep's front window, isn't the user's:
+        /// the switch raised its target again over it, or it's the Dock icon's brought-out window (#55 review).
+        var ignoresFirstReturn = false
+        /// Takes the Dock icon rule's token when the sweep reads Safari's windows, so tokens follow the order reads ran
+        /// in (#54 review). Nil for a sweep whose read doesn't decide the rule.
+        var readToken: (@Sendable () -> Int)?
     }
 
     /// What a sweep did, for the log and the Dock icon rule.
@@ -69,6 +75,8 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
         var unanswered = 0
         /// How the saved list was matched, when this sweep matched it.
         var matched: String?
+        /// The Dock icon rule's token, taken when the sweep read Safari's windows.
+        var readToken: Int?
         var milliseconds = 0
         /// Safari's windows once it's done, as far as known, for the Dock icon rule. Nil if not read.
         var windows: [ProfileWindow]?
@@ -116,7 +124,14 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
     private var lookAgainBudget = LookAgainBudget()
     /// Windows kept on the list after an un-minimize Safari didn't confirm: they come off once a read shows them open,
     /// or Safari says they came out of the Dock (#53 review).
-    private var awaitingOpen: Set<Int> = []
+    private var awaitingOpen: [Int: AXUIElement] = [:] {
+        didSet { awaitingOpenCount.withLock { $0 = awaitingOpen.count } }
+    }
+    private let awaitingOpenCount = OSAllocatedUnfairLock(initialState: 0)
+
+    /// Whether any window waits to be read open, for the main thread: Safari's deminiaturized notices are looked at
+    /// only then (#53 review). Any thread.
+    var awaitsWindowsOut: Bool { awaitingOpenCount.withLock { $0 } > 0 }
     /// Set once, before the first sweep.
     var onListChanged: (@Sendable (MinimizedList) -> Void)?
     /// A window on the list read as open while its minimize may still land, or an un-minimize timed out: once the
@@ -169,6 +184,12 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
         front.withLock { $0.serial }
     }
 
+    /// The changes of front window since `serial`, with their serials, for the probe's log of a switch (#55 review).
+    /// Any thread.
+    func frontChanges(since serial: Int) -> [(serial: Int, number: Int?)] {
+        front.withLock { state in state.history.filter { $0.serial > serial } }
+    }
+
     /// The front window now, with the windows docked to since `serial`, in order.
     private func frontSince(_ serial: Int) -> (front: PublishedFront?, dockedSince: [Int?]) {
         front.withLock { state in
@@ -195,7 +216,7 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
         }
         list = MinimizedList()
         inFlight = [:]
-        awaitingOpen = []
+        awaitingOpen = [:]
         lookAgainBudget = LookAgainBudget()
     }
 
@@ -203,7 +224,7 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
     func clear() {
         unmatched = nil
         inFlight = [:]
-        awaitingOpen = []
+        awaitingOpen = [:]
         lookAgainBudget = LookAgainBudget()
         setList(MinimizedList())
     }
@@ -292,11 +313,11 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
     /// A switch has just un-minimized its target: it counts as open while its animation plays, and it comes off
     /// the list once Safari has said it's done (`confirmed`). An un-minimize that timed out keeps it on the list
     /// until a read shows it open (#53). Call on `reader.queue`.
-    func broughtBack(_ number: Int, confirmed: Bool) {
+    func broughtBack(_ number: Int, element: AXUIElement, confirmed: Bool) {
         inFlight[number] = WindowInFlight(minimized: false, at: Date())
         guard confirmed else {
             if list.contains(number) {
-                awaitingOpen.insert(number)
+                awaitingOpen[number] = element
             }
             scheduleLookAgain(number)
             return
@@ -304,20 +325,21 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
         settledOff(number)
     }
 
-    /// Safari says window `number` came out of the Dock (#53 review): if it's on the list waiting to be read open
-    /// after an un-minimize that timed out, it comes off now, so a ⌘M from the user afterwards stays theirs. Call on
-    /// `reader.queue`.
-    func cameOutOfDock(_ number: Int) {
-        let updated = MinimizeRules.cameOutOfDock(number, list: list, awaitingOpen: awaitingOpen)
+    /// Safari says `window` came out of the Dock (#53 review): if it's on the list waiting to be read open after an
+    /// un-minimize that timed out, it comes off now, so a ⌘M from the user afterwards stays theirs. Matched against
+    /// the elements kept, without asking Safari. Call on `reader.queue`.
+    func cameOutOfDock(_ window: AXUIElement) {
+        guard let number = awaitingOpen.first(where: { CFEqual($0.value, window) })?.key else { return }
+        let updated = MinimizeRules.cameOutOfDock(number, list: list, awaitingOpen: Set(awaitingOpen.keys))
+        awaitingOpen[number] = nil
         guard updated != list else { return }
-        awaitingOpen.remove(number)
         lookAgainBudget.reset(number)
         setList(updated)
     }
 
     /// Takes window `number` off the list: it's back.
     private func settledOff(_ number: Int) {
-        awaitingOpen.remove(number)
+        awaitingOpen[number] = nil
         lookAgainBudget.reset(number)
         var updated = list
         updated.remove(number)
@@ -351,6 +373,7 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
         lookAgainDue = true
         reader.queue.asyncAfter(deadline: .now() + MinimizeRules.animationAllowance + 0.1) { [self] in
             lookAgainDue = false
+            lookAgainBudget.newRound()
             onLookAgain?()
         }
     }
@@ -447,10 +470,12 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
         let frontSerialAtRequest: Int
         /// The sweep's own front window: a switch's target.
         let sweepFront: Int?
+        let ignoresFirstReturn: Bool
 
         /// The window docked to since the sweep was asked for, if any (MinimizeRules.freshFront).
         func freshFront(_ state: (front: PublishedFront?, dockedSince: [Int?])) -> PublishedFront? {
-            MinimizeRules.freshFront(state.front, dockedAtRequest: dockedAtRequest, sweepFront: sweepFront, dockedSince: state.dockedSince)
+            MinimizeRules.freshFront(state.front, dockedAtRequest: dockedAtRequest, sweepFront: sweepFront, dockedSince: state.dockedSince,
+                                     ignoringFirstReturn: ignoresFirstReturn)
         }
 
         mutating func setMinimized(_ number: Int, _ minimized: Bool) {
@@ -470,6 +495,7 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
             sweep.completion(outcome)
             return
         }
+        outcome.readToken = sweep.readToken?()
         let read = readWindows(application: sweep.application, resolve: sweep.resolve)
         matchIfNeeded(read.windows, complete: read.complete, current: sweep.current, outcome: &outcome)
         let windows = settledWindows(read.windows, now: started)
@@ -481,7 +507,8 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
         }
         run(Run(steps: steps, application: sweep.application, elements: read.elements, windows: windows, generation: generation,
                 started: started, outcome: outcome, clearsList: false, completion: sweep.completion, current: sweep.current,
-                dockedAtRequest: sweep.dockedAtRequest, frontSerialAtRequest: sweep.frontSerialAtRequest, sweepFront: sweep.front))
+                dockedAtRequest: sweep.dockedAtRequest, frontSerialAtRequest: sweep.frontSerialAtRequest, sweepFront: sweep.front,
+                ignoresFirstReturn: sweep.ignoresFirstReturn))
     }
 
     /// Turning the setting off: every window on the list comes back at its own spot, behind Safari's front
@@ -507,7 +534,7 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
         }
         run(Run(steps: steps, application: application, elements: read.elements, windows: windows, generation: generation,
                 started: started, outcome: outcome, clearsList: true, completion: completion, current: nil, dockedAtRequest: nil,
-                frontSerialAtRequest: 0, sweepFront: nil))
+                frontSerialAtRequest: 0, sweepFront: nil, ignoresFirstReturn: false))
     }
 
     /// Safari's windows as they will be once the animations Side Tabs started are over.
@@ -538,7 +565,14 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
             reconciled.lookAgain.forEach(scheduleLookAgain)
         }
         for entry in list.windows where !reconciled.list.contains(entry.number) {
-            awaitingOpen.remove(entry.number)
+            awaitingOpen[entry.number] = nil
+            lookAgainBudget.reset(entry.number)
+        }
+        // A window read as expected, minimized with nothing in flight and nothing awaited, has settled: its looks
+        // again start over (#53 review).
+        let minimizedNow = Set(windows.filter(\.isMinimized).map(\.number))
+        for entry in reconciled.list.windows where minimizedNow.contains(entry.number) && inFlight[entry.number] == nil
+            && awaitingOpen[entry.number] == nil {
             lookAgainBudget.reset(entry.number)
         }
         setList(reconciled.list)
@@ -580,7 +614,8 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
     private func finish(_ run: Run) {
         var outcome = run.outcome
         if run.clearsList, !outcome.superseded {
-            setList(MinimizedList())
+            // A window still awaited out of the Dock stays listed until a read shows it open (#53 review).
+            setList(MinimizeRules.afterTurnOff(list, awaitingOpen: Set(awaitingOpen.keys)))
         }
         outcome.milliseconds = Int(Date().timeIntervalSince(run.started) * 1000)
         outcome.windows = run.windows
@@ -606,7 +641,7 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
             case .sent(let answered, _):
                 if !answered { run.outcome.unanswered += 1 }
                 // Minimized again: a word from Safari about an earlier un-minimize mustn't take it off the list.
-                awaitingOpen.remove(number)
+                awaitingOpen[number] = nil
                 lookAgainBudget.reset(number)
                 inFlight[number] = WindowInFlight(minimized: true, at: Date())
                 var updated = list
@@ -633,7 +668,7 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
                 } else {
                     // It stays on the list until a read shows it open, or Safari says it came out of the Dock (#53):
                     // Safari didn't confirm it, or it was still on its way into the Dock.
-                    awaitingOpen.insert(number)
+                    awaitingOpen[number] = element
                     scheduleLookAgain(number)
                 }
                 run.setMinimized(number, false)
@@ -694,8 +729,13 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
         if let state, state.count == 3 {
             let isMinimized = state[0] as? Bool ?? false
             if minimized {
-                if isMinimized || state[1] as? Bool == true { return .already }
-                if state[2] as? Bool == true { return .spared }
+                // One brought back a moment ago that still reads minimized is on its way out: minimized all the same.
+                switch MinimizeRules.minimizeLook(number, minimizedNow: isMinimized, fullScreen: state[1] as? Bool, main: state[2] as? Bool,
+                                                  inFlight: inFlight, now: Date()) {
+                case .send: break
+                case .already: return .already
+                case .spared: return .spared
+                }
             } else {
                 switch MinimizeRules.restoreLook(number, minimizedNow: isMinimized, inFlight: inFlight, now: Date()) {
                 case .send: break
