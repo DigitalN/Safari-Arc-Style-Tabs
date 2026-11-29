@@ -261,6 +261,28 @@ final class MinimizeOtherProfiles {
         closedFrame = frame
     }
 
+    /// The windows the import from Arc opened in new profiles without a switch (#87): one in front isn't a change of
+    /// profile, and one opening behind isn't swept, until the import window closes (NewWindowExemption).
+    private var exemption = NewWindowExemption()
+
+    /// A window is being opened in the profile without a switch.
+    func expectExemptWindow(in profile: UUID) {
+        exemption.expect(profile, at: Date())
+    }
+
+    /// It didn't open.
+    func exemptWindowFailed(in profile: UUID) {
+        exemption.failed(profile)
+    }
+
+    /// The import window closed: those windows count as usual again. If one is in front, its profile becomes the
+    /// current one now, as any change of profile does (with a sweep when the setting is on).
+    func endExemption() {
+        guard exemption.end(front: lastFront?.number) else { return }
+        log.notice("a window opened without a switch is in front as that ends: a change of profile")
+        reconsiderFront()
+    }
+
     /// The docked window's profile, once read: `id` is nil for a private window, one whose profile can't be
     /// told, or no window. `isFinal`: not a toolbar Safari hasn't answered for yet.
     func frontResolved(_ id: UUID?, number: Int?, isFinal: Bool) {
@@ -279,6 +301,10 @@ final class MinimizeOtherProfiles {
         guard let next = MinimizeRules.currentProfile(currentProfileID, front: resolution, onShownSpace: onShownSpace),
               next != currentProfileID else {
             runDeferred()
+            return
+        }
+        if exemption.claims(number: number, profile: next, at: Date()) {
+            // A window opened without a switch (#87): the current profile stays, and nothing is swept.
             return
         }
         if let inFlight = switchInFlight, inFlight.reason == .dockIcon {
@@ -397,9 +423,9 @@ final class MinimizeOtherProfiles {
         }
     }
 
-    /// A profile's position in the bar, for the log.
+    /// A profile's place for the log: its position in Safari's order, and in the bar if that's elsewhere (#88).
     private func position(_ id: UUID) -> String {
-        host.profiles.firstIndex { $0.id == id }.map(String.init) ?? "?"
+        host.logPlace(id)
     }
 
     // MARK: - Switches
@@ -488,9 +514,12 @@ final class MinimizeOtherProfiles {
             windowCreatedAt = windowCreatedAt.filter { createdAt.timeIntervalSince($0.value) < 10 }
             windowCreatedAt[number] = createdAt
         }
+        // A window opened without a switch (#87) isn't swept for opening behind.
+        if exemption.claims(number: number, profile: profile.profileID, at: Date()) { return }
         guard isOn, let number, let id = profile.profileID, id != currentProfileID else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + ProfileReader.settleTime) { [weak self] in
-            guard let self, self.isOn, self.lastFront?.number != number, self.currentProfileID != id else { return }
+            guard let self, self.isOn, self.lastFront?.number != number, self.currentProfileID != id,
+                  !self.exemption.isExempt(number) else { return }
             self.log.notice("a window of profile \(self.position(id), privacy: .public) opened behind the front one")
             self.wantSweep(.openedBehind, left: nil)
         }

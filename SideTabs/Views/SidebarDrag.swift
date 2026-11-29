@@ -129,14 +129,14 @@ final class SidebarDrag {
     /// The rows Pinned shows for `tree` during this drag: with the folders that sprang open, and the folder being
     /// dragged drawn collapsed. With `hidingDragged`, what's dragged is left out, as where it would land is worked
     /// out (see `PinnedOutline`).
-    func pinnedOutline(tree: [PinnedNode], active: UUID?, isOpen: (Bookmark) -> Bool = { _ in false }, hidingDragged: Bool) -> PinnedOutline {
+    func pinnedOutline(tree: [PinnedNode], active: UUID?, openTab: (Bookmark) -> BrowserTab? = { _ in nil }, hidingDragged: Bool) -> PinnedOutline {
         let sprung = springOpen
         var draggedFolder: UUID?
         if case .folder(let folder)? = item { draggedFolder = folder.id }
         return PinnedOutline(
             tree: tree,
             isExpanded: { $0.isOpen || sprung.contains($0.id) },
-            isOpen: isOpen,
+            openTab: openTab,
             active: active,
             hiding: hidingDragged ? draggedNode : nil,
             drawnCollapsed: draggedFolder

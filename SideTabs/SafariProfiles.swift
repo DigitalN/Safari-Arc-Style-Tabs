@@ -21,8 +21,17 @@ import os.log
 /// window, and whose switches (the Dock icon, a closed tab reopening) run here like the buttons'.
 @Observable
 final class SafariProfiles {
-    /// In Safari's order.
-    private(set) var profiles: [SafariProfile]
+    /// In Safari's order, the order of File → New Window, which a switch finds a profile's item by. What the bar shows
+    /// is `ordered`.
+    private(set) var profiles: [SafariProfile] {
+        didSet { followSafari() }
+    }
+    /// The user's order (#88): nil until they move a profile. Kept up to date with `profiles` as Safari's profiles
+    /// change (ProfileOrder).
+    private(set) var order: [ProfileOrder.Place]? = nil
+    /// The profiles in the order the buttons, the dropdown's menu, swipe and Settings show them: the user's, else
+    /// Safari's.
+    var ordered: [SafariProfile] { ProfileOrder.arranged(profiles, by: order) }
     /// The docked window's profile. Nil for a private window, and while it isn't known.
     private(set) var dockedProfileID: UUID?
     /// The front window's profile while Side Tabs is off in it: the sidebar shows a row to turn it on.
@@ -131,7 +140,9 @@ final class SafariProfiles {
         self.store = store
         self.settings = settings
         self.fileURL = fileURL
-        profiles = ProfilesFile.load(from: fileURL)
+        let file = ProfilesFile.read(from: fileURL)
+        profiles = file.profiles
+        order = ProfileOrder.merged(file.order, with: file.profiles)
         unseenTabs = UnseenWindowTabs(tracker: tracker, store: store)
     }
 
@@ -192,7 +203,7 @@ final class SafariProfiles {
         saveWork?.cancel()
         saveWork = nil
         do {
-            try ProfilesFile.save(profiles, to: fileURL)
+            try ProfilesFile.save(profiles, order: order, to: fileURL)
         } catch {
             log.error("could not save profiles.json: \(error.localizedDescription, privacy: .public)")
         }
@@ -203,6 +214,54 @@ final class SafariProfiles {
         let work = DispatchWorkItem { [weak self] in self?.save() }
         saveWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
+    }
+
+    // MARK: - The user's order (#88)
+
+    /// A profile's place for the log, from its position in Safari's order (File → New Window, from 0): that position,
+    /// and its place in the bar when the user's order puts it elsewhere, as "2 (bar 0)". Never its name.
+    func logPlace(_ position: Int) -> String {
+        guard profiles.indices.contains(position) else { return String(position) }
+        let id = profiles[position].id
+        guard let bar = ordered.firstIndex(where: { $0.id == id }), bar != position else { return String(position) }
+        return "\(position) (bar \(bar))"
+    }
+
+    /// The same for the profile `id`; "?" if it isn't known.
+    func logPlace(_ id: UUID) -> String {
+        profiles.firstIndex { $0.id == id }.map(logPlace) ?? "?"
+    }
+
+    /// A profile added goes at the end, one deleted drops out, and one whose extension copy turns out to be another
+    /// place's moves there. Saved with the change to `profiles` that caused it.
+    private func followSafari() {
+        let merged = ProfileOrder.merged(order, with: profiles)
+        if merged != order { order = merged }
+    }
+
+    /// Move Left (-1) and Move Right (1) on a profile button.
+    func canMove(_ profile: SafariProfile, by offset: Int) -> Bool {
+        ProfileOrder.canMove(profile.id, by: offset, in: ordered)
+    }
+
+    func move(_ profile: SafariProfile, by offset: Int) {
+        guard let moved = ProfileOrder.moving(profile.id, by: offset, in: ordered) else { return }
+        setOrder(moved)
+    }
+
+    /// A drag in Settings → Profiles' list, which shows `ordered`.
+    func move(fromOffsets offsets: IndexSet, toOffset destination: Int) {
+        setOrder(ProfileOrder.moving(fromOffsets: offsets, toOffset: destination, in: ordered))
+    }
+
+    private func setOrder(_ moved: [UUID]) {
+        // Dropped where it was: nothing changes, and Safari's order isn't fixed in place by it.
+        guard moved != ordered.map(\.id) else { return }
+        order = ProfileOrder.reordered(order, to: moved, profiles: profiles)
+        // The bar from left to right, as positions in Safari's order.
+        let bar = moved.compactMap { id in profiles.firstIndex { $0.id == id } }.map(String.init).joined(separator: " ")
+        log.notice("the profiles' order changed: the bar shows \(bar, privacy: .public)")
+        scheduleSave()
     }
 
     private func safariQuit() {
@@ -331,7 +390,8 @@ final class SafariProfiles {
             scheduleSave()
         }
 
-        // ⌘N's item, among the profiles the read listed, as a position in the list shown.
+        // ⌘N's item, among the profiles the read listed, as a position in `profiles`: Safari's order, which
+        // `ProfileRules.resolve` matches it against. Not the bar's order (`ordered`, #88).
         let shortcut = reading.profiles.firstIndex(where: \.hasNewWindowShortcut)
         if let window, let shortcut {
             let notRead = Set(update.keptForWindows + update.keptForCopies + update.awaitingSecondRead + update.addedFromWindows)
@@ -575,7 +635,7 @@ final class SafariProfiles {
             let position = id.flatMap { id in profiles.firstIndex { $0.id == id } }
             switch (position, dockedToolbar) {
             case (let position?, _):
-                log.notice("the front window is in profile \(position)")
+                log.notice("the front window is in profile \(self.logPlace(position), privacy: .public)")
             case (nil, .noProfileButton):
                 log.notice("the front window is in no profile (a private window)")
             default:
@@ -623,11 +683,11 @@ final class SafariProfiles {
         var updated = profiles
         if case .profile(_, let symbol?) = dockedToolbar, updated[index].symbol != symbol {
             updated[index].symbol = symbol
-            log.notice("profile \(index) has the symbol \(symbol, privacy: .public)")
+            log.notice("profile \(self.logPlace(index), privacy: .public) has the symbol \(symbol, privacy: .public)")
         }
         if let key = ProfileRules.keyToLearn(for: updated[index], windowTitle: dockedTitle, in: copyWindows, profiles: updated),
            ProfileList.assign(key, to: id, in: &updated) {
-            log.notice("profile \(index) is the extension copy with profile \(key.rawValue.prefix(8), privacy: .public)")
+            log.notice("profile \(self.logPlace(index), privacy: .public) is the extension copy with profile \(key.rawValue.prefix(8), privacy: .public)")
         }
         if updated != profiles {
             profiles = updated
@@ -657,7 +717,7 @@ final class SafariProfiles {
                 updated[index].symbol = symbol
                 settled.insert(id)
                 learned = true
-                log.notice("profile \(index) has the symbol \(symbol, privacy: .public)")
+                log.notice("profile \(self.logPlace(index), privacy: .public) has the symbol \(symbol, privacy: .public)")
             }
         }
         if updated != profiles {
@@ -723,7 +783,7 @@ final class SafariProfiles {
         profileToTurnOn = off
         guard off?.id != before else { return }
         if let off, let position = profiles.firstIndex(where: { $0.id == off.id }) {
-            log.notice("Side Tabs counts as off in profile \(position): no live copy of it, and none lists its window")
+            log.notice("Side Tabs counts as off in profile \(self.logPlace(position), privacy: .public): no live copy of it, and none lists its window")
         } else {
             log.notice("Side Tabs no longer counts as off in the front window's profile")
         }
@@ -770,7 +830,7 @@ final class SafariProfiles {
         DispatchQueue.main.asyncAfter(deadline: .now() + PendingSwitch.lifetime) { [weak self] in
             guard let self, self.pendingSwitch == pending else { return }
             self.pendingSwitch = nil
-            self.log.notice("the switch to profile \(position) didn't show in time; the highlight follows Safari again")
+            self.log.notice("the switch to profile \(self.logPlace(position), privacy: .public) didn't show in time; the highlight follows Safari again")
         }
 
         let docked = tracker.window
@@ -804,7 +864,7 @@ final class SafariProfiles {
                 }
             }
         }
-        log.notice("switching to profile \(position)\(reason == .switched ? (swipe != nil ? " (a swipe)" : "") : " (\(reason.rawValue))", privacy: .public)")
+        log.notice("switching to profile \(self.logPlace(position), privacy: .public)\(reason == .switched ? (swipe != nil ? " (a swipe)" : "") : " (\(reason.rawValue))", privacy: .public)")
         let profileID = profile.id
         switcher.switchTo(request, clickAt: clickAt) { [weak self] outcome in
             DispatchQueue.main.async {
@@ -835,7 +895,7 @@ final class SafariProfiles {
     /// way to, else the front window's), in the bar's order, built from what the store has now: nothing here waits on
     /// Safari. Nil when no profile is current (a private window): the swipe does nothing.
     func swipePages() -> (previous: SwipePage?, next: SwipePage?)? {
-        guard let neighbors = ProfileSwipeRules.neighbors(of: highlightedID, in: profiles.map(\.id)) else { return nil }
+        guard let neighbors = ProfileSwipeRules.neighbors(of: highlightedID, in: ordered.map(\.id)) else { return nil }
         let copies = Array(store.liveSnapshots.values)
         func page(_ id: UUID?) -> SwipePage? {
             guard let id, let profile = profiles.first(where: { $0.id == id }) else { return nil }
@@ -865,21 +925,21 @@ final class SafariProfiles {
     private func switchFinished(_ outcome: ProfileSwitcher.Outcome, pending: PendingSwitch, position: Int, since: String) {
         switch outcome {
         case .raised(let milliseconds, let minimized):
-            log.notice("switched to profile \(position): its window was Safari's main window \(milliseconds) ms after \(since, privacy: .public)\(minimized ? " (it was minimized)" : "", privacy: .public)")
+            log.notice("switched to profile \(self.logPlace(position), privacy: .public): its window was Safari's main window \(milliseconds) ms after \(since, privacy: .public)\(minimized ? " (it was minimized)" : "", privacy: .public)")
             if minimized {
                 // How long a minimized window takes to land, for the next fade (#44).
                 arrivalEstimate = SwitchPreviewRules.arrivalEstimate(after: arrivalEstimate, measured: Double(milliseconds) / 1000)
             }
         case .opened(let milliseconds):
-            log.notice("switched to profile \(position): it had no window; a new one appeared \(milliseconds) ms after \(since, privacy: .public)")
+            log.notice("switched to profile \(self.logPlace(position), privacy: .public): it had no window; a new one appeared \(milliseconds) ms after \(since, privacy: .public)")
         case .superseded:
             break
         case .menuOutOfDate:
-            log.notice("File → New Window has no item for profile \(position); reading it again")
+            log.notice("File → New Window has no item for profile \(self.logPlace(position), privacy: .public); reading it again")
             if pendingSwitch == pending { pendingSwitch = nil }
             readMenu(because: "a profile with no item")
         case .failed(let reason):
-            log.notice("the switch to profile \(position) failed: \(reason, privacy: .public)")
+            log.notice("the switch to profile \(self.logPlace(position), privacy: .public) failed: \(reason, privacy: .public)")
             if pendingSwitch == pending { pendingSwitch = nil }
         }
     }
@@ -957,7 +1017,7 @@ final class SafariProfiles {
               let key = profiles[position].key, key != store.shownProfile else { return }
         latestPreview += 1
         let guess = SwitchPreviewRules.guess(SwitchTarget(profile: key, title: title), copies: Array(store.liveSnapshots.values))
-        log.notice("a minimized window of profile \(position) is coming back: the sidebar fades over to it")
+        log.notice("a minimized window of profile \(self.logPlace(position), privacy: .public) is coming back: the sidebar fades over to it")
         // Its animation has begun already.
         beginPreview(id: latestPreview, profile: key, profileID: id, guess: guess, arrivesAt: Date().addingTimeInterval(SwitchPreviewRules.alreadyOnItsWay))
     }
@@ -982,6 +1042,61 @@ final class SafariProfiles {
         let dock = "com.apple.dock" as CFString
         _ = CFPreferencesAppSynchronize(dock)
         return CFPreferencesCopyAppValue("mineffect" as CFString, dock) as? String
+    }
+
+    // MARK: - For the import from Arc (#87)
+
+    /// Whether the profile's extension copy is known (`key`) and sending heartbeats.
+    func hasLiveCopy(_ profile: SafariProfile) -> Bool {
+        guard let key = profile.key else { return false }
+        return liveKeys.contains(key)
+    }
+
+    /// Whether Side Tabs was found off in the profile the last time its window was in front. Changes along with
+    /// `profileToTurnOn`, which observers can watch.
+    func isKnownOff(_ profile: SafariProfile) -> Bool {
+        knownOff.contains(profile.id)
+    }
+
+    /// Opens a new window in the profile from File → New Window, without switching to it: no highlight or preview in
+    /// the sidebar, and with "Minimize other profiles' windows" on, it isn't a change of profile and sweeps nothing.
+    /// The window comes in front, so the profile's copy can be matched to it. `then` runs on the main thread with
+    /// whether File → New Window was pressed; nothing waits for the window itself. Says whether it started.
+    @discardableResult
+    func openNewWindow(in profile: SafariProfile, then: @escaping (Bool) -> Void) -> Bool {
+        guard let app = application, let position = profiles.firstIndex(where: { $0.id == profile.id }) else { return false }
+        minimizing.expectExemptWindow(in: profile.id)
+        let request = ProfileSwitcher.Request(
+            application: app.element,
+            processIdentifier: app.pid,
+            profile: profile,
+            position: position,
+            frame: nil,
+            resolve: makeResolver()
+        )
+        log.notice("opening a new window in profile \(position) without switching to it")
+        let id = profile.id
+        switcher.openNewWindow(request) { [weak self] pressed in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    if !pressed { self?.minimizing.exemptWindowFailed(in: id) }
+                    then(pressed)
+                }
+            }
+        }
+        return true
+    }
+
+    /// The windows `openNewWindow` opened count as usual again. When the import window closes.
+    func endPassingThrough() {
+        minimizing.endExemption()
+    }
+
+    /// Whether the profile's extension copy is known (`key`), isn't live, and went quiet while Safari was in the
+    /// background, where Safari can hold its timers back: quiet, but not known to be off.
+    func isQuietInBackground(_ profile: SafariProfile) -> Bool {
+        guard let key = profile.key, !hasLiveCopy(profile) else { return false }
+        return store.hasCopyQuietInBackground(profile: key.isDefault ? nil : key.rawValue)
     }
 
     /// The +: Safari's Settings at Profiles, where the user adds a profile. Side Tabs doesn't press
@@ -1012,10 +1127,11 @@ final class SafariProfiles {
             return
         }
         guard let app = application else { return }
-        log.notice("opening the extensions of profile \(position)")
+        let place = logPlace(position)
+        log.notice("opening the extensions of profile \(place, privacy: .public)")
         switcher.showExtensions(of: profile, position: position, profileCount: profiles.count, application: app.element, processIdentifier: app.pid) { [log] problem in
             if let problem {
-                log.notice("couldn't open the extensions of profile \(position): \(problem, privacy: .public)")
+                log.notice("couldn't open the extensions of profile \(place, privacy: .public): \(problem, privacy: .public)")
             }
         }
     }

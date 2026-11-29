@@ -37,7 +37,8 @@ Runs what can be checked without Safari: `background.js` against a stand-in `bro
 `content.js` against a stand-in page and its `MutationObserver` (`Tests/ExtensionChecks`), the extension's
 way to the app against a stand-in for the app's port (`Tests/AppPortChecks`), the Swift logic compiled with small test programs (`TabStore`'s
 handling of messages, its favorites and pinned items, and the folders in Pinned: the tree, the rows it shows,
-where a drop lands and how it's saved; where Safari's tab bar is in a window's Accessibility tree and which
+where a drop lands and how it's saved; the import from Arc, against made-up Arc files (how Arc's sidebar file is read,
+what's skipped, files it doesn't recognise, where each space and its Favorites land, and the backup of state.json); where Safari's tab bar is in a window's Accessibility tree and which
 of its buttons a tab matches and which one Safari has selected, checked against trees kept as data in
 `Tests/TabBarFinderChecks/trees`; which of Safari's windows are browser windows the sidebar
 docks to, and never Settings, against the same trees; what a press on a row turns into; which row is under a
@@ -55,13 +56,16 @@ minimizes and brings back, which window a switch brings forward, the list of win
 and how it's matched after a restart, and when a click on Safari's Dock icon opens a window and which presses
 the Dock is asked about at all; what the
 sidebar shows while a switch's window comes back from the Dock, and when Safari's report ends it, or another window
-coming to the front does, and what clicks act on meanwhile; swiping between profiles (which way a gesture goes, the
+coming to the front does, and what clicks act on meanwhile; the user's order of the profile buttons
+and how it follows Safari's profiles as they're added, deleted and renamed; swiping between profiles (which way a gesture goes, the
 halfway-or-flick rule, the ends, what the incoming page shows, which window comes forward, and what the sidebar shows
 after the fingers lift);
 what Check for Updates… shows in each of the updater's states, in the menu and in Settings;
 what a command that doesn't reach the extension puts back, and when the extension Safari runs is another
 copy's and the app registers its own), a check that no log line carries a window or tab title or a page's
-URL, that commands only go to the extension one way, and a compile check of the app's sources. It doesn't touch the
+URL, that commands only go to the extension one way, and a compile check of the app's sources. The store checks also
+cover the speakers of pinned rows, favorites' tiles and collapsed folders and what a click on each mutes, and which of
+Safari's launches close Pinned's folders, by the launch date Side Tabs last saw. It doesn't touch the
 installed app, Safari, or your saved bookmarks and names. Anything that needs the real
 Safari (clicks, windows, timing) still has to be tried by hand.
 
@@ -221,7 +225,11 @@ separate window that the app keeps attached to Safari's window:
     changes the sidebar at once; if its command doesn't reach the extension, the window goes
     back to how its copy last reported it. `BookmarkLists` keeps each profile's Favorites and
     Pinned list; a Pinned list is a tree of pinned items and folders (`PinnedTree`), and
-    `PinnedOutline` is the rows it shows and where a drop among them lands.
+    `PinnedOutline` is the rows it shows and where a drop among them lands. `TabAudio` is the speaker of a pinned
+    row, a favorite's tile and a collapsed folder, whose tabs aren't listed under Tabs (#89).
+    `FoldersOnSafariLaunch` closes every Pinned folder when Safari launches, with *Close folders when Safari
+    opens* on (#90); it keeps the launch date it last saw in the app's defaults (`safariLaunchSeen`), so a restart
+    of Side Tabs alone isn't a launch.
   - `ExtensionCopyCheck` tells when Safari runs another copy's extension: a message whose
     `extensionPath` isn't inside the running app, or a command that fails with
     `SFErrorNoExtensionFound`. `ExtensionRegistration` then unregisters the other copies from
@@ -230,16 +238,29 @@ separate window that the app keeps attached to Safari's window:
   - `TabCleanup` closes tabs nobody has looked at for a while, when that's turned on, and keeps
     the list of them for reopening. `TabCleanupScheduler` runs it every few minutes and when
     Safari comes forward.
+  - Settings → General's *Import from Arc…* (shown while Arc's `StorableSidebar.json` is there) brings Arc spaces'
+    pinned tabs and folders, and Arc profiles' Favorites, into Safari profiles. `ArcSidebar` reads Arc's file, off the
+    main thread and never writing to it; `ArcImport` decides where things land; `ArcImportFlow` holds the window's rules (which
+    profiles can be picked, when Import is on, the windows opened in new profiles), and `ArcImportModel` carries them
+    out, including "Create Safari profiles for these first?" through Safari's Manage Profiles. Those windows open from
+    File → New Window without a switch (nothing waits for them on ProfileReader's queue), and *Minimize other
+    profiles' windows* leaves those windows, by number, alone until the import window closes (`NewWindowExemption`). state.json is copied next to
+    itself (`state before Arc import <date>.json`) before the import's one save.
   - `FaviconStore` asks the extension for icons and keeps them.
   - `SafariProfiles` runs the profile buttons in the bottom bar. `ProfileReader` reads Safari's
     profiles through Accessibility (File → New Window, and each window's toolbar profile button),
     `ProfileSwitcher` brings a profile's window forward in place of the current one, and
     `ProfileRules` decides which profile a window is in and when Side Tabs counts as off in one.
     `ProfileBarLayout` keeps the buttons centred and says when a dropdown takes their place.
+    `ProfileOrder` keeps the user's order of the buttons (Move Left and Move Right on a button, the
+    list in Settings → Profiles) as Safari's profiles change; the buttons, the dropdown and swipe
+    follow it, while switching still finds a profile by its place in File → New Window. Log lines
+    name a profile by that place, counting from 0, and add its place in the bar when the user's order
+    puts it elsewhere: `profile 2 (bar 0)`. Never by name.
     When the docked window is one its profile's extension copy can't see (Safari keeps windows that were
     open when the extension reloaded from it), `UnseenWindowTabs` lists its tabs from its tab bar instead.
-    What it learns (names, symbols, order, each profile's extension copy) is kept in
-    `profiles.json`, beside `state.json`.
+    What it learns (names, symbols, Safari's order, each profile's extension copy) and the user's order
+    are kept in `profiles.json`, beside `state.json`.
   - With *Minimize other profiles' windows* on, `MinimizeOtherProfiles` keeps the current profile and
     decides when to sweep, `WindowMinimizer` minimizes the other profiles' windows and brings the
     current one's back, on `ProfileReader`'s queue one window at a time, and `MinimizeRules` holds the

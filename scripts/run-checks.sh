@@ -26,7 +26,7 @@ swiftc -o "$WORK/store-checks" \
     Tests/StoreChecks/main.swift SideTabs/TabStore.swift SideTabs/Models.swift SideTabs/TabBarMatcher.swift \
     SideTabs/BookmarkTabs.swift Shared/Bridge.swift SideTabs/TabCleanup.swift SideTabs/FavoritesReveal.swift \
     SideTabs/BookmarkLists.swift SideTabs/PinnedTree.swift SideTabs/ProfileKey.swift SideTabs/SwitchPreviewRules.swift SideTabs/CopySilence.swift \
-    SideTabs/ExtensionCopyCheck.swift
+    SideTabs/ExtensionCopyCheck.swift SideTabs/TabAudio.swift SideTabs/FoldersOnSafariLaunch.swift
 "$WORK/store-checks"
 
 # Which tabs cleanup closes, the clocks it keeps, its list of closed tabs and reopening them (#27).
@@ -38,6 +38,27 @@ swiftc -o "$WORK/cleanup-checks" \
     SideTabs/BookmarkLists.swift SideTabs/PinnedTree.swift SideTabs/ProfileKey.swift SideTabs/SwitchPreviewRules.swift SideTabs/CopySilence.swift \
     SideTabs/ExtensionCopyCheck.swift
 "$WORK/cleanup-checks"
+
+# The import from Arc (#87): reading Arc's sidebar file (folders at any depth, split views, what's skipped, files it
+# doesn't recognise, a missing reference, a loop, a file caught mid-save), where each space and its Favorites land and
+# how fast, the window's rules (which profiles can be picked, when Import is on, the windows for new profiles, Stop
+# Waiting), which windows "Minimize other profiles' windows" leaves alone meanwhile, the backup of state.json, and the
+# save. Every Arc file is made up (Tests/ArcImportChecks/files), and every store keeps its state in a temporary folder.
+echo "== import from Arc"
+swiftc -o "$WORK/arc-import-checks" \
+    Tests/ArcImportChecks/main.swift SideTabs/ArcSidebar.swift SideTabs/ArcImport.swift SideTabs/ArcImportFlow.swift \
+    SideTabs/NewWindowExemption.swift SideTabs/TabStore.swift \
+    SideTabs/Models.swift SideTabs/TabBarMatcher.swift SideTabs/BookmarkTabs.swift Shared/Bridge.swift SideTabs/TabCleanup.swift \
+    SideTabs/FavoritesReveal.swift SideTabs/BookmarkLists.swift SideTabs/PinnedTree.swift SideTabs/ProfileKey.swift \
+    SideTabs/SwitchPreviewRules.swift SideTabs/CopySilence.swift SideTabs/ExtensionCopyCheck.swift
+"$WORK/arc-import-checks"
+# The import's File → New Window (#87 review) only presses the item: waiting for the window on ProfileReader's queue
+# would hold up a profile switch asked for meanwhile.
+if awk '/func openNewWindow\(/,/^    }$/' SideTabs/ProfileSwitcher.swift | grep -nE 'usleep|newWindowWait|openWindow\(|while '; then
+    echo "FAIL: ProfileSwitcher.openNewWindow waits for the window on the reader's queue"
+    exit 1
+fi
+echo "the import's new windows don't hold up switches"
 
 echo "== click actions"
 swiftc -o "$WORK/click-checks" \
@@ -127,11 +148,12 @@ swiftc -o "$WORK/overlay-checks" Tests/SidebarOverlayChecks/main.swift SideTabs/
 # Safari's profiles (#33): their identifiers in File → New Window and each window's toolbar, found in
 # trees #28 recorded; keeping the list and profiles.json; which profile a window is in, which extension
 # copy is a profile's, when Side Tabs counts as off in a profile, and which window a switch brings forward.
-# Also where the profile buttons go in the bottom bar, and when a dropdown takes their place (#39).
+# Also where the profile buttons go in the bottom bar, and when a dropdown takes their place (#39), and the user's
+# order of them (#88): Move Left and Move Right, the list in Settings, and keeping it as Safari's profiles change.
 echo "== profiles"
 swiftc -o "$WORK/profile-checks" \
     Tests/ProfileChecks/main.swift SideTabs/ProfileKey.swift SideTabs/SafariProfile.swift \
-    SideTabs/ProfileTree.swift SideTabs/ProfileRules.swift SideTabs/ProfileBarLayout.swift
+    SideTabs/ProfileTree.swift SideTabs/ProfileRules.swift SideTabs/ProfileBarLayout.swift SideTabs/ProfileOrder.swift
 "$WORK/profile-checks"
 
 # "Minimize other profiles' windows" (#42): the current profile, which windows a change of profile minimizes and
@@ -141,7 +163,7 @@ swiftc -o "$WORK/profile-checks" \
 echo "== minimizing other profiles' windows"
 swiftc -o "$WORK/minimize-checks" \
     Tests/MinimizeChecks/main.swift SideTabs/MinimizeRules.swift SideTabs/ProfileRules.swift \
-    SideTabs/SafariProfile.swift SideTabs/ProfileKey.swift SideTabs/Models.swift
+    SideTabs/SafariProfile.swift SideTabs/ProfileOrder.swift SideTabs/ProfileKey.swift SideTabs/Models.swift
 "$WORK/minimize-checks"
 
 # What the sidebar shows while a profile switch's window comes back from the Dock (#44): the switch's target matched

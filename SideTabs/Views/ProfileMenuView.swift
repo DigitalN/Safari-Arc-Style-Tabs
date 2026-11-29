@@ -6,7 +6,7 @@ import AppKit
 /// unless a choice in the menu does that itself.
 protocol OpensMenuOnMouseDown: NSView {}
 
-/// The profile dropdown's clickable part (#39): opens a menu of every profile, in Safari's order, each
+/// The profile dropdown's clickable part (#39): opens a menu of every profile, in the bar's order (#88), each
 /// with its symbol (or letter) and name, the current one checked. Choosing one switches to it exactly as
 /// its button would (`SafariProfiles.select`). Reads as a pop-up button: "Profile", and the profile's name.
 final class ProfileMenuView: NSView, OpensMenuOnMouseDown {
@@ -33,10 +33,11 @@ final class ProfileMenuView: NSView, OpensMenuOnMouseDown {
         let menu = NSMenu()
         menu.autoenablesItems = false
         let picker = Picker()
-        for (index, profile) in profiles.enumerated() {
+        for profile in profiles {
             let item = NSMenuItem(title: profile.name, action: #selector(Picker.pick(_:)), keyEquivalent: "")
             item.target = picker
-            item.tag = index
+            // By id, not position: Safari's profiles can change while the menu is open.
+            item.representedObject = profile.id
             item.image = Self.image(for: profile)
             item.state = profile.id == currentID ? .on : .off
             menu.addItem(item)
@@ -48,7 +49,9 @@ final class ProfileMenuView: NSView, OpensMenuOnMouseDown {
             // No current profile: above the dropdown, which sits at the bottom of the sidebar.
             menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -menu.size.height - 4), in: self)
         }
-        let chosen = picker.chosen.flatMap { profiles.indices.contains($0) ? profiles[$0] : nil }
+        // By id in `profiles` as it is now, which may have changed while the menu was open. A profile that's gone
+        // since isn't switched to: `select` looks it up by id again.
+        let chosen = picker.chosen.flatMap { id in profiles.first { $0.id == id } }
         // A switch brings Safari forward itself; anything else (the current profile, or no choice) does
         // what the click would have done.
         let switching = chosen.map { select?($0) ?? false } ?? false
@@ -59,10 +62,10 @@ final class ProfileMenuView: NSView, OpensMenuOnMouseDown {
 
     /// Receives the menu's choice.
     private final class Picker: NSObject {
-        var chosen: Int?
+        var chosen: UUID?
 
         @objc func pick(_ item: NSMenuItem) {
-            chosen = item.tag
+            chosen = item.representedObject as? UUID
         }
     }
 

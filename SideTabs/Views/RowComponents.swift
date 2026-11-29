@@ -75,6 +75,8 @@ struct SidebarIconButton: View {
     let systemImage: String
     let help: String
     var size: CGFloat = 11
+    /// Its color: white over a folder's drop highlight (FolderRow).
+    var style = AnyShapeStyle(.secondary)
     let action: () -> Void
     @State private var hovering = false
 
@@ -87,7 +89,7 @@ struct SidebarIconButton: View {
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .foregroundStyle(.secondary)
+        .foregroundStyle(style)
         .background(MouseTracking(onHover: { hovering = $0 }))
         .help(help)
         .accessibilityLabel(help)

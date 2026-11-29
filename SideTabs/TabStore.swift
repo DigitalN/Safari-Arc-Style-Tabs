@@ -364,6 +364,13 @@ final class TabStore {
             onToggleSidebar?()
             return [:]
 
+        case "cleanupSkipped":
+            // Tabs cleanup asked to close that Safari had in use or changed by then (#73).
+            if let instance = object["instance"] as? String, let tabIds = object["tabIds"] as? [Int] {
+                cleanupLeftOpen(instance: instance, tabIds: tabIds, run: object["run"] as? String)
+            }
+            return [:]
+
         case "created":
             if let requestId = object["requestId"] as? String,
                let instance = object["instance"] as? String,
@@ -962,6 +969,13 @@ final class TabStore {
     /// `Snapshot.profile` has it, or nil for the default profile.
     func hasLiveCopy(profile: String?) -> Bool {
         liveInstances.contains { copies[$0]?.profile == profile }
+    }
+
+    /// Whether a copy for `profile` (as `hasLiveCopy(profile:)` takes it) went quiet while Safari was in the background,
+    /// where Safari can hold its timers back, and hasn't spoken since: quiet, not known to be off. For the import from
+    /// Arc (#87). Changes along with `liveInstances`.
+    func hasCopyQuietInBackground(profile: String?) -> Bool {
+        copies.contains { $0.value.profile == profile && $0.value.quietInBackground && !liveInstances.contains($0.key) }
     }
 
     /// The snapshots of the live copies: the windows the sidebar can show, the tabs cleanup can close and the
@@ -1960,8 +1974,9 @@ final class TabStore {
     }
 
     /// Closes tabs of one window. The rows go at once; if the command can't reach the extension, they come back
-    /// (#67), and `ifFailed` runs.
-    func close(_ tabs: [BrowserTab], instance: String, ifFailed: (() -> Void)? = nil) {
+    /// (#67), and `ifFailed` runs. `cleanupRun` (tab cleanup, #73): the extension closes only the tabs Safari still has
+    /// as the sidebar showed them, and reports the others (`cleanupLeftOpen`).
+    func close(_ tabs: [BrowserTab], instance: String, cleanupRun: String? = nil, ifFailed: (() -> Void)? = nil) {
         guard let windowId = tabs.first?.windowId else { return }
         let ids = Set(tabs.map(\.id))
         mutateWindow(instance: instance, windowId: windowId) { window in
@@ -1978,7 +1993,14 @@ final class TabStore {
         // A bookmark whose tab this was is closed again at once, so a click on it opens its saved page.
         var unlinked = BookmarkTabs.Unlinked()
         changeBookmarkTabs { unlinked = $0.unlink(ids.map { TabKey(instance: instance, tabId: $0) }) }
-        send(["action": "close", "tabIds": Array(ids)], to: instance, window: windowId) { [weak self] in
+        var command: [String: Any] = ["action": "close", "tabIds": Array(ids)]
+        if let cleanupRun {
+            command["run"] = cleanupRun
+            command["windowId"] = windowId
+            // Cleanup only closes tabs with a web page's URL; one without would be left open.
+            command["expect"] = tabs.compactMap { tab in tab.url.map { ["id": tab.id, "url": $0] as [String: Any] } }
+        }
+        send(command, to: instance, window: windowId) { [weak self] in
             guard let self else { return }
             // The tabs are still open, and still their bookmarks'.
             let bookmarks = Set(bookmarkLists.all.map(\.id))
@@ -2959,6 +2981,24 @@ final class TabStore {
         var instances: [String]?
     }
 
+    // MARK: - Importing from Arc (#87)
+
+    /// Where state.json is, for the backup an import from Arc makes first (ArcImportModel).
+    var stateFileURL: URL { stateURL }
+
+    /// An import from Arc (ArcImport.swift): whatever `apply` adds to the lists goes in as one change, so the sidebar
+    /// updates once, and is saved at once through the usual save. Imported items are ordinary bookmarks and folders.
+    func importIntoLists(_ apply: (inout BookmarkLists) -> Void) {
+        var lists = bookmarkLists
+        apply(&lists)
+        guard lists != bookmarkLists else { return }
+        bookmarkLists = lists
+        log.notice("imported from Arc: \(lists.all.count) favorites and pinned items in all now")
+        saveWork?.cancel()
+        saveWork = nil
+        save()
+    }
+
     static var defaultStateURL: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         return base.appending(path: "Side Tabs", directoryHint: .isDirectory).appending(path: "state.json")
@@ -2985,6 +3025,8 @@ final class TabStore {
     }
 
     func save() {
+        // Saving now makes a save scheduled for later one too many.
+        saveWork?.cancel()
         let state = SavedState(
             cleanup: cleanup.saved,
             bookmarks: bookmarkLists.items(in: .favorites(.defaultProfile)),

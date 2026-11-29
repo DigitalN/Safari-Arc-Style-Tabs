@@ -38,9 +38,10 @@ const HANG = Symbol("hang");
 // `quiet` keeps background.js's warnings out of the output, for a check that expects them.
 // `tabList` replaces the tabs with these (each needs an id and a windowId), and `lastFocused` is the window
 // Safari says was focused last. `injected` lists the tabs.executeScript calls, and `inject(tabId)` answers
-// each one: a promise to finish later, or HANG.
+// each one: a promise to finish later, or HANG. `removed` lists the tabs.remove calls (each an array of ids), which
+// take the tabs out of the list, unless `removeFails`, when every call throws.
 function load({ queryDelay = 20, tabCount = 5, reply = () => ({ appRunning: true }), timeScale = 1, hangLastFocused = false, connectFails = 0, quiet = false,
-    tabList = null, lastFocused = 1, inject = () => undefined, manualTime = false } = {}) {
+    tabList = null, lastFocused = 1, inject = () => undefined, manualTime = false, removeFails = false } = {}) {
     const clock = { now: 1_000_000, timers: [], nextId: 1 };
     const now = () => (manualTime ? clock.now : Date.now());
     const sent = [];
@@ -48,6 +49,7 @@ function load({ queryDelay = 20, tabCount = 5, reply = () => ({ appRunning: true
     const injected = [];
     const updates = [];
     const created = [];
+    const removed = [];
     const windowUpdates = [];
     const windowsCreated = [];
     const intervals = [];
@@ -75,6 +77,20 @@ function load({ queryDelay = 20, tabCount = 5, reply = () => ({ appRunning: true
             },
             update: async (id, props) => { updates.push({ id, props }); return { ...tabs[id - 1], ...props }; },
             create: async (props) => { created.push(props); return { id: 100 + created.length, windowId: props.windowId ?? 1, index: 0, url: props.url }; },
+            get: async (id) => {
+                const tab = tabs.find((entry) => entry.id === id);
+                if (!tab) throw new Error(`no tab ${id}`);
+                return { ...tab };
+            },
+            remove: async (ids) => {
+                if (removeFails) throw new Error("could not remove");
+                const list = Array.isArray(ids) ? ids : [ids];
+                removed.push([...list]);
+                for (const id of list) {
+                    const index = tabs.findIndex((entry) => entry.id === id);
+                    if (index >= 0) tabs.splice(index, 1);
+                }
+            },
             onCreated: event("created"), onActivated: event("activated"), onMoved: event("moved"),
             onAttached: event("attached"), onDetached: event("detached"), onUpdated: event("updated"),
             onRemoved: event("removed"), onReplaced: event("replaced"),
@@ -156,7 +172,7 @@ function load({ queryDelay = 20, tabCount = 5, reply = () => ({ appRunning: true
         clock.now = end;
         await settle();
     };
-    return { sent, tabs, updates, created, windowUpdates, windowsCreated, intervals, ports, injected, fire, ofType, states, run, heartbeat, state, queryCount, advance, now };
+    return { sent, tabs, updates, created, removed, windowUpdates, windowsCreated, intervals, ports, injected, fire, ofType, states, run, heartbeat, state, queryCount, advance, now };
 }
 
 const isState = (message) => message.type === "snapshot" || message.type === "changes";
@@ -1211,6 +1227,112 @@ async function settled(page) {
         away.fire("windows.focus", -1);
         await sleep(SWEEP * 1.5);
         check(injectedTabs(away)[0] === 2, `with Safari in the background, the window focused last goes first (injected ${JSON.stringify(injectedTabs(away))})`);
+    }
+
+    // --- #73: cleanup's close reads each tab from Safari just before closing it ---
+    {
+        // What the app saw can be behind Safari: a tab clicked in Safari's tab bar after the Mac wakes is active in
+        // Safari before the report of the click reaches the app. Each reason to leave a tab open, one at a time: tab 2
+        // is still as the app saw it and is closed; tab 3 isn't, and stays open.
+        const cases = [
+            ["active", { active: true }, "is now the active tab"],
+            ["audible", { audible: true }, "is playing sound"],
+            ["pinned", { pinned: true }, "is pinned"],
+            ["url", { url: "https://example.com/elsewhere" }, "is on another page than the app saw"],
+            ["moved", { windowId: 2 }, "has moved to another window"],
+            ["gone", null, "no longer exists"],
+        ];
+        for (const [reason, change, what] of cases) {
+            const tabList = [
+                { id: 1, windowId: 1, index: 0, active: true },
+                { id: 2, windowId: 1, index: 1 },
+                ...(change ? [{ id: 3, windowId: 1, index: 2, ...change }] : []),
+            ];
+            const page = load({ tabList, queryDelay: 2 });
+            await settled(page);
+            await page.run({
+                id: `cleanup-${reason}`, action: "close", tabIds: [2, 3], windowId: 1, run: `run-${reason}`,
+                expect: [{ id: 2, url: "https://example.com/2" }, { id: 3, url: "https://example.com/3" }],
+            });
+            await sleep(40);
+            check(JSON.stringify(page.removed) === "[[2]]", `a tab that ${what} isn't closed, and the idle one is (removed ${JSON.stringify(page.removed)})`);
+            const reports = page.ofType("cleanupSkipped");
+            check(reports.length === 1 && JSON.stringify(reports[0].tabIds) === "[3]" && reports[0].instance === "test-instance",
+                `a tab that ${what} is reported as left open (${JSON.stringify(reports)})`);
+            check(reports[0]?.run === `run-${reason}`, `the report names the app's run it answers (${reports[0]?.run})`);
+            const logged = page.ofType("log").map((message) => message.message).find((message) => message.startsWith("cleanup left"));
+            check(logged === `cleanup left 1 of 2 tabs open: 1 ${reason}`, `the log says why, without anything about the tab (${logged})`);
+            check(page.states().length >= 1, `the state goes to the app after, so the row left open comes back (${reason})`);
+        }
+    }
+
+    {
+        // A tab that's loading is closed: some pages never finish loading (a camera's MJPEG stream), and the app closes
+        // them as 1.4.0 did. Left open, one would be closed and given back on every run.
+        const tabList = [
+            { id: 1, windowId: 1, index: 0, active: true },
+            { id: 2, windowId: 1, index: 1, status: "loading" },
+        ];
+        const page = load({ tabList, queryDelay: 2 });
+        await settled(page);
+        await page.run({ id: "cleanup-loading", action: "close", tabIds: [2], windowId: 1, expect: [{ id: 2, url: "https://example.com/2" }] });
+        await sleep(40);
+        check(JSON.stringify(page.removed) === "[[2]]" && page.ofType("cleanupSkipped").length === 0,
+            `a tab that's still loading is closed, and not reported (removed ${JSON.stringify(page.removed)})`);
+    }
+
+    {
+        // Every tab still idle: all closed, nothing reported, and Safari is asked about each tab only.
+        const tabList = [1, 2, 3].map((id, index) => ({ id, windowId: 1, index, active: id === 1 }));
+        const page = load({ tabList, queryDelay: 2 });
+        await settled(page);
+        const queries = page.queryCount();
+        await page.run({
+            id: "cleanup-idle", action: "close", tabIds: [2, 3], windowId: 1,
+            expect: [{ id: 2, url: "https://example.com/2" }, { id: 3, url: "https://example.com/3" }],
+        });
+        check(JSON.stringify(page.removed) === "[[2,3]]", `tabs still as the app saw them are closed in one call (${JSON.stringify(page.removed)})`);
+        check(page.queryCount() === queries, "with no query of every tab before the close");
+        await sleep(40);
+        check(page.ofType("cleanupSkipped").length === 0, "and nothing is reported when no tab was left open");
+
+        // A repeat of the same command (#37) neither closes nor reports again.
+        await page.run({ id: "cleanup-idle", action: "close", tabIds: [2, 3], windowId: 1, expect: [{ id: 2, url: "https://example.com/2" }] });
+        check(page.removed.length === 1, "a repeated close is skipped");
+
+        // A close that isn't cleanup's closes what it's told, as before.
+        const plain = load({ tabList: [1, 2, 3].map((id, index) => ({ id, windowId: 1, index, active: id === 1 })), queryDelay: 2 });
+        await settled(plain);
+        await plain.run({ id: "plain", action: "close", tabIds: [1, 2] });
+        check(JSON.stringify(plain.removed) === "[[1,2]]", "a close from the sidebar isn't checked: even the active tab closes");
+    }
+
+    {
+        // Safari refusing the close: the tabs still there are reported as left open too, so the app gives them back.
+        const tabList = [1, 2, 3].map((id, index) => ({ id, windowId: 1, index, active: id === 1 }));
+        const page = load({ tabList, queryDelay: 2, removeFails: true, quiet: true });
+        await settled(page);
+        await page.run({
+            id: "cleanup-fails", action: "close", tabIds: [2, 3], windowId: 1,
+            expect: [{ id: 2, url: "https://example.com/2" }, { id: 3, url: "https://example.com/3" }],
+        });
+        await sleep(40);
+        const report = page.ofType("cleanupSkipped")[0];
+        check(report && JSON.stringify(report.tabIds) === "[2,3]", `tabs a failed close left open are reported (${JSON.stringify(report)})`);
+    }
+
+    {
+        // A report that isn't delivered is sent again: without it, the app would list open tabs as closed.
+        let answered = 0;
+        const tabList = [1, 2].map((id, index) => ({ id, windowId: 1, index, active: true }));
+        const page = load({
+            tabList, queryDelay: 2,
+            reply: (message) => (message.type === "cleanupSkipped" && answered++ === 0 ? { appRunning: false } : { appRunning: true }),
+        });
+        await settled(page);
+        await page.run({ id: "cleanup-retry", action: "close", tabIds: [2], windowId: 1, expect: [{ id: 2, url: "https://example.com/2" }] });
+        await sleep(400);
+        check(page.ofType("cleanupSkipped").length === 2, `an undelivered report is sent again (${page.ofType("cleanupSkipped").length} sent)`);
     }
 
     if (failures === 0) {

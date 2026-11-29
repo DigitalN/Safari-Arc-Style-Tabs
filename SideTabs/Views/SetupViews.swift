@@ -299,6 +299,8 @@ struct SettingsView: View {
     /// time it comes back to the front, so the recommendation goes away once the option is turned on
     /// in System Settings.
     @State private var minimizesIntoApplicationIcon = DockMinimizeOption.readMinimizesIntoApplicationIcon()
+    /// Whether Arc's sidebar file is there, for Import from Arc… (#87). Looked for at the same times.
+    @State private var arcFileExists = ArcFile.exists()
 
     var body: some View {
         @Bindable var settings = settings
@@ -323,6 +325,7 @@ struct SettingsView: View {
                     Text("Every tab").tag(AppSettings.CloseButtonMode.always)
                 }
                 Toggle("Show Favorites and Pinned", isOn: $settings.showBookmarks)
+                Toggle("Close folders when Safari opens", isOn: $settings.closesFoldersWhenSafariOpens)
             }
 
             Section("Tabs") {
@@ -341,6 +344,7 @@ struct SettingsView: View {
             // Shown even with one profile, where it does nothing, so Settings doesn't change with
             // what Safari reports.
             Section("Profiles") {
+                ProfileOrderList()
                 Toggle(isOn: $settings.minimizesOtherProfiles) {
                     Text("Minimize other profiles' windows")
                     Text("When you switch profiles, the other profiles' windows are minimized, so Mission Control shows only the profile you're using. Private and full-screen windows stay open.")
@@ -379,6 +383,7 @@ struct SettingsView: View {
                     Button(update.title) { updater.checkNow() }
                         .disabled(!update.isButton)
                 }
+                ArcImportButton(fileExists: arcFileExists)
             }
 
             Section {
@@ -392,6 +397,7 @@ struct SettingsView: View {
         .fixedSize(horizontal: false, vertical: true)
         .background(WindowBecameKey {
             minimizesIntoApplicationIcon = DockMinimizeOption.readMinimizesIntoApplicationIcon()
+            arcFileExists = ArcFile.exists()
         })
     }
 }
