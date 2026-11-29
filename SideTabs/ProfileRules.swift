@@ -118,9 +118,10 @@ nonisolated enum ProfileRules {
     /// The profile a window's toolbar names. A name only one profile has decides. Profiles sharing
     /// a name are told apart, in this order, by:
     /// 1. the one copy listing the window, when its key is known to be one of theirs. A copy's key can't
-    ///    change, but a symbol can, in Safari's Settings (#46). Unless the window shows exactly another of
-    ///    them's known symbol, and not the copy's profile's: then the copy lists another window on the same
-    ///    page. Two profiles given the same icon can't be told apart by it, so there the copy decides;
+    ///    change, but a symbol can, in Safari's Settings (#46). Unless another of Safari's windows (`windows`)
+    ///    has the same title, so the copy may be listing that one, and this window shows exactly another of
+    ///    them's known symbol, and not the copy's profile's. Two profiles given the same icon can't be told
+    ///    apart by it, so there the copy decides;
     /// 2. the symbol, once known, or by elimination when it's the only one whose symbol isn't known;
     /// 3. a symbol none of them has (changed in Settings) by elimination: the profiles whose symbols other
     ///    windows still show (`windows`, Safari's windows as last read) aren't this window's, so when one is
@@ -129,9 +130,10 @@ nonisolated enum ProfileRules {
     /// 4. the menu's ⌘N, which Safari gives the front window's profile (`newWindowShortcut` is that
     ///    item's position, from a menu read made for this window), only as a last resort.
     ///
-    /// Steps 3 and 4 are guesses (`isGuess`): nothing is learned from them.
+    /// Steps 3 and 4 are guesses (`isGuess`): nothing is learned from them. `guesses: false` leaves them out.
     static func resolve(_ toolbar: ToolbarProfile, windowTitle: String?, profiles: [SafariProfile], copyWindows: [CopyWindow],
-                        windows: [ToolbarWindow] = [], windowNumber: Int? = nil, newWindowShortcut: Int? = nil) -> ProfileResolution {
+                        windows: [ToolbarWindow] = [], windowNumber: Int? = nil, newWindowShortcut: Int? = nil,
+                        guesses: Bool = true) -> ProfileResolution {
         guard case .profile(let name, let symbol) = toolbar else { return .noProfile }
         if name.isEmpty {
             // A profile button that names no profile: Safari without profiles.
@@ -151,7 +153,13 @@ nonisolated enum ProfileRules {
             let byKey = named.filter { $0.key == key }
             if byKey.count == 1 {
                 let copys = byKey[0]
-                let anothers = symbol.map { symbol in
+                // The copy can only be listing a different window if one has this window's title.
+                let titleShared = windowNumber.map { number in
+                    windowTitle.map { title in
+                        !title.isEmpty && windows.contains { $0.title == title && $0.number != nil && $0.number != number }
+                    } ?? false
+                } ?? false
+                let anothers = titleShared && symbol.map { symbol in
                     copys.symbol != symbol && named.contains { $0.id != copys.id && $0.symbol == symbol }
                 } ?? false
                 if !anothers {
@@ -168,7 +176,7 @@ nonisolated enum ProfileRules {
             if same.isEmpty, unknown.count == 1 {
                 return .profile(unknown[0].id)
             }
-            if same.isEmpty {
+            if same.isEmpty, guesses {
                 // Each symbol another window shows for the name, that one of them has, is still that one's.
                 var confirmed = Set<UUID>()
                 for other in windows {
@@ -188,7 +196,7 @@ nonisolated enum ProfileRules {
                 }
             }
         }
-        if let newWindowShortcut, profiles.indices.contains(newWindowShortcut), namedIDs.contains(profiles[newWindowShortcut].id) {
+        if guesses, let newWindowShortcut, profiles.indices.contains(newWindowShortcut), namedIDs.contains(profiles[newWindowShortcut].id) {
             return .profile(profiles[newWindowShortcut].id)
         }
         return .ambiguous
@@ -196,10 +204,21 @@ nonisolated enum ProfileRules {
 
     /// Whether `resolve` placed the window only by a guess (elimination by other windows' symbols, or ⌘N): it
     /// shows, but no symbol is learned from it (#46).
+    /// Nothing is learned from it either: no symbol, and no copy (#46). Pass the same `windows` and `windowNumber` as
+    /// for `resolution`.
     static func isGuess(_ resolution: ProfileResolution, _ toolbar: ToolbarProfile, windowTitle: String?,
-                        profiles: [SafariProfile], copyWindows: [CopyWindow]) -> Bool {
+                        profiles: [SafariProfile], copyWindows: [CopyWindow], windows: [ToolbarWindow] = [], windowNumber: Int? = nil) -> Bool {
         guard case .profile = resolution else { return false }
-        return resolve(toolbar, windowTitle: windowTitle, profiles: profiles, copyWindows: copyWindows) != resolution
+        return resolve(toolbar, windowTitle: windowTitle, profiles: profiles, copyWindows: copyWindows,
+                       windows: windows, windowNumber: windowNumber, guesses: false) != resolution
+    }
+
+    /// When the docked window is resolved again because a copy reported (#46): the profile it's now placed in, only
+    /// when that's a different profile than `current`. Anything else (can't tell yet, say, while two profiles named
+    /// alike share an icon and the copy is behind on a title) keeps the window where it was.
+    static func movedOnReresolve(_ resolution: ProfileResolution, from current: UUID) -> UUID? {
+        guard let id = resolution.profileID, id != current else { return nil }
+        return id
     }
 
     // MARK: - The symbol a profile's button shows

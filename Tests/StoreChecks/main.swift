@@ -1130,11 +1130,14 @@ do {
     store.dockedLikeWindowCount = nil
     check(store.unseenDockedWindow != nil, "without a count, a title that fits none of its windows is unseen")
 
-    // A tab switch in a window the copy can see, before its report: another of its tabs has the title.
-    store.dockedLikeWindowCount = 1
+    // A tab switch in a window the copy can see, before its report: another of its tabs has the title. Two Work windows, so
+    // the count alone wouldn't clear it.
+    store.dockedLikeWindowCount = 2
     send(store, windowsOf("B", profile: workProfile, seq: 2, focused: 7, at: 500, [(7, ["Docs", "Mail"], false)]))
     store.dockedWindowTitle = "Work — Mail"
-    check(store.unseenDockedWindow == nil && store.currentWindow?.instance == "B", "any tab's title fits, not only the active one's")
+    check(store.unseenDockedWindow == nil, "any tab's title fits, not only the active one's: not unseen")
+    store.dockedLikeWindowCount = 1
+    check(store.currentWindow?.instance == "B", "and with every Work window listed, its focused one shows")
 }
 
 do {
@@ -1372,6 +1375,20 @@ do {
     now = now.addingTimeInterval(SwitchPreviewRules.lifetime + 1)
     send(late, windowsOf("B", profile: workProfile, seq: 2, focused: 7, at: 400, [(7, ["Docs"], false)]))
     check(creates(sentLate()).isEmpty, "a click held longer than a switch's preview lasts is dropped, not run when the window finally shows")
+}
+
+do {
+    // A click just after the held ones have waited too long, before their timer has dropped them, is held for the
+    // placeholder too, and runs (#57).
+    var now = Date(timeIntervalSince1970: 6_000_000)
+    let (store, sent) = dockedToUnreportedWork()
+    store.clock = { now }
+    send(store, windowsOf("B", profile: workProfile, seq: 1, at: 200, []))
+    store.newTab()
+    now = now.addingTimeInterval(SwitchPreviewRules.lifetime + 0.5)
+    store.newTab()
+    send(store, windowsOf("B", profile: workProfile, seq: 2, focused: 7, at: 400, [(7, ["Docs"], false)]))
+    check(creates(sent()).count == 1 && sentTo(creates(sent()).first) == ("B", 7), "the old click is dropped, the new one opens its tab")
 }
 
 do {

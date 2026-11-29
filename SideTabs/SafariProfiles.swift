@@ -130,6 +130,9 @@ final class SafariProfiles {
     /// The keys of profiles kept because their copy was live while the menu lacked them. When one goes
     /// quiet, the menu is read again.
     @ObservationIgnored private var keysKeptForCopies: Set<ProfileKey> = []
+    /// Of those, the ones whose copy listed a window when the menu was last read for it: a copy that starts listing
+    /// one may be a second button's for a profile the menu has (#46), and the menu is read again once for it.
+    @ObservationIgnored private var keysKeptListingWindows: Set<ProfileKey> = []
 
     /// The docked window's tabs from its tab bar, while its profile's copy can't see it (#41).
     @ObservationIgnored let unseenTabs: UnseenWindowTabs
@@ -300,6 +303,7 @@ final class SafariProfiles {
         graceWork = nil
         missingSince = [:]
         keysKeptForCopies = []
+        keysKeptListingWindows = []
         safariLaunchedAt = nil
     }
 
@@ -318,6 +322,11 @@ final class SafariProfiles {
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self else { return }
+                    if !self.keysKeptForCopies.subtracting(self.keysKeptListingWindows).isDisjoint(with: self.keysListingWindows) {
+                        // The copy of a profile the menu lacked lists a window now: a second button's, perhaps (#46).
+                        self.keysKeptListingWindows.formUnion(self.keysKeptForCopies.intersection(self.keysListingWindows))
+                        self.readMenu(because: "the extension copy of a profile the menu lacked lists a window")
+                    }
                     if !self.keysKeptForCopies.isEmpty, !self.keysKeptForCopies.isSubset(of: self.liveKeys) {
                         // A profile the menu lacked was kept for its copy, which has now gone quiet.
                         self.keysKeptForCopies = []
@@ -409,11 +418,12 @@ final class SafariProfiles {
         let before = profiles
         let update = ProfileList.update(
             before, read: reading.profiles,
-            evidence: ProfileEvidence(toolbars: toolbars, liveKeys: liveKeys),
+            evidence: ProfileEvidence(toolbars: toolbars, liveKeys: liveKeys, keysListingWindows: keysListingWindows),
             missingSince: missingSince, now: now, mayDrop: !starting
         )
         missingSince = update.missingSince
         keysKeptForCopies = Set(update.keptForCopies.compactMap { id in before.first { $0.id == id }?.key })
+        keysKeptListingWindows = keysKeptForCopies.intersection(keysListingWindows)
         let changed = update.profiles != before
         if !update.merged.isEmpty {
             // The profile a second button copied keeps its own place, not the duplicate's (#46).
@@ -501,6 +511,11 @@ final class SafariProfiles {
     /// A copy that has just replaced another and hasn't sent its snapshot yet counts too (#57).
     private var liveKeys: Set<ProfileKey> {
         Set(store.liveCopyProfiles.values)
+    }
+
+    /// The live copies that list a window that isn't private (#46).
+    private var keysListingWindows: Set<ProfileKey> {
+        Set(store.liveSnapshots.values.filter { $0.windows.contains { !$0.incognito } }.map { ProfileKey(snapshotProfile: $0.profile) })
     }
 
     /// Reads the menu for a toolbar profile the list couldn't place: once per profile until the list
@@ -738,12 +753,21 @@ final class SafariProfiles {
         let copies = copyWindows
         let resolution = ProfileRules.resolve(dockedToolbar, windowTitle: title, profiles: profiles, copyWindows: copies,
                                               windows: knownWindows, windowNumber: dockedNumber, newWindowShortcut: shortcut)
-        // Placed by elimination or ⌘N: shown, but its symbol isn't learned from it (#46).
-        dockedGuessed = ProfileRules.isGuess(resolution, dockedToolbar, windowTitle: title, profiles: profiles, copyWindows: copies)
-        if again, let id = resolution.profileID, id == dockedProfileID {
-            learn(about: id)
-            return
+        // Placed by elimination or ⌘N: shown, but neither its symbol nor its copy is learned from it (#46).
+        let guessed = ProfileRules.isGuess(resolution, dockedToolbar, windowTitle: title, profiles: profiles, copyWindows: copies,
+                                           windows: knownWindows, windowNumber: dockedNumber)
+        if again, let current = dockedProfileID {
+            // Only a move to another profile counts: a window placed before isn't un-placed by a read that can't tell.
+            guard ProfileRules.movedOnReresolve(resolution, from: current) != nil else {
+                // Learned from only while it's still placed there.
+                if resolution.profileID == current {
+                    dockedGuessed = guessed
+                    learn(about: current)
+                }
+                return
+            }
         }
+        dockedGuessed = guessed
         switch resolution {
         case .profile(let id):
             learn(about: id)
@@ -819,7 +843,7 @@ final class SafariProfiles {
         learnSymbols(docked: id)
         guard let index = profiles.firstIndex(where: { $0.id == id }) else { return }
         var updated = profiles
-        if let key = ProfileRules.keyToLearn(for: updated[index], windowTitle: dockedTitle, in: copyWindows, profiles: updated),
+        if !dockedGuessed, let key = ProfileRules.keyToLearn(for: updated[index], windowTitle: dockedTitle, in: copyWindows, profiles: updated),
            ProfileList.assign(key, to: id, in: &updated) {
             log.notice("profile \(self.logPlace(index), privacy: .public) is the extension copy with profile \(key.rawValue.prefix(8), privacy: .public)")
         }

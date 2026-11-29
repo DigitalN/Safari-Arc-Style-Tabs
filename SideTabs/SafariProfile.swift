@@ -228,6 +228,9 @@ nonisolated struct ProfileEvidence: Equatable, Sendable {
     var toolbars: [ToolbarProfile] = []
     /// The profiles of the extension copies sending heartbeats.
     var liveKeys: Set<ProfileKey> = []
+    /// The profiles of the live copies that list a window that isn't private: a deleted profile's windows close with
+    /// it, so its copy lists none (#46).
+    var keysListingWindows: Set<ProfileKey> = []
 }
 
 /// The list after a read of the menu, and how the read compared with the evidence.
@@ -273,9 +276,10 @@ extension ProfileList {
     /// - A profile a live copy shows is kept too, unless it's a second button for a profile the read lists
     ///   (#46, made by an earlier version when a profile's icon changed): when the read lists its name with one
     ///   profile whose copy isn't known, and lacks no profile of another name, that profile is the same one. The
-    ///   duplicate's copy and symbol go to it, and the duplicate goes. Only while that copy is live and an open
-    ///   window of the name shows the duplicate's symbol: a deleted profile of the same name, whose windows
-    ///   closed with it, goes after two reads as usual, and its copy and icon go nowhere.
+    ///   duplicate's copy and symbol go to it, and the duplicate goes. Only while that copy is live, and lists a
+    ///   window that isn't private or an open window of the name shows the duplicate's symbol: a deleted profile of
+    ///   the same name, whose windows closed with it, goes after two reads as usual, and its copy and icon go
+    ///   nowhere.
     /// - A profile the read lacks that nothing else shows goes only when a read at least
     ///   `secondReadAfter` after the first that lacked it agrees (`missingSince`), and `mayDrop` (not
     ///   while Safari or Side Tabs is starting). Until then it's kept.
@@ -329,11 +333,13 @@ extension ProfileList {
                 update.keptForWindows.append(profile.id)
                 keep = true
             } else if let key = profile.key, evidence.liveKeys.contains(key), !profile.isDefault, listed(profile.name), !lacksOthers,
-                      sameNamed.count == 1, let symbol = profile.symbol,
-                      shown.contains(where: { ProfileIdentifiers.sameName($0.name, profile.name) && $0.symbols.contains(symbol) }) {
+                      sameNamed.count == 1,
+                      evidence.keysListingWindows.contains(key) || profile.symbol.map({ symbol in
+                          shown.contains { ProfileIdentifiers.sameName($0.name, profile.name) && $0.symbols.contains(symbol) }
+                      }) == true {
                 // A second button for the listed profile (#46): it takes over the duplicate's copy and symbol.
                 profiles[sameNamed[0]].key = key
-                profiles[sameNamed[0]].symbol = symbol
+                if let symbol = profile.symbol { profiles[sameNamed[0]].symbol = symbol }
                 update.merged.append(profile.id)
                 update.removed.append(profile.id)
                 keep = false

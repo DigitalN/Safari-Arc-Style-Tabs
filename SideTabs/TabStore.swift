@@ -2585,6 +2585,8 @@ final class TabStore {
         }
         if forPlaceholder {
             dropStaleHeldForPlaceholder()
+            // Dropping them waits for nothing any more; this one waits for the placeholder (#57).
+            heldForPlaceholder = true
             if heldForPlaceholderSince == nil {
                 heldForPlaceholderSince = clock()
                 DispatchQueue.main.asyncAfter(deadline: .now() + SwitchPreviewRules.lifetime + 0.05) { [weak self] in
