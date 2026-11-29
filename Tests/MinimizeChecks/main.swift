@@ -1117,6 +1117,38 @@ do {
           "and minimizes profile 2's windows: the end state is profile 1, its target on top")
 }
 
+// MARK: - Review of fdb7246
+
+do {
+    let now = Date()
+    // 2b: the window the user clicked has closed since; the raise goes to the current profile's frontmost open window.
+    let windows = [window(30, .profile(work)), window(31, .profile(home), minimized: true), window(32, .profile(home)), window(33, .profile(home))]
+    check(MinimizeRules.windowToRaise(clicked: 10, current: home, landed: 30, windows: windows, clickedIsOpen: true) == 10,
+          "the clicked window, still open, is the one raised")
+    check(MinimizeRules.windowToRaise(clicked: 10, current: home, landed: 30, windows: windows, clickedIsOpen: false) == 32,
+          "closed: the current profile's frontmost open window instead, never a minimized one or the landed one")
+    check(MinimizeRules.windowToRaise(clicked: 10, current: home, landed: 30, windows: [window(30, .profile(work))], clickedIsOpen: false) == nil,
+          "and none when the current profile has no open window")
+
+    // 6b: a window the user minimized, which a failed switch tried to bring back, stays theirs.
+    let restoring = [40: WindowInFlight(minimized: false, at: now.addingTimeInterval(-0.3))]
+    check(MinimizeRules.minimizeLook(40, minimizedNow: true, fullScreen: false, main: false, inFlight: restoring, now: now, listed: false) == .already,
+          "not on the list: minimized already, and not put on the list")
+    check(MinimizeRules.minimizeLook(40, minimizedNow: true, fullScreen: false, main: false, inFlight: restoring, now: now, listed: true) == .send,
+          "on the list, with its bring-back in flight: minimized again")
+    check(MinimizeRules.stepDecision(minimizing: true, number: 40, look: MinimizeRules.WindowLook(minimized: true), isFront: false, unansweredLooks: 0,
+                                     inFlight: restoring, now: now, listed: false) == .skip(.already),
+          "a sweep's step reads it the same way")
+
+    // 8: a minimize Safari answers as open for the whole cap is given up, and stays listed in case it lands late (#53).
+    check(MinimizeRules.confirm(minimizing: true, look: MinimizeRules.WindowLook(minimized: false), sinceSet: StepTiming.confirmCap, resends: 0,
+                                superseded: false) == .giveUp
+          && MinimizeRules.reconciled({ var l = MinimizedList(); l.add(41, uuid: nil, profile: work, usedLast: false); return l }(),
+                                      with: [window(41, .profile(work))],
+                                      inFlight: [41: WindowInFlight(minimized: true, at: now.addingTimeInterval(-StepTiming.confirmCap))], now: now).list.contains(41),
+          "and a sweep within the allowance keeps it on the list")
+}
+
 if failures > 0 {
     print("\(failures) minimize check(s) failed")
     exit(1)

@@ -274,11 +274,24 @@ final class MinimizeOtherProfiles {
         cancelLateClick()
         disarmDockIconNow()
         blankCandidate = nil
+        restoreAllRuns = 0
+        restoreAll()
+    }
+
+    /// How often turning the setting off has brought the windows back since it was turned off: a run superseded (by a
+    /// switch, say: one window takes about a second now) runs again, a few times (review of fdb7246, 5).
+    private var restoreAllRuns = 0
+    static let restoreAllRunsAtMost = 3
+
+    /// Turning the setting off: every window on the list comes back.
+    private func restoreAll() {
+        let minimizer = minimizer
         let generation = minimizer.supersede()
         guard let app = host.application else {
             reader.queue.async { minimizer.clear() }
             return
         }
+        restoreAllRuns += 1
         let resolve = host.makeResolver()
         let current = currentProfileID
         reader.queue.async { [weak self] in
@@ -351,7 +364,9 @@ final class MinimizeOtherProfiles {
         let front = Front(number: number, profile: id)
         guard front != lastFront else { return }
         lastFront = front
-        if let id, id == currentProfileID {
+        if let id, id == currentProfileID, number.map({ minimizer.landing($0) == nil }) ?? true {
+            // Not a window Side Tabs brought back: the window the user clicked stays the one raised again (review of
+            // fdb7246, 11).
             currentFront = number
         }
         cancelLateClick()
@@ -498,6 +513,11 @@ final class MinimizeOtherProfiles {
     /// decide it (turning the setting off).
     private func sweepFinished(_ outcome: WindowMinimizer.Outcome, dockIconToken token: Int? = nil) {
         logOutcome(outcome)
+        if outcome.reason == .settingOff, outcome.superseded, !isOn, restoreAllRuns < Self.restoreAllRunsAtMost {
+            // Turning the setting off was cut short (a switch meanwhile): the windows still on the list come back now.
+            log.notice("bringing back the windows still on the list after turning the setting off was cut short")
+            restoreAll()
+        }
         if !outcome.minimized.isEmpty || !outcome.restored.isEmpty {
             // Their animations play on after the sets went out.
             noteOwnSets()
@@ -581,6 +601,9 @@ final class MinimizeOtherProfiles {
             MinimizeProbe.shared.note("a switch to window \(front.map(String.init) ?? "none") finished (\(succeeded ? "done" : "not done"), raised again: \(bounceUntil != nil ? "yes" : "no")); docked at the click: \(inFlight.dockedAtClick.map(String.init) ?? "none"), then: \(docked.isEmpty ? "nothing" : docked)")
         }
         var succeeded = succeeded
+        // The user's click won: nothing else becomes current over it, the window macOS brought out included (review of
+        // fdb7246, 11).
+        var clickWon = false
         if succeeded, let docked = host.dockedFront, let number = docked.number,
            MinimizeRules.clickWins(docked: number, dockedProfile: docked.profile, target: front, switchProfile: profile,
                                    dockedAtClick: inFlight.dockedAtClick, dockedSince: inFlight.dockedSince, bounceUntil: bounceUntil,
@@ -588,6 +611,7 @@ final class MinimizeOtherProfiles {
            let clicked = docked.profile {
             log.notice("a window of profile \(self.position(clicked), privacy: .public) came to the front during the switch: the user's click wins")
             succeeded = false
+            clickWon = true
             currentFront = number
             if currentProfileID != clicked {
                 let left = currentProfileID
@@ -621,7 +645,7 @@ final class MinimizeOtherProfiles {
             if sweptFor == inFlight.profile {
                 sweptFor = nil
             }
-            if let broughtOut = inFlight.broughtOut, let id = broughtOut.profile, id != currentProfileID {
+            if !clickWon, let broughtOut = inFlight.broughtOut, let id = broughtOut.profile, id != currentProfileID {
                 // The Dock icon's window didn't come: the window macOS brought out stays, as a change of profile.
                 changeCurrent(to: id, front: broughtOut.number)
                 return
@@ -755,6 +779,8 @@ final class MinimizeOtherProfiles {
     }
 
     func safariQuit() {
+        // A sweep in progress stops: its elements are dead (review of fdb7246, 10).
+        _ = minimizer.supersede()
         safariStarting = false
         startCheck?.cancel()
         startCheck = nil

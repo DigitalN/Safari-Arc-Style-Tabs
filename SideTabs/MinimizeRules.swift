@@ -256,13 +256,14 @@ nonisolated enum MinimizeRules {
     /// isn't main, and it isn't the window in front (`isFront`: the window the tracker docked to since the sweep was
     /// asked for, MinimizeRules.freshFront). `unansweredLooks`: looks so far that Safari didn't answer.
     static func stepDecision(minimizing: Bool, number: Int, look: WindowLook?, isFront: Bool, unansweredLooks: Int,
-                             inFlight: [Int: WindowInFlight], now: Date) -> StepDecision {
+                             inFlight: [Int: WindowInFlight], now: Date, listed: Bool = true) -> StepDecision {
         if minimizing, isFront { return .skip(.spared) }
         guard let look else {
             return unansweredLooks + 1 >= StepTiming.unansweredLooks ? .skip(.noAnswer) : .lookAgain
         }
         if minimizing {
-            switch minimizeLook(number, minimizedNow: look.minimized, fullScreen: look.fullScreen, main: look.main, inFlight: inFlight, now: now) {
+            switch minimizeLook(number, minimizedNow: look.minimized, fullScreen: look.fullScreen, main: look.main, inFlight: inFlight, now: now,
+                                listed: listed) {
             case .send: return .send(keepListed: false)
             case .already: return .skip(.already)
             case .spared: return .skip(.spared)
@@ -375,9 +376,13 @@ nonisolated enum MinimizeRules {
         case spared
     }
 
-    static func minimizeLook(_ number: Int, minimizedNow: Bool?, fullScreen: Bool?, main: Bool?, inFlight: [Int: WindowInFlight], now: Date) -> MinimizeLook {
+    /// `listed`: the window is on the list. Only then does a bring-back in flight make a minimized-looking window one on
+    /// its way out: a window the user minimized, which a failed switch tried to bring back, stays theirs (review of
+    /// fdb7246, 6b).
+    static func minimizeLook(_ number: Int, minimizedNow: Bool?, fullScreen: Bool?, main: Bool?, inFlight: [Int: WindowInFlight], now: Date,
+                             listed: Bool = true) -> MinimizeLook {
         if fullScreen == true { return .already }
-        if minimizedNow == true, !isRestoring(number, inFlight: inFlight, now: now) { return .already }
+        if minimizedNow == true, !(listed && isRestoring(number, inFlight: inFlight, now: now)) { return .already }
         if main == true { return .spared }
         return .send
     }
@@ -574,6 +579,15 @@ nonisolated enum MinimizeRules {
     /// read it open.
     static func watchesLanding(main: Bool, mainLooks: Int) -> Bool {
         !main && mainLooks < StepTiming.landingMainLooks
+    }
+
+    /// The window to raise for the user's click (`clicked`), or, when it has closed since (`openWindows` doesn't have it),
+    /// the current profile's frontmost open window other than `landed`; nil when the current profile has none (review
+    /// of fdb7246, 2b). `windows` front to back.
+    static func windowToRaise(clicked: Int, current: UUID?, landed: Int?, windows: [ProfileWindow], clickedIsOpen: Bool) -> Int? {
+        if clickedIsOpen { return clicked }
+        guard let current else { return nil }
+        return windows.first { $0.number != clicked && $0.number != landed && $0.profile == .profile(current) && $0.isOpenHere }?.number
     }
 
     /// Whether the front window's arrival is Side Tabs' own doing for another profile than `current`: a switch's

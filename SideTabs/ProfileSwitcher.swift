@@ -203,10 +203,13 @@ nonisolated final class ProfileSwitcher: @unchecked Sendable {
             return .raised(milliseconds: milliseconds(since: clickAt), minimized: minimized, window: window.number,
                            bounceUntil: MinimizeRules.bounceUntil(raisedAgain: raisedAgain, landedAt: Date()))
         case .stale:
+            if minimized { minimizer.switchEnded(window.number, element: window.element, how: .superseded) }
             return .superseded
         case .lost:
+            if minimized { minimizer.switchEnded(window.number, element: window.element, how: .lost) }
             return .failed("another window came to the front: the user's click wins")
         case .timedOut:
+            if minimized { minimizer.switchEnded(window.number, element: window.element, how: .timedOut) }
             return .failed(query.timedOut ? "Safari didn't answer in time" : "the window didn't become Safari's main window")
         }
     }
@@ -260,6 +263,9 @@ nonisolated final class ProfileSwitcher: @unchecked Sendable {
             for element in query.elements(request.application, kAXWindowsAttribute) {
                 guard let number = reader.number(of: element), !before.contains(number) else { continue }
                 let appeared = milliseconds(since: clickAt)
+                // Side Tabs' doing, for a while: if the user's click wins over this switch, the window's coming to the
+                // front afterwards isn't a change of profile (review of fdb7246, 2a).
+                minimizer.switchOpened(number, profile: request.profile.id)
                 activate(request.processIdentifier)
                 if let frame = request.frame {
                     setFrame(frame, of: element)
