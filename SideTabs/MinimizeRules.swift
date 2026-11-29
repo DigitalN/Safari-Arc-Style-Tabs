@@ -305,8 +305,13 @@ nonisolated enum MinimizeRules {
     /// Safari makes the window that lands main. Only over a window the sweep itself brought back (`raisesFront`), and
     /// not once the user has brought another window forward (`freshFront`: one docked to since the sweep was asked
     /// for, other than its own front).
-    static func raisesAfterLanding(front: Int?, landed: Int, landedIsMain: Bool, restored: Set<Int>, freshFront: PublishedFront?) -> Bool {
-        guard let front, landedIsMain else { return false }
+    ///
+    /// `userSwitched`: a switch was asked for since the sweep started. Its window is the user's choice, whatever the
+    /// tracker has published yet: no raise over it (live test 16:40:17, where turning the setting off raised the old
+    /// profile's window over the one just switched to).
+    static func raisesAfterLanding(front: Int?, landed: Int, landedIsMain: Bool, restored: Set<Int>, freshFront: PublishedFront?,
+                                   userSwitched: Bool = false) -> Bool {
+        guard let front, landedIsMain, !userSwitched else { return false }
         if let fresh = freshFront, fresh.number != front { return false }
         return raisesFront(front, main: landed, restored: restored)
     }
@@ -543,6 +548,13 @@ nonisolated enum MinimizeRules {
                           dockedSince: [DockedWindow], bounceUntil: Date?, landingProfile: UUID?) -> Bool {
         guard docked != target, landingProfile == nil, let dockedProfile, dockedProfile != switchProfile else { return false }
         return docked != dockedAtClick || cameBack(to: docked, after: target, dockedSince: dockedSince, ignoringUntil: bounceUntil)
+    }
+
+    /// Whether a switch stops the sweep in progress. Not with the setting off: then the only run is turning it off, which
+    /// brings back every window on the list, and stopping it would strand the rest in the Dock with nothing left to
+    /// bring them out (live test 16:40:17). Its raises then give way to the switch (`raisesAfterLanding`).
+    static func switchSupersedes(isOn: Bool) -> Bool {
+        isOn
     }
 
     /// Whether a switch's own sweep covers what waited while the switch ran (#56 review). Not when it spared the Dock

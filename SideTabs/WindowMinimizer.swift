@@ -105,6 +105,8 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
     /// For the sets and the look before each, with `setTimeout`.
     private let setQuery = AXQuery(timeout: WindowMinimizer.setTimeout)
     private let latest = OSAllocatedUnfairLock(initialState: 0)
+    /// Counts switches asked for: a run started before the latest one doesn't raise over the user's choice.
+    private let switches = OSAllocatedUnfairLock(initialState: 0)
     /// The window the tracker docks to, published from the main thread as soon as the tracker has read it (#55),
     /// without waiting for anything on the reader's queue.
     private let front = OSAllocatedUnfairLock(initialState: FrontState())
@@ -200,6 +202,14 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
     func isLatest(_ generation: Int) -> Bool {
         latest.withLock { $0 } == generation
     }
+
+    /// A switch is asked for. Any thread.
+    func switchAskedFor() {
+        switches.withLock { $0 += 1 }
+    }
+
+    /// The switches asked for so far. Any thread.
+    var switchCount: Int { switches.withLock { $0 } }
 
     // MARK: - The front window (#55)
 
@@ -606,6 +616,9 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
         /// Windows Side Tabs brought back for another profile that landed in front, which the sweep has raised its
         /// front window over (once each).
         var raisedOverLandings: Set<Int> = []
+        /// `WindowMinimizer.switchCount` when the run started: once it has moved on, the user switched, and the run's
+        /// raises give way.
+        var switchesAtStart = 0
 
         /// The window docked to since the sweep was asked for, if any (MinimizeRules.freshFront).
         func freshFront(_ state: (front: PublishedFront?, dockedSince: [DockedWindow])) -> PublishedFront? {
@@ -660,7 +673,7 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
         run(Run(steps: steps, application: sweep.application, elements: read.elements, windows: windows, generation: generation,
                 started: started, outcome: outcome, clearsList: false, completion: sweep.completion, current: sweep.current,
                 dockedAtRequest: sweep.dockedAtRequest, frontSerialAtRequest: sweep.frontSerialAtRequest, sweepFront: sweep.front,
-                ignoresReturnsUntil: sweep.ignoresReturnsUntil, keepOnTop: sweep.front))
+                ignoresReturnsUntil: sweep.ignoresReturnsUntil, keepOnTop: sweep.front, switchesAtStart: switchCount))
     }
 
     /// Turning the setting off: every window on the list comes back at its own spot, behind Safari's front
@@ -705,7 +718,8 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
         }
         run(Run(steps: steps, application: application, elements: read.elements, windows: windows, generation: generation,
                 started: started, outcome: outcome, clearsList: true, completion: completion, current: nil, dockedAtRequest: nil,
-                frontSerialAtRequest: 0, sweepFront: nil, ignoresReturnsUntil: nil, keepOnTop: keepOnTop))
+                frontSerialAtRequest: 0, sweepFront: nil, ignoresReturnsUntil: nil, keepOnTop: keepOnTop,
+                switchesAtStart: switchCount))
     }
 
     /// Safari's windows as they will be once the sets Side Tabs sent and hasn't seen confirmed have landed.
@@ -927,7 +941,7 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
             let mainNumber = main.flatMap { reader.number(of: $0) }
             guard MinimizeRules.raisesFront(number, main: mainNumber, restored: run.restoredNumbers),
                   MinimizeRules.raisesAfterLanding(front: number, landed: mainNumber ?? -1, landedIsMain: true, restored: run.restoredNumbers,
-                                                   freshFront: userFront(run)) else { return .advance }
+                                                   freshFront: userFront(run), userSwitched: switchCount != run.switchesAtStart) else { return .advance }
             log.notice("window \(mainNumber ?? -1), which the sweep brought back, ended main at the end: raising window \(number) again")
             raise(element)
             run.outcome.raisedFrontAgain = true
@@ -1075,7 +1089,7 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
         // Not for a superseded sweep: its successor decides what's on top (review of fdb7246, 9).
         if isLatest(run.generation), let front = run.keepOnTop, let element = run.elements[front],
            MinimizeRules.raisesAfterLanding(front: front, landed: pending.number, landedIsMain: main, restored: run.restoredNumbers,
-                                            freshFront: userFront(run)) {
+                                            freshFront: userFront(run), userSwitched: switchCount != run.switchesAtStart) {
             log.notice("window \(pending.number) landed and Safari made it main: raising window \(front) again")
             raise(element)
             run.outcome.raisedFrontAgain = true

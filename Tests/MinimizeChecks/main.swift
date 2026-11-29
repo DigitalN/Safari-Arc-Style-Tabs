@@ -1149,6 +1149,28 @@ do {
           "and a sweep within the allowance keeps it on the list")
 }
 
+// MARK: - Turning the setting off, then a switch (live test, 16:40:17)
+
+do {
+    // Profile 1 current, 5 windows on the list; the setting is turned off, and 1.7 s later the user switches to
+    // profile 2. restoreAll keeps 21520 (profile 1) on top.
+    check(!MinimizeRules.switchSupersedes(isOn: false), "with the setting off, a switch doesn't stop the windows coming back")
+    check(MinimizeRules.switchSupersedes(isOn: true), "with it on, a switch stops the sweep in progress, as before")
+    check(MinimizeRules.raisesAfterLanding(front: 21520, landed: 21521, landedIsMain: true, restored: [21521], freshFront: nil),
+          "before any switch, a window brought back over 21520 has 21520 raised over it again")
+    check(!MinimizeRules.raisesAfterLanding(front: 21520, landed: 21521, landedIsMain: true, restored: [21521], freshFront: nil, userSwitched: true),
+          "after the user switched to profile 2, nothing is raised over their choice, whatever the tracker has published yet")
+    check(!MinimizeRules.raisesAfterLanding(front: 21520, landed: 21521, landedIsMain: true, restored: [21521],
+                                            freshFront: PublishedFront(number: 21527, profile: work, resolved: true)),
+          "nor once the tracker publishes the switch's window")
+    var list = MinimizedList()
+    for number in [21367, 21524, 21366] { list.add(number, uuid: nil, profile: work, usedLast: false) }
+    let windows = [window(21527, .profile(work)), window(21367, .profile(work), minimized: true), window(21524, .profile(work), minimized: true),
+                   window(21366, .profile(work), minimized: true)]
+    check(MinimizeRules.restoreAll(list, windows: windows) == [21366, 21524, 21367],
+          "not stopped by the switch, turning the setting off brings back the three still on the list")
+}
+
 if failures > 0 {
     print("\(failures) minimize check(s) failed")
     exit(1)

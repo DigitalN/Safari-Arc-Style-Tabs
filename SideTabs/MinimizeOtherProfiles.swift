@@ -565,8 +565,10 @@ final class MinimizeOtherProfiles {
     /// it sweeps once its window is main, with the generation, and a token for `switchFinished`. No sweep with
     /// the setting off, or while Safari starts.
     func switchStarting(to profile: UUID, reason: MinimizeReason, dockedAtClick: Int?) -> (sweep: WindowMinimizer.Sweep?, generation: Int, token: Int) {
-        // A switch is a change: a sweep in progress stops before its next window.
-        let generation = minimizer.supersede()
+        // A switch is a change: a sweep in progress stops before its next window. Not turning the setting off, which
+        // brings every window on the list back; its raises give way to the switch instead (live test 16:40:17).
+        minimizer.switchAskedFor()
+        let generation = MinimizeRules.switchSupersedes(isOn: isOn) ? minimizer.supersede() : 0
         switchToken += 1
         let left = reason == .dockIcon ? nil : currentProfileID
         let broughtOut = reason == .dockIcon ? lastFront : nil
