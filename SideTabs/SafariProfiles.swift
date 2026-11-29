@@ -93,6 +93,9 @@ final class SafariProfiles {
     /// Safari's windows as last read, with their toolbars and titles, by number: the docked one's as it was last
     /// read too. For learning symbols, and telling profiles apart by the symbols other windows show (#46).
     @ObservationIgnored private var knownWindows: [ToolbarWindow] = []
+    /// The docked profile (its id, or "private") that `dockedLikeWindowCount` was counted for: a count for another
+    /// profile's windows says nothing about this one's (#57).
+    @ObservationIgnored private var likeWindowsCountedFor: String?
     /// When the cached toolbars were last forgotten because a profile's symbol changed (#46).
     @ObservationIgnored private var symbolChangeReadAt: Date?
     /// The position of the menu item with ⌘N, from a menu read made while `window` was docked.
@@ -192,8 +195,10 @@ final class SafariProfiles {
         observeStore()
         refreshArrivalEstimate()
         unseenTabs.start()
-        readMenu(because: "launch", attempts: 3)
+        // The docked window's toolbar first, on the reader's queue: until it's read the sidebar can't tell which
+        // profile's copy to show (#57), and the menu and every other window take longer.
         dockedWindowChanged()
+        readMenu(because: "launch", attempts: 3)
     }
 
     /// Writes profiles.json, and the list of windows Side Tabs minimized, now if a change is waiting to be
@@ -316,6 +321,8 @@ final class SafariProfiles {
                         self.resolveDocked()
                     }
                     self.evaluateOff()
+                    // A copy's first snapshot starts the docked window's settling (#57).
+                    self.tellStoreWhetherSettled()
                     self.observeStore()
                 }
             }
@@ -473,9 +480,9 @@ final class SafariProfiles {
     }
 
     /// The profiles of the extension copies sending heartbeats.
+    /// A copy that has just replaced another and hasn't sent its snapshot yet counts too (#57).
     private var liveKeys: Set<ProfileKey> {
-        let live = liveInstances
-        return Set(store.snapshots.values.filter { live.contains($0.instance) }.map { ProfileKey(snapshotProfile: $0.profile) })
+        Set(store.liveCopyProfiles.values)
     }
 
     /// Reads the menu for a toolbar profile the list couldn't place: once per profile until the list
@@ -512,12 +519,34 @@ final class SafariProfiles {
 
     /// Tells the store the docked window's profile, so it takes the docked window from that profile's copy
     /// rather than going by the copies' focus reports alone (#36).
+    ///
+    /// While the profile is known but not its copy, the store gets the copies known to be other profiles', so it never
+    /// shows theirs for it (#57).
     private func tellStoreDockedProfile() {
-        let key = dockedResolved ? dockedProfileID.flatMap { id in profiles.first { $0.id == id }?.key } : nil
+        let profile = dockedResolved ? dockedProfileID.flatMap { id in profiles.first { $0.id == id } } : nil
+        let key = profile?.key
+        let others = profile != nil && key == nil
+            ? Set(profiles.filter { $0.id != profile?.id }.compactMap(\.key?.rawValue))
+            : nil
+        if let kind = likeWindowsKind, kind != likeWindowsCountedFor, store.dockedLikeWindowCount != nil {
+            // Counted for another profile's windows: unknown until they're counted for this one's.
+            store.dockedLikeWindowCount = nil
+        }
+        if store.copiesOfOtherProfiles != others {
+            store.copiesOfOtherProfiles = others
+        }
         if store.dockedWindowProfile != key?.rawValue {
             store.dockedWindowProfile = key?.rawValue
         }
         tellStoreWhetherSettled()
+    }
+
+    /// What `dockedLikeWindowCount` counts for the docked window: "private", its profile's id, or nil while neither is
+    /// known.
+    private var likeWindowsKind: String? {
+        guard dockedResolved else { return nil }
+        if dockedToolbar == .noProfileButton, profiles.count > 1 { return "private" }
+        return dockedProfileID?.uuidString
     }
 
     /// Tells the store what it needs to tell a docked window its copy can't see (#41): whether it's private,
@@ -534,8 +563,16 @@ final class SafariProfiles {
             store.dockedWindowIsPrivate = isPrivate
         }
         var settled = false
-        if dockedResolved, dockedProfileID != nil || isPrivate, let since = dockedOpenSince {
-            let openFor = Date().timeIntervalSince(since)
+        let key = isPrivate ? .defaultProfile : dockedProfileID.flatMap { id in profiles.first { $0.id == id }?.key }
+        // Settled `offAfter` after the latest of: the window was first seen (by any read, not only when docked), the
+        // profile's copy sent its first snapshot, and Safari launched plus `listenGrace`, while it reports restored
+        // windows (#57). Not before that copy has sent anything: until then nothing can tell it can't see the window.
+        if dockedResolved, let key, let reported = store.firstSnapshot(of: key) {
+            let now = Date()
+            let firstSeen = dockedNumber.flatMap { windowFirstSeen[$0] } ?? dockedOpenSince ?? now
+            let launched = safariLaunchedAt.map { $0.addingTimeInterval(Self.listenGrace) } ?? .distantPast
+            let from = max(firstSeen, reported, launched)
+            let openFor = now.timeIntervalSince(from)
             settled = openFor >= ProfileRules.offAfter
             if !settled {
                 let work = DispatchWorkItem { [weak self] in
@@ -570,6 +607,11 @@ final class SafariProfiles {
     /// Every window read: what they say about the profiles' symbols, and how many are like the docked one.
     private func windowsRead(_ windows: [ToolbarWindow]) {
         knownWindows = windows
+        // Windows are first seen when a read finds them, not when they're first docked (#57).
+        let now = Date()
+        for case let number? in windows.map(\.number) where windowFirstSeen[number] == nil {
+            windowFirstSeen[number] = now
+        }
         if let number = dockedNumber, let read = windows.first(where: { $0.number == number }),
            case .profile = read.toolbar, read.toolbar != dockedToolbar {
             // Read again since the docked toolbar was (after Settings closed, say).
@@ -593,6 +635,7 @@ final class SafariProfiles {
                     || ProfileRules.resolve(window.toolbar, windowTitle: window.title, profiles: profiles, copyWindows: copies, toolbars: toolbars).profileID == id
             }.count
         }
+        likeWindowsCountedFor = count == nil ? nil : likeWindowsKind
         if store.dockedLikeWindowCount != count {
             store.dockedLikeWindowCount = count
         }
@@ -817,7 +860,7 @@ final class SafariProfiles {
            let profile = profiles.first(where: { $0.id == id }) {
             let title = dockedTitle
             let live = liveInstances
-            let copies = store.snapshots.values.map { snapshot in
+            var copies = store.snapshots.values.map { snapshot in
                 CopyState(
                     key: ProfileKey(snapshotProfile: snapshot.profile),
                     isLive: live.contains(snapshot.instance),
@@ -825,6 +868,10 @@ final class SafariProfiles {
                         !$0.incognito && ProfileRules.fits(windowTitle: title, profileName: profile.name, activeTitle: $0.tabs.first(where: \.active)?.title)
                     }
                 )
+            }
+            // A copy that has just replaced another, before its first snapshot: on, so the row doesn't flash (#57).
+            for (instance, key) in store.liveCopyProfiles where store.snapshots[instance] == nil {
+                copies.append(CopyState(key: key, isLive: true, reportsWindow: false))
             }
             let openFor = Date().timeIntervalSince(since)
             // The store says when the copies have had their chance; observeStore looks again then.
@@ -1233,6 +1280,9 @@ final class SafariProfiles {
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     self.countLikeWindows()
+                    if let number, self.windowFirstSeen[number] == nil {
+                        self.windowFirstSeen[number] = createdAt
+                    }
                     if let number, case .profile = toolbar {
                         self.knownWindows.removeAll { $0.number == number }
                         self.knownWindows.append(ToolbarWindow(number: number, toolbar: toolbar))

@@ -56,10 +56,13 @@ func highlighted(_ store: TabStore) -> Int? {
 /// Every store here keeps its bookmarks and names in a folder of its own, never the Mac's real one.
 let stateFolder = FileManager.default.temporaryDirectory.appending(path: "side-tabs-store-checks-\(UUID().uuidString)")
 var storeCount = 0
+/// How many times a store here would have asked macOS to open Safari: never for real (`TabStore.openSafari`).
+nonisolated(unsafe) var safariOpens = 0
 
 func makeStore(active: Int = 1) -> (TabStore, sent: () -> [[String: Any]]) {
     storeCount += 1
     let store = TabStore(stateURL: stateFolder.appending(path: "state-\(storeCount).json"))
+    store.openSafari = { _ in safariOpens += 1 }
     var commands: [[String: Any]] = []
     store.sendCommand = { command, _ in commands.append(command) }
     send(store, snapshotObject(seq: 1, active: active))
@@ -983,7 +986,9 @@ let workProfile = "WWWWWWWW-0000-0000-0000-000000000000"
 /// A store with no extension copy yet (makeStore's has one, whose window has focus).
 func storeWithoutCopies() -> TabStore {
     storeCount += 1
-    return TabStore(stateURL: stateFolder.appending(path: "state-\(storeCount).json"))
+    let store = TabStore(stateURL: stateFolder.appending(path: "state-\(storeCount).json"))
+    store.openSafari = { _ in safariOpens += 1 }
+    return store
 }
 
 do {
@@ -1032,7 +1037,9 @@ do {
     store.dockedWindowProfile = "default"
     check(store.currentWindow?.instance == "A", "the default profile's copy is the one that sends no profile")
     store.dockedWindowProfile = "XXXXXXXX-0000-0000-0000-000000000000"
-    check(store.currentWindow?.instance == "A", "a profile with no copy (Side Tabs off there): the focus reports decide")
+    // #57 changed this on purpose: the focus reports used to decide, showing another profile's window.
+    check(store.currentWindow == nil && store.shownContent == .placeholder(nil),
+          "a profile with no live copy (Side Tabs off there): no other profile's window, and the placeholder with no lists")
     store.dockedWindowProfile = nil
     check(store.currentWindow?.instance == "A", "and in a private window, too")
 }
@@ -1176,6 +1183,161 @@ do {
     let muted = store.tab(for: TabKey(instance: instance, tabId: 2))!
     store.setMuted(false, tab: muted, instance: instance)
     check(store.tab(for: TabKey(instance: instance, tabId: 2))?.muted == false, "unmuting shows it at once too")
+}
+
+// MARK: - A docked window its copy hasn't reported yet (#57)
+
+/// A store docked to Work's window titled `title`, not settled yet (just after Side Tabs starts, say), with the default
+/// profile's copy (A) showing its own focused window 1, and Work's lists.
+func dockedToUnreportedWork(_ title: String = "Work — Docs", likeWindows: Int? = 1) -> (TabStore, sent: () -> [[String: Any]]) {
+    let store = storeWithoutCopies()
+    var commands: [[String: Any]] = []
+    store.sendCommand = { command, _ in commands.append(command) }
+    send(store, windowsOf("A", profile: nil, seq: 1, focused: 1, at: 300, [(1, ["Mail"], false)]))
+    store.dockedWindowProfile = workProfile
+    store.dockedWindowTitle = title
+    store.dockedLikeWindowCount = likeWindows
+    return (store, { commands })
+}
+
+do {
+    // Work's copy (B) is live and lists no window yet; the docked window hasn't settled.
+    let (store, _) = dockedToUnreportedWork()
+    let work = ProfileKey(rawValue: workProfile)
+    send(store, windowsOf("B", profile: workProfile, seq: 1, at: 200, []))
+    check(store.unseenDockedWindow == nil, "(not settled: not yet a window its copy can't see)")
+    check(store.currentWindow == nil, "no window of another copy, though A reports a focused one")
+    check(store.shownContent == .placeholder(work) && store.currentPinnedList == .pinned(work) && store.currentFavoritesList == .favorites(work),
+          "Work's lists, with the placeholder for Tabs")
+    // The copy reports the window: shown at once, without waiting for it to settle.
+    send(store, windowsOf("B", profile: workProfile, seq: 2, focused: 7, at: 400, [(7, ["Docs"], false)]))
+    check(store.currentWindow?.instance == "B" && store.currentWindow?.window.id == 7, "once its copy reports it, its tabs show")
+    // A title that's behind: the copy lists every Work window, so its focused one is it.
+    store.dockedWindowTitle = "Work — Loading"
+    check(store.currentWindow?.window.id == 7, "a title its copy is behind on, with every Work window listed: still its window")
+}
+
+do {
+    // Work's copy can see a newer Work window (8) but not the docked one, which was open before an update.
+    let (store, _) = dockedToUnreportedWork(likeWindows: 2)
+    send(store, windowsOf("B", profile: workProfile, seq: 1, focused: 8, at: 400, [(8, ["New"], false)]))
+    check(store.currentWindow == nil && store.shownContent == .placeholder(ProfileKey(rawValue: workProfile)),
+          "the copy lists fewer Work windows than Safari has: the placeholder, not the newer window's tabs")
+    store.dockedWindowSettled = true
+    check(store.unseenDockedWindow?.instance == "B" && store.shownContent == .unseen(profile: ProfileKey(rawValue: workProfile)),
+          "settled: its tabs from the tab bar")
+    store.dockedWindowSettled = false
+    store.dockedLikeWindowCount = 1
+    check(store.currentWindow?.window.id == 8, "one Work window, and the copy lists one: that's it")
+}
+
+do {
+    // Side Tabs is off in Work: no live copy. Until the turn-on row, the placeholder with no lists.
+    let (store, _) = dockedToUnreportedWork()
+    check(store.currentWindow == nil && store.shownContent == .placeholder(nil) && store.currentPinnedList == nil,
+          "a profile with no live copy: no other profile's tabs, and no lists")
+    let id = UUID()
+    store.profileToTurnOn = id
+    check(store.shownContent == .turnOn(id), "then the row to turn it on")
+}
+
+do {
+    // A private window the default copy doesn't list (Side Tabs not allowed in private browsing): Work's window was shown.
+    let store = storeWithoutCopies()
+    send(store, windowsOf("A", profile: nil, seq: 1, focused: 1, at: 300, [(1, ["Mail"], false)]))
+    send(store, windowsOf("B", profile: workProfile, seq: 1, focused: 7, at: 400, [(7, ["Docs"], false)]))
+    store.dockedWindowIsPrivate = true
+    store.dockedWindowTitle = "Apple, Private Browsing"
+    store.dockedLikeWindowCount = 1
+    check(store.currentWindow == nil && store.shownContent == .placeholder(nil), "a private window not listed: the placeholder")
+    check(store.currentPinnedList == nil && store.currentFavoritesList == nil, "and no profile's lists")
+    send(store, windowsOf("A", profile: nil, seq: 2, focused: 2, at: 500, [(1, ["Mail"], false), (2, ["Apple"], true)]))
+    check(store.currentWindow?.window.id == 2 && store.currentWindow?.instance == "A", "once the default copy lists it, it shows")
+}
+
+do {
+    // Work's copy isn't known yet (a new or renamed profile): the store gets the copies known to be other profiles'.
+    let store = storeWithoutCopies()
+    send(store, windowsOf("A", profile: nil, seq: 1, focused: 1, at: 300, [(1, ["Docs"], false)]))
+    send(store, windowsOf("B", profile: workProfile, seq: 1, focused: 7, at: 400, [(7, ["Docs"], false)]))
+    store.dockedWindowTitle = "Travel — Docs"
+    store.copiesOfOtherProfiles = ["default", workProfile]
+    check(store.currentWindow == nil && store.shownContent == .placeholder(nil),
+          "only other profiles' copies: never their windows, even on the same page; the placeholder with no lists")
+    let travel = "TTTTTTTT-0000-0000-0000-000000000000"
+    send(store, windowsOf("C", profile: travel, seq: 1, focused: 9, at: 500, [(9, ["Docs"], false)]))
+    check(store.currentWindow?.instance == "C" && store.currentWindowProfile == ProfileKey(rawValue: travel),
+          "a copy no profile is known to have, listing a window on its page: that one, with its lists")
+    store.dockedWindowTitle = "Travel — Elsewhere"
+    check(store.currentWindow?.instance == "C", "one such copy, listing every window like it: its focused window")
+    send(store, windowsOf("D", profile: "DDDDDDDD-0000-0000-0000-000000000000", seq: 1, focused: 10, at: 600, [(10, ["Other"], false)]))
+    check(store.currentWindow == nil, "two such copies and a title neither fits: can't tell which, the placeholder")
+}
+
+do {
+    // Commands made while the placeholder shows act on the docked window once it shows, or are dropped.
+    let (store, sent) = dockedToUnreportedWork()
+    let work = ProfileKey(rawValue: workProfile)
+    send(store, windowsOf("B", profile: workProfile, seq: 1, at: 200, []))
+    let docs = bookmark(store, "https://example.com/docs", to: .pinned(work))
+    let opens = safariOpens
+    store.newTab()
+    store.open(docs)
+    check(creates(sent()).isEmpty && safariOpens == opens, "New Tab and a pinned item wait: nothing goes to A's window, and no window opens in Safari")
+    store.addBookmarkForCurrentTab()
+    check(store.bookmarks(in: .pinned(work)).count == 1 && store.bookmarks(in: .pinned(.defaultProfile)).isEmpty, "and pinning the current tab pins nothing yet")
+    send(store, windowsOf("B", profile: workProfile, seq: 2, focused: 7, at: 400, [(7, ["Docs"], false)]))
+    check(creates(sent()).count == 2 && creates(sent()).allSatisfy { sentTo($0) == ("B", 7) }, "once Work's window shows, both open in it, through its copy")
+    check(store.bookmarks(in: .pinned(work)).count == 2 && store.bookmarks(in: .pinned(.defaultProfile)).isEmpty,
+          "and its current tab is pinned in Work's list")
+
+    // Another window comes to the front first: they're dropped.
+    let (other, sentOther) = dockedToUnreportedWork()
+    send(other, windowsOf("B", profile: workProfile, seq: 1, at: 200, []))
+    other.newTab()
+    other.dockedWindowChanged()
+    other.dockedWindowProfile = "default"
+    other.dockedWindowTitle = "Mail"
+    check(other.currentWindow?.instance == "A" && creates(sentOther()).isEmpty && safariOpens == opens,
+          "a command held for a window that's no longer in front is dropped")
+
+    // The window turns out to be one its copy can't see: they run then, as they do for such a window.
+    let (unseen, sentUnseen) = dockedToUnreportedWork(likeWindows: 2)
+    send(unseen, windowsOf("B", profile: workProfile, seq: 1, at: 400, [(8, ["New"], false)]))
+    let pinnedDocs = bookmark(unseen, "https://example.com/docs", to: .pinned(work))
+    unseen.open(pinnedDocs)
+    check(sentUnseen().isEmpty, "(held)")
+    unseen.dockedWindowSettled = true
+    check(sentTo(creates(sentUnseen()).last) == ("B", 8), "once its tabs show from the tab bar, it opens through its copy")
+}
+
+do {
+    // A switch's preview isn't ended by the store's own placeholder: it shows no window either (#44).
+    let store = storeWithoutCopies()
+    send(store, copySnapshot("A", profile: nil, seq: 1, window: 1, title: "Mail", focused: true, at: 100))
+    send(store, copyWindows("B", profile: workProfile, seq: 1, [(7, "Docs")], lastFocused: 7, at: 50))
+    store.dockedWindowProfile = "default"
+    store.beginSwitchPreview(id: 1, profile: ProfileKey(rawValue: workProfile), guess: .window(instance: "B", windowId: 7), arrivesAt: Date())
+    store.dockedWindowProfile = workProfile
+    store.dockedWindowTitle = "Work — Elsewhere"
+    store.dockedLikeWindowCount = 2
+    store.confirmSwitchPreview(profile: ProfileKey(rawValue: workProfile))
+    check(store.switchPreview != nil && store.shownWindow?.window.id == 7, "the preview's window stays while the store's own choice is its placeholder")
+    send(store, copyWindows("B", profile: workProfile, seq: 2, [(7, "Docs"), (9, "Elsewhere")], lastFocused: 9, at: 300))
+    check(store.switchPreview == nil && store.shownWindow?.window.id == 9, "and ends once Work's copy reports the window")
+}
+
+do {
+    // A copy replaced while Side Tabs runs: the new copy counts as live before its first snapshot, so Side Tabs doesn't
+    // count as off in its profile for a moment (SafariProfiles.evaluateOff, liveKeys).
+    let store = storeWithoutCopies()
+    send(store, windowsOf("B", profile: workProfile, seq: 1, focused: 7, at: 100, [(7, ["Docs"], false)]))
+    let time = store.firstSnapshot(of: ProfileKey(rawValue: workProfile))
+    check(time != nil, "the time a copy's first snapshot came is kept")
+    send(store, message("heartbeat", from: "B2", in: workProfile))
+    check(store.snapshots["B"] == nil && store.snapshots["B2"] == nil, "(the old copy's snapshot goes at the new copy's first message)")
+    check(store.liveCopyProfiles["B2"] == ProfileKey(rawValue: workProfile), "the new copy is live, with its profile, before it sends a snapshot")
+    check(store.firstSnapshot(of: ProfileKey(rawValue: workProfile)) == nil, "and the docked window waits for its first snapshot to settle")
 }
 
 // MARK: - Asking about the docked window (#82, #47)

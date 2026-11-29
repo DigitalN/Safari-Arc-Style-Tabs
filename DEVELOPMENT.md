@@ -259,6 +259,8 @@ separate window that the app keeps attached to Safari's window:
     puts it elsewhere: `profile 2 (bar 0)`. Never by name.
     When the docked window is one its profile's extension copy can't see (Safari keeps windows that were
     open when the extension reloaded from it), `UnseenWindowTabs` lists its tabs from its tab bar instead.
+    Until then, while that copy hasn't listed the window, the sidebar shows the profile's lists and a placeholder for
+    Tabs, never another profile's window, and New Tab, pinning and opening a bookmark wait for the window (#57).
     What it learns (names, symbols, Safari's order, each profile's extension copy) and the user's order
     are kept in `profiles.json`, beside `state.json`.
   - With *Minimize other profiles' windows* on, `MinimizeOtherProfiles` keeps the current profile and
