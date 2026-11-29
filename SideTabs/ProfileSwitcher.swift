@@ -22,9 +22,10 @@ import os
 nonisolated final class ProfileSwitcher: @unchecked Sendable {
     enum Outcome: Sendable {
         /// The profile's window, `window`, was brought forward and was Safari's main window this many ms
-        /// after the click. `raisedAgain`: the window docked at the click came back in front meanwhile (the click
-        /// bringing Safari forward with it), and the switch raised its window over it once more (#55 review).
-        case raised(milliseconds: Int, minimized: Bool, window: Int, raisedAgain: Bool)
+        /// after the click. `bounceUntil`: the window docked at the click came back in front meanwhile (the click
+        /// bringing Safari forward with it), and the switch raised its window over it once more; a return to it docked
+        /// before then is that bounce, not the user (MinimizeRules.bounceUntil, #55 review). Nil otherwise.
+        case raised(milliseconds: Int, minimized: Bool, window: Int, bounceUntil: Date?)
         /// A new window, `window`, was opened for the profile; it appeared this many ms after the click.
         case opened(milliseconds: Int, window: Int)
         /// File → New Window has no item for the profile: the list is out of date.
@@ -153,14 +154,11 @@ nonisolated final class ProfileSwitcher: @unchecked Sendable {
         switch outcome {
         case .raised, .opened:
             sweep.front = front
-            // The window docked at the click coming back in front once is the click's doing when the switch raised its
-            // window again over it, and may be Safari's in the Dock icon's flow (the window macOS brought out made main
-            // as its animation ends): not the user's click (#55 review).
-            if case .raised(_, _, _, true) = outcome {
-                sweep.ignoresFirstReturn = true
-            }
-            if sweep.reason == .dockIcon {
-                sweep.ignoresFirstReturn = true
+            // The window docked at the click coming back in front before the switch's window landed (or tracked a
+            // moment after) is the click's doing when the switch raised its window again over it: not the user's click
+            // (#55 review). After that, or after a switch that didn't raise again, any return is the user's.
+            if case .raised(_, _, _, let until) = outcome {
+                sweep.ignoresReturnsUntil = until
             }
             minimizer.sweep(sweep, generation: request.sweepGeneration)
         case .menuOutOfDate, .superseded, .failed:
@@ -191,7 +189,8 @@ nonisolated final class ProfileSwitcher: @unchecked Sendable {
         let wait = Self.mainWindowWait * 2 + (minimized ? Self.unminimizeAllowance : 0)
         switch waitUntilMain(window, request: request, within: wait, isStale: isStale) {
         case .main(let raisedAgain):
-            return .raised(milliseconds: milliseconds(since: clickAt), minimized: minimized, window: window.number, raisedAgain: raisedAgain)
+            return .raised(milliseconds: milliseconds(since: clickAt), minimized: minimized, window: window.number,
+                           bounceUntil: MinimizeRules.bounceUntil(raisedAgain: raisedAgain, landedAt: Date()))
         case .stale:
             return .superseded
         case .lost:

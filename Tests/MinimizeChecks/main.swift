@@ -24,6 +24,11 @@ func window(_ number: Int, _ profile: ProfileResolution, uuid: String? = nil, mi
                   toolbarIsSettled: toolbarIsSettled)
 }
 
+/// Windows the tracker docked to, in order, all at the same moment.
+func docked(_ numbers: [Int?], at: Date = Date()) -> [DockedWindow] {
+    numbers.map { DockedWindow($0, at: at) }
+}
+
 // MARK: - The current profile
 
 do {
@@ -526,9 +531,9 @@ do {
     let offSettled = MinimizeRules.settled(readA, inFlight: backToA, now: now)
     check(MinimizeRules.restoreAll(aList, windows: offSettled) == [12], "turning the setting off right after a minimize brings that window back")
     check(!MinimizeRules.restoreAll(aList, windows: readA).contains(12), "which Safari's report alone, still saying open, would miss")
-    check(MinimizeRules.afterTurnOff(aList, awaitingOpen: [12]).contains(12),
-          "and it stays on the list after the turn-off until a read shows it open")
-    check(MinimizeRules.afterTurnOff(aList, awaitingOpen: []).isEmpty, "anything else comes off the list once the setting is off")
+    // With the setting off, nothing would read it open (looks again and Safari's deminiaturized notices need the setting
+    // on, and turning it on clears the list), so after the turn-off the list is cleared, W too, until #53's retries
+    // after a turn-off exist. While the setting is still on, a restore that times out keeps it listed (above).
     check(MinimizeRules.restoreLook(4, minimizedNow: false, inFlight: inFlight, now: now) == .alreadyBack, "one not in flight that reads open was brought back by the user")
     check(MinimizeRules.restoreLook(4, minimizedNow: true, inFlight: inFlight, now: now) == .send, "a minimized one is brought back")
     check(MinimizeRules.restoreLook(1, minimizedNow: nil, inFlight: inFlight, now: now) == .send,
@@ -668,20 +673,20 @@ do {
     let a1 = 1, b1 = 3
     let windows = [window(b1, .profile(work)), window(a1, .profile(home))]
     let back = PublishedFront(number: a1, profile: home, resolved: true)
-    let fresh = MinimizeRules.freshFront(back, dockedAtRequest: a1, sweepFront: b1, dockedSince: [b1, a1])
+    let fresh = MinimizeRules.freshFront(back, dockedAtRequest: a1, sweepFront: b1, dockedSince: docked([b1, a1]))
     check(fresh?.number == a1, "the window being left, docked to again after the switch's target, is fresh")
     check(MinimizeRules.isSpared(a1, front: fresh) && MinimizeRules.frontStopsSweep(current: work, front: fresh, windows: windows),
           "so the sweep spares it and stops")
-    check(MinimizeRules.freshFront(back, dockedAtRequest: a1, sweepFront: b1, dockedSince: []) == nil,
+    check(MinimizeRules.freshFront(back, dockedAtRequest: a1, sweepFront: b1, dockedSince: docked([])) == nil,
           "while the tracker still docks to it from before the switch, it's the window being left")
-    check(MinimizeRules.freshFront(back, dockedAtRequest: a1, sweepFront: b1, dockedSince: [nil, a1]) == nil,
+    check(MinimizeRules.freshFront(back, dockedAtRequest: a1, sweepFront: b1, dockedSince: docked([nil, a1])) == nil,
           "nor does a moment with no window docked make it fresh: only the target in between does")
-    check(MinimizeRules.cameBack(to: a1, after: b1, dockedSince: [b1, a1]) && !MinimizeRules.cameBack(to: a1, after: b1, dockedSince: [a1, b1]),
+    check(MinimizeRules.cameBack(to: a1, after: b1, dockedSince: docked([b1, a1])) && !MinimizeRules.cameBack(to: a1, after: b1, dockedSince: docked([a1, b1])),
           "switchFinished uses the same test: back to A1 after B1, the user's click wins")
     // The Dock icon's flow: the user clicks the window macOS brought out after the new window came to the front.
     let brought = 7, new = 8
     check(MinimizeRules.freshFront(PublishedFront(number: brought, profile: home, resolved: true), dockedAtRequest: brought, sweepFront: new,
-                                   dockedSince: [new, brought])?.number == brought,
+                                   dockedSince: docked([new, brought]))?.number == brought,
           "the window macOS brought out, clicked after the Dock icon's new window, is fresh too")
 
     // #53 review: an un-minimize kept on the list until Safari says the window came out.
@@ -713,22 +718,47 @@ do {
     check(!rounds.spend(9), "and the fourth is past the budget")
 
     // #55 review: the switch's raise-again and freshness agree. B1 raised, the tracker docks B1, the click's own
-    // activation puts A1 in front, the switch raises B1 again: that return to A1 isn't the user's.
-    check(!MinimizeRules.cameBack(to: a1, after: b1, dockedSince: [b1, a1], ignoringFirstReturn: true),
-          "after a raise-again, the first return to the window docked at the click is the click's own")
-    check(MinimizeRules.freshFront(back, dockedAtRequest: a1, sweepFront: b1, dockedSince: [b1, a1], ignoringFirstReturn: true) == nil,
-          "so the sweep doesn't take it for the user's click, and doesn't stop")
-    check(MinimizeRules.cameBack(to: a1, after: b1, dockedSince: [b1, a1, b1, a1], ignoringFirstReturn: true),
-          "a return after the tracker docked the target again is the user's")
-    check(ProfileRules.switchWait(main: a1, target: b1, dockedAtClick: a1, raisedAgain: false) == .raiseAgain
-          && !MinimizeRules.cameBack(to: a1, after: b1, dockedSince: [b1, a1], ignoringFirstReturn: true),
-          "the switcher's raise-again and the freshness rule read the same return the same way")
+    // activation puts A1 in front, the switch raises B1 again and lands: a return to A1 docked before it landed, or
+    // tracked a moment after, is that bounce, not the user's.
+    let landed = Date()
+    let until = MinimizeRules.bounceUntil(raisedAgain: true, landedAt: landed)
+    check(until == landed.addingTimeInterval(MinimizeRules.trackerLag), "a switch that raised again ignores returns until a moment after it landed")
+    check(MinimizeRules.bounceUntil(raisedAgain: false, landedAt: landed) == nil,
+          "one that didn't (a new window opened for the Dock icon, say) ignores nothing")
+    let bounce = [DockedWindow(b1, at: landed.addingTimeInterval(-0.3)), DockedWindow(a1, at: landed.addingTimeInterval(-0.1))]
+    check(!MinimizeRules.cameBack(to: a1, after: b1, dockedSince: bounce, ignoringUntil: until),
+          "the bounce before landing isn't the user's: switchFinished keeps the switch, and the sweep doesn't stop")
+    check(MinimizeRules.freshFront(back, dockedAtRequest: a1, sweepFront: b1, dockedSince: bounce, ignoringUntil: until) == nil,
+          "the sweep, given the same time from .raised, reads it the same way")
+    let lagged = [DockedWindow(b1, at: landed.addingTimeInterval(-0.3)), DockedWindow(a1, at: landed.addingTimeInterval(0.2))]
+    check(!MinimizeRules.cameBack(to: a1, after: b1, dockedSince: lagged, ignoringUntil: until), "nor a bounce the tracker reports a little late")
+    // [B1, A1 (user)]: the bounce cleared before the tracker read, and the user went back to A1 later.
+    let user = [DockedWindow(b1, at: landed.addingTimeInterval(0.1)), DockedWindow(a1, at: landed.addingTimeInterval(1))]
+    check(MinimizeRules.cameBack(to: a1, after: b1, dockedSince: user, ignoringUntil: until),
+          "a return to A1 after the switch landed is the user's, even if the bounce was never tracked")
+    check(MinimizeRules.freshFront(back, dockedAtRequest: a1, sweepFront: b1, dockedSince: user, ignoringUntil: until)?.number == a1,
+          "and stops the sweep")
+    check(MinimizeRules.cameBack(to: a1, after: b1, dockedSince: bounce + [DockedWindow(b1, at: landed), DockedWindow(a1, at: landed.addingTimeInterval(2))],
+                                 ignoringUntil: until),
+          "a return after the bounce and the target again is the user's")
+    check(ProfileRules.switchWait(main: a1, target: b1, dockedAtClick: a1, raisedAgain: false) == .raiseAgain,
+          "the switch raises again over that bounce, which is what sets the time")
 
-    // #56 review: a Dock icon sweep waiting while a switch ran isn't dropped when the switch's sweep spared the window.
-    check(!MinimizeRules.switchCovers(deferred: .dockIcon, switchSpared: [7]), "a Dock icon sweep for the window the switch spared runs after it")
-    check(MinimizeRules.switchCovers(deferred: .dockIcon, switchSpared: []), "one whose window the switch didn't spare is covered by the switch's sweep")
-    check(MinimizeRules.switchCovers(deferred: .change, switchSpared: [7]) && MinimizeRules.switchCovers(deferred: .lookAgain, switchSpared: []),
-          "and so is any other")
+    // #56 review: a sweep runs after a switch whose sweep spared the Dock icon's window once that window no longer waits
+    // for its verdict, whatever reason waited: `deferred` keeps the first reason, so a Dock icon sweep may have been
+    // folded into a look again or a window opened behind.
+    for reason: MinimizeReason? in [.dockIcon, .lookAgain, .openedBehind, .change, nil] {
+        check(!MinimizeRules.switchCovers(deferred: reason, switchSpared: [7], candidate: nil),
+              "the Dock icon's window, spared and no longer waiting: a sweep follows the switch (waiting: \(reason?.rawValue ?? "nothing"))")
+    }
+    check(MinimizeRules.switchCovers(deferred: .lookAgain, switchSpared: [7], candidate: 7),
+          "while it still waits for its verdict, the switch's sweep covers what waited; its verdict sweeps itself")
+    check(MinimizeRules.switchCovers(deferred: .dockIcon, switchSpared: [], candidate: nil) && MinimizeRules.switchCovers(deferred: .change, switchSpared: [], candidate: nil),
+          "a switch that spared nothing covers what waited")
+    check(MinimizeRules.switchCovers(deferred: .lookAgain, switchSpared: [7], candidate: 9) == false,
+          "nor when another window waits now")
+    check(DockIconBlankWindow.beforeClose(candidate: 7, front: 7, currentAtSwitch: work, currentNow: work, switchInFlight: true) == .minimize,
+          "while a switch is on its way, the window in front says nothing: the Dock icon's window is minimized, not left open")
 
     // #53 review, the other way: B→A→B within one animation. A2's un-minimize is in flight; B's sweep minimizes it
     // all the same, though Safari still reports it minimized.
@@ -752,11 +782,23 @@ do {
 
 do {
     // Tokens are taken when reads run, on the queue: a check's read queued before a sweep runs first and takes the
-    // older token, so the sweep's outcome wins over it whatever order the answers arrive in.
+    // older token, so the sweep's outcome wins over it whatever order the answers arrive in. With ReadTokens, as the app
+    // does: each read takes its token in its own work item on a serial queue, the check's queued (and asked for) first.
+    let tokens = ReadTokens()
+    let queue = DispatchQueue(label: "minimize-checks.reads")
+    let askedForSweep = tokens.take()   // a decision on the main thread meanwhile, older than both reads
+    var checkRead = 0, sweepRead = 0
+    queue.async { checkRead = tokens.take() }
+    queue.async { sweepRead = tokens.take() }
+    queue.sync {}
+    check(checkRead > askedForSweep && sweepRead > checkRead, "tokens follow the order the reads started in, not when they were asked for")
+    check(tokens.accepts(sweepRead), "the sweep's answer, from the read that ran later, is applied")
+    check(!tokens.accepts(checkRead), "the check's, arriving after it, isn't")
+    check(!tokens.accepts(askedForSweep), "nor anything taken before either read started")
     var reads = NewestRead()
-    let checkRead = reads.take()   // ran first
-    let sweepRead = reads.take()   // ran after it
-    check(reads.accepts(sweepRead) && !reads.accepts(checkRead), "the read that ran later wins, even when the earlier one's answer comes in after it")
+    let first = reads.take()
+    let second = reads.take()
+    check(reads.accepts(second) && !reads.accepts(first), "NewestRead itself: the later token wins")
     // The same token twice: two reads that both started after it was taken; the later answer goes last.
     var same = NewestRead()
     let token = same.take()
@@ -775,6 +817,19 @@ do {
     check(relaunched.changed(to: []), "Side Tabs started while the screen was locked: the rule decided with the lock, so unlocking takes a look")
     var unseeded = HoldGate()
     check(!unseeded.changed(to: []), "which an unseeded gate would miss")
+
+    // Applying a decision seeds the gate, and only once it's accepted (#54 review).
+    let ruleTokens = ReadTokens()
+    var seeded = HoldGate()
+    let old = ruleTokens.take()
+    let newer = ruleTokens.take()
+    check(DockIconRule.apply(.disarm, holds: [.screenLocked], token: newer, tokens: ruleTokens, gate: &seeded) == .disarm,
+          "a decision newer than any applied is applied")
+    check(seeded.changed(to: []), "and seeds the gate with its holds: the screen unlocking then takes a look")
+    var notSeeded = HoldGate()
+    check(DockIconRule.apply(.arm, holds: [.screenLocked], token: old, tokens: ruleTokens, gate: &notSeeded) == nil,
+          "an older decision isn't applied")
+    check(!notSeeded.changed(to: []), "and doesn't seed the gate")
 }
 
 if failures > 0 {

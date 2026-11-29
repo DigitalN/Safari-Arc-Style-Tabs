@@ -950,12 +950,12 @@ final class SafariProfiles {
                     self.switchFinished(outcome, pending: pending, position: position, since: since)
                     let succeeded: Bool
                     var front: Int?
-                    var raisedAgain = false
+                    var bounceUntil: Date?
                     switch outcome {
-                    case .raised(_, _, let window, let again):
+                    case .raised(_, _, let window, let until):
                         succeeded = true
                         front = window
-                        raisedAgain = again
+                        bounceUntil = until
                     case .opened(_, let window):
                         succeeded = true
                         front = window
@@ -967,7 +967,7 @@ final class SafariProfiles {
                         self.store.endSwitchPreview(because: "the switch didn't work")
                     }
                     self.minimizing.switchFinished(token: sweepStart.token, profile: profileID, succeeded: succeeded, front: front,
-                                                   raisedAgain: raisedAgain)
+                                                   bounceUntil: bounceUntil)
                     then?(succeeded)
                 }
             }

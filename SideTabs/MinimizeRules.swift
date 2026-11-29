@@ -129,6 +129,17 @@ nonisolated struct WindowInFlight: Equatable, Sendable {
     let at: Date
 }
 
+/// A window the tracker docked to, and when (#55 review). `number` nil: no window.
+nonisolated struct DockedWindow: Equatable, Sendable {
+    let number: Int?
+    let at: Date
+
+    init(_ number: Int?, at: Date) {
+        self.number = number
+        self.at = at
+    }
+}
+
 /// The window the tracker docks to, as the main thread last published it for sweeps in progress (#55).
 nonisolated struct PublishedFront: Equatable, Sendable {
     let number: Int
@@ -264,12 +275,6 @@ nonisolated enum MinimizeRules {
         return .send
     }
 
-    /// Turning the setting off: the list once the windows have come back. A window whose un-minimize Safari didn't
-    /// confirm, or that was still on its way into the Dock, stays on it until a read shows it open (#53 review).
-    static func afterTurnOff(_ list: MinimizedList, awaitingOpen: Set<Int>) -> MinimizedList {
-        MinimizedList(list.windows.filter { awaitingOpen.contains($0.number) })
-    }
-
     /// Safari says a window has come out of the Dock (its deminiaturized notification): one kept on the list until a
     /// read showed it open, after an un-minimize that timed out (`awaitingOpen`), comes off now, so a ⌘M from the
     /// user afterwards is theirs and isn't undone.
@@ -379,39 +384,51 @@ nonisolated enum MinimizeRules {
     /// window (`sweepFront`: a switch's target, the Dock icon's new window) since the request and then back to it
     /// (`dockedSince`, in order): the user clicked the window being left, or the one macOS brought out (#55 review).
     ///
-    /// `ignoringFirstReturn`: the first return to it after the target isn't the user's but the click's own activation
-    /// of Safari (the switch raised its target again over it), or Safari making the window macOS brought out main
-    /// again as its animation ends (the Dock icon's flow). Only a return after the tracker docked the target again
-    /// counts then (#55 review).
-    static func freshFront(_ published: PublishedFront?, dockedAtRequest: Int?, sweepFront: Int? = nil, dockedSince: [Int?] = [],
-                           ignoringFirstReturn: Bool = false) -> PublishedFront? {
+    /// `ignoringUntil`: returns docked before then aren't the user's. The switch raised its target again over the window
+    /// docked at the click (the click bringing Safari forward with it), so a return before it landed, or tracked a
+    /// little after (`trackerLag`), is that bounce. A return after it is the user's (#55 review).
+    static func freshFront(_ published: PublishedFront?, dockedAtRequest: Int?, sweepFront: Int? = nil, dockedSince: [DockedWindow] = [],
+                           ignoringUntil: Date? = nil) -> PublishedFront? {
         guard let published else { return nil }
         if published.number != dockedAtRequest { return published }
-        return cameBack(to: published.number, after: sweepFront, dockedSince: dockedSince, ignoringFirstReturn: ignoringFirstReturn) ? published : nil
+        return cameBack(to: published.number, after: sweepFront, dockedSince: dockedSince, ignoringUntil: ignoringUntil) ? published : nil
     }
 
-    /// Whether the tracker docked to `target` and, after that, to `number` again, in `dockedSince`; with
-    /// `ignoringFirstReturn`, twice over (target, number, target, number).
-    static func cameBack(to number: Int, after target: Int?, dockedSince: [Int?], ignoringFirstReturn: Bool = false) -> Bool {
+    /// Whether the tracker docked to `target` and, after that, to `number` again, in `dockedSince`, the return docked
+    /// no earlier than `ignoringUntil`.
+    static func cameBack(to number: Int, after target: Int?, dockedSince: [DockedWindow], ignoringUntil: Date? = nil) -> Bool {
         guard let target, target != number else { return false }
-        var returns = 0
         var sawTarget = false
         for docked in dockedSince {
-            if docked == target {
+            if docked.number == target {
                 sawTarget = true
-            } else if docked == number, sawTarget {
-                returns += 1
+            } else if docked.number == number, sawTarget {
+                if ignoringUntil.map({ docked.at >= $0 }) ?? true { return true }
                 sawTarget = false
             }
         }
-        return returns >= (ignoringFirstReturn ? 2 : 1)
+        return false
     }
 
-    /// Whether a switch's own sweep covers a sweep that waited while the switch ran (#56 review): not a Dock icon
-    /// sweep when the switch's sweep spared the Dock icon's window, which waited for its verdict then. That one runs
-    /// after the switch, or the window would stay open until the next change.
-    static func switchCovers(deferred: MinimizeReason, switchSpared: Set<Int>) -> Bool {
-        !(deferred == .dockIcon && !switchSpared.isEmpty)
+    /// How long after a switch's window landed the tracker may still report the bounce of the window docked at the
+    /// click: the tracker reads Safari off the main thread, after its notifications.
+    static let trackerLag: TimeInterval = 0.3
+
+    /// Until when a return to the window docked at the click is the bounce, not the user (#55 review): only when the
+    /// switch raised its window again over it, until `trackerLag` after it landed. Nil otherwise, as after a switch
+    /// that opened a new window (the Dock icon's), where nothing is ignored.
+    static func bounceUntil(raisedAgain: Bool, landedAt: Date) -> Date? {
+        raisedAgain ? landedAt.addingTimeInterval(trackerLag) : nil
+    }
+
+    /// Whether a switch's own sweep covers what waited while the switch ran (#56 review). Not when it spared the Dock
+    /// icon's window and that window is no longer waiting for its verdict (`candidate`, the one waiting now): its
+    /// verdict came, or was dropped, meanwhile, so a sweep runs after the switch, whatever reason waited (`deferred`
+    /// keeps the first, so a Dock icon sweep can be folded into another). Otherwise the window would stay open until
+    /// the next change.
+    static func switchCovers(deferred: MinimizeReason?, switchSpared: Set<Int>, candidate: Int?) -> Bool {
+        guard !switchSpared.isEmpty else { return true }
+        return candidate.map(switchSpared.contains) ?? false
     }
 
     /// A sweep's step leaves the window the tracker docks to alone, once it's a fresh one (`freshFront`): it's in
@@ -578,6 +595,35 @@ nonisolated struct HoldGate: Equatable, Sendable {
     }
 }
 
+/// `NewestRead` for the Dock icon rule, shared by the main thread, where decisions that need no read take their
+/// token, and the reader's queue, where each read takes its token when it starts, a check's or a sweep's alike: so
+/// tokens follow the order the reads ran in (#54 review).
+nonisolated final class ReadTokens: @unchecked Sendable {
+    private let lock = NSLock()
+    private var reads = NewestRead()
+
+    init() {}
+
+    /// A token: call when a read starts, on the queue it runs on, or when a decision is made.
+    func take() -> Int {
+        lock.withLock { reads.take() }
+    }
+
+    func accepts(_ token: Int) -> Bool {
+        lock.withLock { reads.accepts(token) }
+    }
+}
+
+extension DockIconRule {
+    /// A decision about the watcher, made with `holds`, applied unless a newer one has been: then, and only then, the
+    /// hold gate is seeded with the holds it used (#54 review). Nil when it's older than one applied.
+    static func apply(_ decision: Decision, holds: Set<CopySilence.Hold>, token: Int, tokens: ReadTokens, gate: inout HoldGate) -> Decision? {
+        guard tokens.accepts(token) else { return nil }
+        gate.decided(with: holds)
+        return decision
+    }
+}
+
 /// How often a window is looked at again after its animation (#53 review): a window whose un-minimize Safari never
 /// carries out would otherwise be looked at again every second for good. Past that, the next change tries again.
 nonisolated struct LookAgainBudget: Equatable, Sendable {
@@ -713,7 +759,10 @@ nonisolated enum DockIconBlankWindow {
         case minimize
     }
 
-    static func beforeClose(candidate: Int, front: Int?, currentAtSwitch: UUID?, currentNow: UUID?) -> BeforeClose {
+    /// `switchInFlight`: a switch is on its way, so the tracker's window in front says nothing yet; the user has moved
+    /// on, and the window is minimized as in that change of profile (#56 review).
+    static func beforeClose(candidate: Int, front: Int?, currentAtSwitch: UUID?, currentNow: UUID?, switchInFlight: Bool = false) -> BeforeClose {
+        if switchInFlight { return .minimize }
         if candidate == front { return .leaveOpen }
         return currentAtSwitch == currentNow ? .look : .minimize
     }

@@ -40,9 +40,9 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
         var dockedAtRequest: Int?
         /// `WindowMinimizer.frontSerial()` at the request.
         var frontSerialAtRequest = 0
-        /// The first return to the window docked at the request, after the sweep's front window, isn't the user's:
-        /// the switch raised its target again over it, or it's the Dock icon's brought-out window (#55 review).
-        var ignoresFirstReturn = false
+        /// A return to the window docked at the request, after the sweep's front window, docked before this isn't the
+        /// user's: the switch raised its target again over it (MinimizeRules.bounceUntil, #55 review).
+        var ignoresReturnsUntil: Date?
         /// Takes the Dock icon rule's token when the sweep reads Safari's windows, so tokens follow the order reads ran
         /// in (#54 review). Nil for a sweep whose read doesn't decide the rule.
         var readToken: (@Sendable () -> Int)?
@@ -106,7 +106,7 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
     private struct FrontState {
         var current: PublishedFront?
         var serial = 0
-        var history: [(serial: Int, number: Int?)] = []
+        var history: [(serial: Int, docked: DockedWindow)] = []
     }
     private let log = Logger(subsystem: SideTabsBridge.appBundleIdentifier, category: "profiles")
 
@@ -167,7 +167,7 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
             defer { state.current = published }
             if state.current?.number != published?.number {
                 state.serial += 1
-                state.history.append((state.serial, published?.number))
+                state.history.append((state.serial, DockedWindow(published?.number, at: Date())))
                 if state.history.count > 32 { state.history.removeFirst(state.history.count - 32) }
             }
             return state.current != published
@@ -187,13 +187,13 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
     /// The changes of front window since `serial`, with their serials, for the probe's log of a switch (#55 review).
     /// Any thread.
     func frontChanges(since serial: Int) -> [(serial: Int, number: Int?)] {
-        front.withLock { state in state.history.filter { $0.serial > serial } }
+        front.withLock { state in state.history.filter { $0.serial > serial }.map { ($0.serial, $0.docked.number) } }
     }
 
     /// The front window now, with the windows docked to since `serial`, in order.
-    private func frontSince(_ serial: Int) -> (front: PublishedFront?, dockedSince: [Int?]) {
+    private func frontSince(_ serial: Int) -> (front: PublishedFront?, dockedSince: [DockedWindow]) {
         front.withLock { state in
-            (state.current, state.history.filter { $0.serial > serial }.map(\.number))
+            (state.current, state.history.filter { $0.serial > serial }.map(\.docked))
         }
     }
 
@@ -470,12 +470,12 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
         let frontSerialAtRequest: Int
         /// The sweep's own front window: a switch's target.
         let sweepFront: Int?
-        let ignoresFirstReturn: Bool
+        let ignoresReturnsUntil: Date?
 
         /// The window docked to since the sweep was asked for, if any (MinimizeRules.freshFront).
-        func freshFront(_ state: (front: PublishedFront?, dockedSince: [Int?])) -> PublishedFront? {
+        func freshFront(_ state: (front: PublishedFront?, dockedSince: [DockedWindow])) -> PublishedFront? {
             MinimizeRules.freshFront(state.front, dockedAtRequest: dockedAtRequest, sweepFront: sweepFront, dockedSince: state.dockedSince,
-                                     ignoringFirstReturn: ignoresFirstReturn)
+                                     ignoringUntil: ignoresReturnsUntil)
         }
 
         mutating func setMinimized(_ number: Int, _ minimized: Bool) {
@@ -508,7 +508,7 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
         run(Run(steps: steps, application: sweep.application, elements: read.elements, windows: windows, generation: generation,
                 started: started, outcome: outcome, clearsList: false, completion: sweep.completion, current: sweep.current,
                 dockedAtRequest: sweep.dockedAtRequest, frontSerialAtRequest: sweep.frontSerialAtRequest, sweepFront: sweep.front,
-                ignoresFirstReturn: sweep.ignoresFirstReturn))
+                ignoresReturnsUntil: sweep.ignoresReturnsUntil))
     }
 
     /// Turning the setting off: every window on the list comes back at its own spot, behind Safari's front
@@ -534,7 +534,7 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
         }
         run(Run(steps: steps, application: application, elements: read.elements, windows: windows, generation: generation,
                 started: started, outcome: outcome, clearsList: true, completion: completion, current: nil, dockedAtRequest: nil,
-                frontSerialAtRequest: 0, sweepFront: nil, ignoresFirstReturn: false))
+                frontSerialAtRequest: 0, sweepFront: nil, ignoresReturnsUntil: nil))
     }
 
     /// Safari's windows as they will be once the animations Side Tabs started are over.
@@ -614,8 +614,10 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
     private func finish(_ run: Run) {
         var outcome = run.outcome
         if run.clearsList, !outcome.superseded {
-            // A window still awaited out of the Dock stays listed until a read shows it open (#53 review).
-            setList(MinimizeRules.afterTurnOff(list, awaitingOpen: Set(awaitingOpen.keys)))
+            // Everything comes off, windows still awaited out of the Dock too: nothing would read them open with the
+            // setting off, and turning it on clears the list. Keeping them waits for #53's retries after a turn-off.
+            setList(MinimizedList())
+            awaitingOpen = [:]
         }
         outcome.milliseconds = Int(Date().timeIntervalSince(run.started) * 1000)
         outcome.windows = run.windows

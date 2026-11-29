@@ -55,7 +55,7 @@ final class MinimizeOtherProfiles {
         let broughtOut: Front?
         /// The window the tracker docked to at the click (#55), and the windows it docked to since, in order.
         let dockedAtClick: Int?
-        var dockedSince: [Int?] = []
+        var dockedSince: [DockedWindow] = []
         /// `WindowMinimizer.frontSerial()` at the click, for the probe's log.
         let frontSerialAtClick: Int
         /// The window the Dock icon brought out, which the switch's sweep spared while its fate was decided (#56 review).
@@ -110,7 +110,7 @@ final class MinimizeOtherProfiles {
     /// applied is dropped, so a sweep's read from its start never overrides a newer check (#54).
     /// Taken on the main thread for a decision made there, and on the reader's queue when a read starts (a check's or a
     /// sweep's), so tokens follow the order the reads ran in (#54 review).
-    private let dockIconReads = OSAllocatedUnfairLock(initialState: NewestRead())
+    private let dockIconReads = ReadTokens()
     /// Looks again after a read that couldn't tell, up to `DockIconRule.unsureRetries`.
     private var dockIconRetries = 0
     /// The windows minimized in the last read applied: one of them coming to the front came out of the Dock (#54).
@@ -323,7 +323,7 @@ final class MinimizeOtherProfiles {
     /// on, and stop once it turns out to be another profile's (#55).
     func dockedWindowIs(number: Int?) {
         minimizer.publishFront(number.map { PublishedFront(number: $0, profile: nil, resolved: false) })
-        switchInFlight?.dockedSince.append(number)
+        switchInFlight?.dockedSince.append(DockedWindow(number, at: Date()))
     }
 
     /// The window the tracker docks to now, for a sweep's front window (#55): fresher than `lastFront`, which waits
@@ -466,7 +466,7 @@ final class MinimizeOtherProfiles {
             spare: blankCandidate.map { [$0.number] } ?? [],
             dockedAtRequest: trackerFront,
             frontSerialAtRequest: minimizer.frontSerial(),
-            readToken: { reads.withLock { $0.take() } }
+            readToken: { reads.take() }
         )
     }
 
@@ -551,22 +551,20 @@ final class MinimizeOtherProfiles {
     /// nor the one docked at the click, the user brought it forward meanwhile. The switch then counts as not done,
     /// and the current profile follows that window.
     ///
-    /// `raisedAgain`: the switch raised its window again over the one docked at the click, so the first return to that
-    /// one isn't the user's; nor is it in the Dock icon's flow, where Safari may make the window macOS brought out main
-    /// again as its animation ends (#55 review).
-    func switchFinished(token: Int, profile: UUID, succeeded: Bool, front: Int? = nil, raisedAgain: Bool = false) {
+    /// `bounceUntil`: the switch raised its window again over the one docked at the click, so a return to that one
+    /// docked before then is the click's own bounce, not the user's (MinimizeRules.bounceUntil, #55 review).
+    func switchFinished(token: Int, profile: UUID, succeeded: Bool, front: Int? = nil, bounceUntil: Date? = nil) {
         guard let inFlight = switchInFlight, inFlight.token == token else { return }
         switchInFlight = nil
         if MinimizeProbe.shared.isOn {
             let docked = minimizer.frontChanges(since: inFlight.frontSerialAtClick)
                 .map { "\($0.serial):\($0.number.map(String.init) ?? "none")" }.joined(separator: " ")
-            MinimizeProbe.shared.note("a switch to window \(front.map(String.init) ?? "none") finished (\(succeeded ? "done" : "not done"), raised again: \(raisedAgain ? "yes" : "no")); docked at the click: \(inFlight.dockedAtClick.map(String.init) ?? "none"), then: \(docked.isEmpty ? "nothing" : docked)")
+            MinimizeProbe.shared.note("a switch to window \(front.map(String.init) ?? "none") finished (\(succeeded ? "done" : "not done"), raised again: \(bounceUntil != nil ? "yes" : "no")); docked at the click: \(inFlight.dockedAtClick.map(String.init) ?? "none"), then: \(docked.isEmpty ? "nothing" : docked)")
         }
         var succeeded = succeeded
-        let ignoresFirstReturn = raisedAgain || inFlight.reason == .dockIcon
         if succeeded, let docked = host.dockedFront, let number = docked.number, number != front,
            number != inFlight.dockedAtClick
-            || MinimizeRules.cameBack(to: number, after: front, dockedSince: inFlight.dockedSince, ignoringFirstReturn: ignoresFirstReturn),
+            || MinimizeRules.cameBack(to: number, after: front, dockedSince: inFlight.dockedSince, ignoringUntil: bounceUntil),
            let clicked = docked.profile, clicked != profile {
             log.notice("a window of profile \(self.position(clicked), privacy: .public) came to the front during the switch: the user's click wins")
             succeeded = false
@@ -578,11 +576,13 @@ final class MinimizeOtherProfiles {
                     scheduleSave()
                 }
             }
-        } else if succeeded, inFlight.sweeps, let waiting = deferred,
-                  MinimizeRules.switchCovers(deferred: waiting.reason, switchSpared: inFlight.spared) {
-            // The switch's own sweep, with its window in front, covers what waited meanwhile: another sweep now would
-            // stop it, and take the window being left for the front one (#55). Not a Dock icon sweep for the window
-            // the switch's sweep spared: that one runs now, with the switch's window as its front (#56 review).
+        }
+        // The switch's own sweep, with its window in front, covers what waited meanwhile: another sweep now would stop
+        // it, and take the window being left for the front one (#55). Not when it spared the Dock icon's window and
+        // that one no longer waits for its verdict: a sweep runs now, with the switch's window as its front, whatever
+        // reason waited (#56 review).
+        let followUp = !MinimizeRules.switchCovers(deferred: deferred?.reason, switchSpared: inFlight.spared, candidate: blankCandidate?.number)
+        if succeeded, inFlight.sweeps, deferred != nil, !followUp {
             deferred = nil
         }
         if succeeded {
@@ -606,9 +606,9 @@ final class MinimizeOtherProfiles {
             }
         }
         scheduleDockIconCheck()
-        if let current = currentProfileID, current != sweptFor || deferred != nil {
+        if let current = currentProfileID, current != sweptFor || deferred != nil || followUp {
             // After a switch that worked, its window is the front one, though the tracker may not have followed yet.
-            wantSweep(.change, left: inFlight.left, front: succeeded ? front : nil)
+            wantSweep(followUp && deferred == nil ? .dockIcon : .change, left: inFlight.left, front: succeeded ? front : nil)
         }
         if inFlight.reason == .dockIcon {
             if succeeded {
@@ -791,15 +791,17 @@ final class MinimizeOtherProfiles {
         case .close:
             // The copy's report may be older than what the user has done since: a window they picked, or a change of
             // profile, stays open, and that change's sweep does the rest (#56).
+            // While a switch is on its way, the tracker's window in front says nothing yet (#56 review).
             switch DockIconBlankWindow.beforeClose(candidate: candidate.number, front: trackerFront,
-                                                   currentAtSwitch: currentAtSwitch, currentNow: currentProfileID) {
+                                                   currentAtSwitch: currentAtSwitch, currentNow: currentProfileID,
+                                                   switchInFlight: switchInFlight != nil) {
             case .look:
                 break
             case .leaveOpen:
                 log.notice("left the window Safari brought out in profile \(position, privacy: .public) on the Dock click open: it's in front now")
                 return
             case .minimize:
-                log.notice("didn't close the window Safari brought out in profile \(position, privacy: .public) on the Dock click: the current profile has changed since; minimizing it instead")
+                log.notice("didn't close the window Safari brought out in profile \(position, privacy: .public) on the Dock click: a switch is on its way, or the current profile has changed since; minimizing it instead")
                 wantSweep(.dockIcon, left: nil)
                 return
             }
@@ -894,7 +896,7 @@ final class MinimizeOtherProfiles {
         // read is still queued is skipped (backgroundRead), and tokens follow the order reads ran in (#54 review).
         let reads = dockIconReads
         host.backgroundRead("the Dock icon rule") { [weak self] in
-            let token = reads.withLock { $0.take() }
+            let token = reads.take()
             let read = minimizer.readSettledWindows(application: app.element, resolve: resolve)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
@@ -906,16 +908,13 @@ final class MinimizeOtherProfiles {
     }
 
     private func nextDockIconToken() -> Int {
-        dockIconReads.withLock { $0.take() }
+        dockIconReads.take()
     }
 
     /// The rule's decision with what's known now: the setting, the current profile, what holds Safari back, and the
     /// docked window, with `windows` from a read if there is one.
     private func decideDockIcon(windows: [ProfileWindow]?, complete: Bool) -> DockIconRule.Decision {
         let holds = currentHolds?() ?? []
-        // Seeds the gate: holds there when Side Tabs started (the screen locked during an update, say) and ending
-        // later are a change, which takes a look (#54 review).
-        holdGate.decided(with: holds)
         return DockIconRule.decide(isOn: isOn, current: currentProfileID, held: !DockIconRule.holdsThatCount(holds).isEmpty,
                             frontIsCurrentAndShown: currentProfileID.map(dockedIsCurrentAndShown) ?? false,
                             windows: windows, complete: complete)
@@ -923,8 +922,12 @@ final class MinimizeOtherProfiles {
 
     /// Applies a decision unless a newer one has been applied (#54). A read that couldn't tell changes nothing, and
     /// is made again after `ProfileReader.settleTime`, up to `DockIconRule.unsureRetries` times.
+    ///
+    /// Once applied, it seeds the hold gate with the holds it was made with: holds there when Side Tabs started (the
+    /// screen locked during an update, say) and ending later are then a change, which takes a look (#54 review).
     private func applyDockIcon(_ decision: DockIconRule.Decision, token: Int, windows: [ProfileWindow]?) {
-        guard dockIconReads.withLock({ $0.accepts(token) }) else {
+        // On the same turn of the main thread as the decision, so the holds it was made with.
+        guard let decision = DockIconRule.apply(decision, holds: currentHolds?() ?? [], token: token, tokens: dockIconReads, gate: &holdGate) else {
             log.info("an older read of Safari's windows for the Dock icon rule came in after a newer one: ignored")
             return
         }
