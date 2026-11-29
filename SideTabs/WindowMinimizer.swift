@@ -554,6 +554,9 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
         var unansweredLooks = 0
         /// When the last set was confirmed or given up: the next step waits `StepTiming.beat` after it.
         var lastSettledAt: Date?
+        /// Windows Side Tabs brought back for another profile that landed in front, which the sweep has raised its
+        /// front window over (once each).
+        var raisedOverLandings: Set<Int> = []
 
         /// The window docked to since the sweep was asked for, if any (MinimizeRules.freshFront).
         func freshFront(_ state: (front: PublishedFront?, dockedSince: [DockedWindow])) -> PublishedFront? {
@@ -704,13 +707,29 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
             finish(run)
             return
         }
-        if let current = run.current,
-           MinimizeRules.frontStopsSweep(current: current, front: run.freshFront(frontSince(run.frontSerialAtRequest)), windows: run.windows) {
-            // The window in front is another profile's: the user clicked it, and its change of profile sweeps
-            // next. This one stops as a supersede would (#55).
-            run.outcome.superseded = true
-            finish(run)
-            return
+        if let current = run.current {
+            let fresh = run.freshFront(frontSince(run.frontSerialAtRequest))
+            let landing = fresh.flatMap { self.landing($0.number) }
+            if MinimizeRules.frontStopsSweep(current: current, front: fresh, windows: run.windows, landingProfile: landing) {
+                // The window in front is another profile's: the user clicked it, and its change of profile sweeps
+                // next. This one stops as a supersede would (#55).
+                run.outcome.superseded = true
+                finish(run)
+                return
+            }
+            if let fresh, let front = run.sweepFront, !run.raisedOverLandings.contains(fresh.number),
+               MinimizeRules.raisesOverLanding(front: fresh, landingProfile: landing, current: current, sweepFront: front) {
+                // A window Side Tabs brought back for another profile (a switch's target, a superseded sweep's
+                // bring-back) landed in front: the user didn't click it. The sweep's front window, the one the click
+                // picked, goes back on top first, and the landed window is minimized with the rest (live test, 16:01:04).
+                log.notice("window \(fresh.number), brought back by Side Tabs for another profile, landed in front: raising window \(front) again and going on")
+                run.raisedOverLandings.insert(fresh.number)
+                run.steps.insert(.raiseClicked(front), at: run.next)
+                if !run.steps[run.next...].contains(where: { if case .minimize(fresh.number, _) = $0 { return true } else { return false } }),
+                   let window = run.windows.first(where: { $0.number == fresh.number }), MinimizeRules.isMinimizable(window, current: current) {
+                    run.steps.insert(.minimize(fresh.number, usedLast: false), at: run.next + 1)
+                }
+            }
         }
         if let settled = run.lastSettledAt {
             // A beat after the last set: a click Safari held during the animation goes first, and the tracker
@@ -755,7 +774,8 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
             guard let element = run.elements[number],
                   let window = run.windows.first(where: { $0.number == number }),
                   let profile = window.profile.profileID else { return .advance }
-            let isFront = MinimizeRules.isSpared(number, front: run.freshFront(frontSince(run.frontSerialAtRequest)))
+            let fresh = run.freshFront(frontSince(run.frontSerialAtRequest))
+            let isFront = MinimizeRules.isSpared(number, front: fresh, landingProfile: fresh.flatMap { self.landing($0.number) }, current: run.current)
             let look = lookAt(element)
             if case .gone = look {
                 run.outcome.notMinimized += 1

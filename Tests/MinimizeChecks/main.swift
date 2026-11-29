@@ -1009,6 +1009,39 @@ do {
     check(StepTiming.beat < 0.2 && StepTiming.lookInterval <= 0.1, "the beat and the looks are short next to an animation")
 }
 
+// MARK: - A landing Side Tabs caused neither changes the profile nor stops a sweep (live test, 16:01:04)
+
+do {
+    // A Dock-icon switch to profile 2 (work) brings back its target 21367; meanwhile profile 0 (home)'s new window
+    // 21464 comes to the front, and the user's click wins: profile 0 is current, and its sweep runs with 21464 in front.
+    // Then 21367, the switch's own un-minimize, lands and Safari makes it main.
+    let landed = PublishedFront(number: 21367, profile: work, resolved: true)
+    let windows = [window(21367, .profile(work)), window(21464, .profile(home)), window(21461, .profile(home))]
+    let fresh = MinimizeRules.freshFront(landed, dockedAtRequest: 21464)
+    check(fresh?.number == 21367, "the landed window is the tracker's front window, docked since the sweep was asked for")
+    check(MinimizeRules.frontStopsSweep(current: home, front: fresh, windows: windows),
+          "without knowing it's Side Tabs' landing, it would stop profile 0's sweep, as it did in the live test")
+    check(!MinimizeRules.frontStopsSweep(current: home, front: fresh, windows: windows, landingProfile: work),
+          "a landing Side Tabs caused for another profile doesn't stop the sweep")
+    check(!MinimizeRules.isSpared(21367, front: fresh, landingProfile: work, current: home), "and isn't spared from it")
+    check(MinimizeRules.raisesOverLanding(front: fresh, landingProfile: work, current: home, sweepFront: 21464),
+          "the sweep raises the window the click picked over it first, then minimizes it")
+    check(MinimizeRules.isMinimizable(windows[0], current: home), "the landed window is another profile's, open: minimized with the rest")
+    check(MinimizeRules.isCausedLanding(landingProfile: work, current: home, switchProfile: nil),
+          "and its coming to the front isn't a change of profile: the current profile stays 0")
+
+    // What still counts.
+    check(MinimizeRules.frontStopsSweep(current: home, front: fresh, windows: windows, landingProfile: nil),
+          "a window the user clicked (no landing of Side Tabs') stops the sweep as before")
+    check(!MinimizeRules.raisesOverLanding(front: fresh, landingProfile: home, current: home, sweepFront: 21464)
+          && !MinimizeRules.frontStopsSweep(current: home, front: PublishedFront(number: 21461, profile: home, resolved: true), windows: windows, landingProfile: home),
+          "the sweep's own bring-back landing in front is its own profile's: nothing to raise over, nothing stopped")
+    check(MinimizeRules.isSpared(21464, front: PublishedFront(number: 21464, profile: home, resolved: true), landingProfile: nil, current: home),
+          "the window the user clicked is still spared")
+    check(!MinimizeRules.raisesOverLanding(front: PublishedFront(number: 21464, profile: home, resolved: true), landingProfile: work, current: home, sweepFront: 21464),
+          "nothing is raised over the sweep's own front window")
+}
+
 if failures > 0 {
     print("\(failures) minimize check(s) failed")
     exit(1)

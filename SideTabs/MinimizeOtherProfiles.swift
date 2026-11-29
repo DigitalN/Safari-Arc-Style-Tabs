@@ -587,6 +587,7 @@ final class MinimizeOtherProfiles {
            let clicked = docked.profile, clicked != profile {
             log.notice("a window of profile \(self.position(clicked), privacy: .public) came to the front during the switch: the user's click wins")
             succeeded = false
+            currentFront = number
             if currentProfileID != clicked {
                 let left = currentProfileID
                 currentProfileID = clicked

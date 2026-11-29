@@ -540,15 +540,39 @@ nonisolated enum MinimizeRules {
 
     /// A sweep's step leaves the window the tracker docks to alone, once it's a fresh one (`freshFront`): it's in
     /// front, whatever the plan said.
-    static func isSpared(_ number: Int, front: PublishedFront?) -> Bool {
-        front?.number == number
+    ///
+    /// `landingProfile`: the profile of the sweep or switch that brought the front window back, while it lands and for a
+    /// moment after (WindowMinimizer.landing). A landing Side Tabs caused for another profile than the sweep's is no
+    /// click of the user's: it isn't spared (live test, 16:01:04).
+    static func isSpared(_ number: Int, front: PublishedFront?, landingProfile: UUID? = nil, current: UUID? = nil) -> Bool {
+        guard front?.number == number else { return false }
+        return !isLandingOfAnother(landingProfile, current: current)
+    }
+
+    /// Whether the front window's arrival is Side Tabs' own doing for another profile than `current`: a switch's
+    /// target or a sweep's bring-back still landing, or landed a moment ago. Such a landing neither changes the current
+    /// profile nor stops a sweep.
+    static func isLandingOfAnother(_ landingProfile: UUID?, current: UUID?) -> Bool {
+        guard let landingProfile, let current else { return false }
+        return isCausedLanding(landingProfile: landingProfile, current: current, switchProfile: nil)
+    }
+
+    /// Whether a sweep for `current` raises its own front window (`sweepFront`) before its next step: the window in
+    /// front is a landing Side Tabs caused for another profile, which Safari made main. The sweep then minimizes that
+    /// window like any other of another profile's, and the window the user's click picked is on top again.
+    static func raisesOverLanding(front: PublishedFront?, landingProfile: UUID?, current: UUID, sweepFront: Int?) -> Bool {
+        guard let front, let sweepFront, front.number != sweepFront else { return false }
+        return isLandingOfAnother(landingProfile, current: current)
     }
 
     /// Whether a sweep for `current` stops before its next step: the fresh window in front (`freshFront`) is another
     /// profile's, so the user has clicked it, and its change of profile sweeps next. Its profile is the published one once known, else
     /// what the sweep read. A private window, or one whose profile can't be told, doesn't stop it.
-    static func frontStopsSweep(current: UUID, front: PublishedFront?, windows: [ProfileWindow]) -> Bool {
+    ///
+    /// Never a landing Side Tabs caused for another profile (`landingProfile`, see `isSpared`): the user didn't click it.
+    static func frontStopsSweep(current: UUID, front: PublishedFront?, windows: [ProfileWindow], landingProfile: UUID? = nil) -> Bool {
         guard let front else { return false }
+        if isLandingOfAnother(landingProfile, current: current) { return false }
         let profile = front.resolved ? front.profile : windows.first { $0.number == front.number }?.profile.profileID
         guard let profile else { return false }
         return profile != current
