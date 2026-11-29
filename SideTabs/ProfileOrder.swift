@@ -19,8 +19,8 @@ import Foundation
 //   - A profile with a new id, or none known before, that learns the key a dropped place had, takes that place.
 //   - Two ids carried over crossed, each to the other's profile, swap places once one's key is known.
 //   Dropped places go when the user moves a profile: their order wins.
-// - A profile that only looks new to Side Tabs (#46, where a changed icon adds a second button for a profile) goes at
-//   the end like any new one, and the one it copies keeps its place.
+// - A changed icon no longer adds a second button for a profile (#46): the File menu decides which profiles exist. A
+//   second button an earlier version saved drops out, and the profile it copied keeps its place.
 
 nonisolated enum ProfileOrder {
     /// One place in the order.

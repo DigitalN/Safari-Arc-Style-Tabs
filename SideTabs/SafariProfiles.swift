@@ -90,6 +90,11 @@ final class SafariProfiles {
     @ObservationIgnored private var toolbarRetries = 0
     /// When each window was first seen, by number, for the off rule.
     @ObservationIgnored private var windowFirstSeen: [Int: Date] = [:]
+    /// Safari's windows as last read, with their toolbars and titles, by number: the docked one's as it was last
+    /// read too. For learning symbols, and telling profiles apart by the symbols other windows show (#46).
+    @ObservationIgnored private var knownWindows: [ToolbarWindow] = []
+    /// When the cached toolbars were last forgotten because a profile's symbol changed (#46).
+    @ObservationIgnored private var symbolChangeReadAt: Date?
     /// The position of the menu item with ⌘N, from a menu read made while `window` was docked.
     @ObservationIgnored private var newWindowShortcut: (window: Int, position: Int)?
     /// Toolbar profiles already looked up in the menu since it last changed, so a name the menu
@@ -270,6 +275,7 @@ final class SafariProfiles {
         minimizing.safariQuit()
         store.endSwitchPreview(because: "Safari quit")
         windowFirstSeen = [:]
+        knownWindows = []
         newWindowShortcut = nil
         settingsFocused = false
         pendingSwitch = nil
@@ -341,7 +347,9 @@ final class SafariProfiles {
             let reading = reader.readMenu(application: element)
             // What the windows say, to check the read against. Each window's profile is read once and
             // kept, so this is cheap after the first time, and the first switch after a launch is quick.
-            let toolbars = reading != nil ? reader.windows(application: element).map(\.toolbar) : []
+            let windows = reading != nil ? reader.windows(application: element).map {
+                ToolbarWindow(number: $0.number, toolbar: $0.toolbar, title: $0.title)
+            } : []
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self else { return }
@@ -362,7 +370,7 @@ final class SafariProfiles {
                         }
                         return
                     }
-                    self.menuRead(reading, toolbars: toolbars, because: label, baseReason: reason, window: window)
+                    self.menuRead(reading, windows: windows, because: label, baseReason: reason, window: window)
                 }
             }
         }
@@ -371,8 +379,10 @@ final class SafariProfiles {
     /// Takes a read of the menu, checked against the open windows and the live extension copies
     /// (`ProfileList.update`): a read that comes up short never takes a button away, and is read again
     /// with back-off; a profile goes only when two reads agree and nothing else shows it.
-    private func menuRead(_ reading: ProfileReader.MenuReading, toolbars: [ToolbarProfile], because label: String, baseReason: String, window: Int?) {
+    private func menuRead(_ reading: ProfileReader.MenuReading, windows: [ToolbarWindow], because label: String, baseReason: String, window: Int?) {
         let now = Date()
+        let toolbars = windows.map(\.toolbar)
+        knownWindows = windows
         let startedAt = max(self.startedAt, safariLaunchedAt ?? .distantPast)
         let starting = now.timeIntervalSince(startedAt) < Self.dropGrace
         let before = profiles
@@ -402,6 +412,11 @@ final class SafariProfiles {
         }
         let defaultPosition = reading.profiles.firstIndex(where: \.isDefault).map(String.init) ?? "none"
         log.notice("read File → New Window (\(label, privacy: .public)) in \(reading.milliseconds) ms: \(reading.profiles.count) profiles, default at \(defaultPosition, privacy: .public), ⌘N at \(shortcut.map(String.init) ?? "none", privacy: .public)\(changed ? "; the list changed" : "", privacy: .public)")
+        for id in update.merged {
+            guard let from = before.firstIndex(where: { $0.id == id }), let key = before[from].key,
+                  let to = profiles.firstIndex(where: { $0.key == key }) else { continue }
+            log.notice("profile \(from) was a second button for profile \(self.logPlace(to), privacy: .public), from a changed icon: it goes, and its extension copy is that profile's")
+        }
         if !update.agrees || reading.profiles.count < before.count {
             func positions(_ ids: [UUID], in list: [SafariProfile]) -> String {
                 let found = ids.compactMap { id in list.firstIndex { $0.id == id } }
@@ -439,8 +454,7 @@ final class SafariProfiles {
             DispatchQueue.main.asyncAfter(deadline: .now() + Self.dropGrace - now.timeIntervalSince(startedAt) + 0.2, execute: work)
         }
         resolveDocked()
-        learnSymbols(from: toolbars)
-        countLikeWindows(from: toolbars)
+        windowsRead(windows)
     }
 
     /// Reads again after a read that didn't agree with what else is known: after 0.5, 1, 2 and 4 s, then
@@ -544,19 +558,40 @@ final class SafariProfiles {
         guard let element = application?.element else { return }
         let reader = reader
         reader.queue.async { [weak self] in
-            let toolbars = reader.windows(application: element).map(\.toolbar)
+            let windows = reader.windows(application: element).map {
+                ToolbarWindow(number: $0.number, toolbar: $0.toolbar, title: $0.title)
+            }
             DispatchQueue.main.async {
-                MainActor.assumeIsolated { self?.countLikeWindows(from: toolbars) }
+                MainActor.assumeIsolated { self?.windowsRead(windows) }
             }
         }
     }
 
-    private func countLikeWindows(from toolbars: [ToolbarProfile]) {
+    /// Every window read: what they say about the profiles' symbols, and how many are like the docked one.
+    private func windowsRead(_ windows: [ToolbarWindow]) {
+        knownWindows = windows
+        if let number = dockedNumber, let read = windows.first(where: { $0.number == number }),
+           case .profile = read.toolbar, read.toolbar != dockedToolbar {
+            // Read again since the docked toolbar was (after Settings closed, say).
+            dockedToolbar = read.toolbar
+            resolveDocked()
+        } else {
+            learnSymbols()
+        }
+        countLikeWindows(from: windows)
+    }
+
+    private func countLikeWindows(from windows: [ToolbarWindow]) {
         var count: Int?
         if store.dockedWindowIsPrivate {
-            count = toolbars.filter { $0 == .noProfileButton }.count
+            count = windows.filter { $0.toolbar == .noProfileButton }.count
         } else if let id = dockedProfileID, dockedResolved {
-            count = toolbars.filter { ProfileRules.resolve($0, windowTitle: nil, profiles: profiles, copyWindows: []).profileID == id }.count
+            let toolbars = windows.map(\.toolbar)
+            let copies = copyWindows
+            count = windows.filter { window in
+                (window.number != nil && window.number == dockedNumber)
+                    || ProfileRules.resolve(window.toolbar, windowTitle: window.title, profiles: profiles, copyWindows: copies, toolbars: toolbars).profileID == id
+            }.count
         }
         if store.dockedLikeWindowCount != count {
             store.dockedLikeWindowCount = count
@@ -578,8 +613,21 @@ final class SafariProfiles {
     }
 
     private func dockedToolbarRead(_ toolbar: ToolbarProfile, number: Int?, window: AXUIElement) {
+        // A read again of the same window that Safari didn't answer keeps what was read before (#46: the toolbars
+        // are read again when a profile's symbol changes).
+        if toolbar == .unknown, case .profile = dockedToolbar, number != nil, number == dockedNumber {
+            return
+        }
         dockedNumber = number
         dockedToolbar = toolbar
+        if let number, case .profile = toolbar {
+            let read = ToolbarWindow(number: number, toolbar: toolbar, title: dockedTitle)
+            if let index = knownWindows.firstIndex(where: { $0.number == number }) {
+                knownWindows[index] = read
+            } else {
+                knownWindows.append(read)
+            }
+        }
         let firstSeen: Date
         if let number {
             firstSeen = windowFirstSeen[number] ?? Date()
@@ -612,7 +660,9 @@ final class SafariProfiles {
 
     private func resolveDocked() {
         let shortcut = newWindowShortcut.flatMap { $0.window == dockedNumber ? $0.position : nil }
-        let resolution = ProfileRules.resolve(dockedToolbar, windowTitle: dockedTitle, profiles: profiles, copyWindows: copyWindows, newWindowShortcut: shortcut)
+        let others = knownWindows.filter { $0.number == nil || $0.number != dockedNumber }.map(\.toolbar)
+        let resolution = ProfileRules.resolve(dockedToolbar, windowTitle: dockedTitle, profiles: profiles, copyWindows: copyWindows,
+                                              toolbars: others, newWindowShortcut: shortcut)
         switch resolution {
         case .profile(let id):
             learn(about: id)
@@ -676,15 +726,13 @@ final class SafariProfiles {
         }
     }
 
-    /// What the docked window, now known to be in profile `id`, tells about that profile: its symbol,
-    /// and which extension copy is its.
+    /// What the docked window, now known to be in profile `id`, tells about that profile: its symbol (unless a
+    /// newer window of it shows another, #46), and which extension copy is its.
     private func learn(about id: UUID) {
+        guard profiles.contains(where: { $0.id == id }) else { return }
+        learnSymbols(docked: id)
         guard let index = profiles.firstIndex(where: { $0.id == id }) else { return }
         var updated = profiles
-        if case .profile(_, let symbol?) = dockedToolbar, updated[index].symbol != symbol {
-            updated[index].symbol = symbol
-            log.notice("profile \(self.logPlace(index), privacy: .public) has the symbol \(symbol, privacy: .public)")
-        }
         if let key = ProfileRules.keyToLearn(for: updated[index], windowTitle: dockedTitle, in: copyWindows, profiles: updated),
            ProfileList.assign(key, to: id, in: &updated) {
             log.notice("profile \(self.logPlace(index), privacy: .public) is the extension copy with profile \(key.rawValue.prefix(8), privacy: .public)")
@@ -696,34 +744,50 @@ final class SafariProfiles {
         }
     }
 
-    /// Symbols from windows that aren't docked (read at launch, or as they open), for profiles whose
-    /// windows say which profile they are without a doubt. Profiles sharing a name are told apart by
-    /// elimination as symbols become known, so this goes round until nothing more is learned.
-    private func learnSymbols(from toolbars: [ToolbarProfile]) {
-        var updated = profiles
-        // Each profile's symbol is set once per call, so two readings that disagree (one from before
-        // the symbol was changed) can't take turns.
-        var settled = Set<UUID>()
-        var learned = true
-        var passes = 0
-        while learned, passes <= updated.count {
-            learned = false
-            passes += 1
-            for toolbar in toolbars {
-                guard case .profile(_, let symbol?) = toolbar,
-                      let id = ProfileRules.resolve(toolbar, windowTitle: nil, profiles: updated, copyWindows: []).profileID,
-                      !settled.contains(id),
-                      let index = updated.firstIndex(where: { $0.id == id }), updated[index].symbol != symbol else { continue }
-                updated[index].symbol = symbol
-                settled.insert(id)
-                learned = true
-                log.notice("profile \(self.logPlace(index), privacy: .public) has the symbol \(symbol, privacy: .public)")
+    /// The symbols Safari's windows show (`knownWindows`, and the docked one), each profile's from its newest window
+    /// (`ProfileRules.learnedSymbols`). `docked`: the docked window's profile, when it's just been decided.
+    /// When a symbol known before changes, the toolbars Side Tabs keeps are read again: an old one kept from
+    /// before the change would otherwise set the button back to the old icon (#46).
+    private func learnSymbols(docked: UUID? = nil) {
+        var windows = knownWindows
+        var known: [Int: UUID] = [:]
+        if let id = docked ?? (dockedResolved ? dockedProfileID : nil) {
+            if let number = dockedNumber {
+                known[number] = id
+                if !windows.contains(where: { $0.number == number }) {
+                    windows.append(ToolbarWindow(number: number, toolbar: dockedToolbar, title: dockedTitle))
+                }
+            } else {
+                windows.append(ToolbarWindow(number: nil, toolbar: dockedToolbar, title: dockedTitle))
             }
         }
-        if updated != profiles {
-            profiles = updated
-            scheduleSave()
+        let updated = ProfileRules.learnedSymbols(from: windows, profiles: profiles, copyWindows: copyWindows, known: known)
+        guard updated != profiles else { return }
+        var changedKnown = false
+        for (index, profile) in updated.enumerated() where profile.symbol != profiles[index].symbol {
+            guard let symbol = profile.symbol else { continue }
+            if profiles[index].symbol != nil { changedKnown = true }
+            log.notice("profile \(self.logPlace(index), privacy: .public) has the symbol \(symbol, privacy: .public)")
         }
+        profiles = updated
+        scheduleSave()
+        if changedKnown {
+            readToolbarsAgain()
+        }
+    }
+
+    /// Forgets the toolbars ProfileReader keeps, and reads the docked window's and every window's again. At most
+    /// every 2 s, so windows that keep disagreeing can't keep it reading.
+    private func readToolbarsAgain() {
+        let now = Date()
+        if let at = symbolChangeReadAt, now.timeIntervalSince(at) < 2 { return }
+        symbolChangeReadAt = now
+        let reader = reader
+        reader.queue.async { reader.forgetToolbars() }
+        if let window = dockedWindow {
+            readDockedToolbar(window)
+        }
+        countLikeWindows()
     }
 
     // MARK: - Side Tabs off in a profile
@@ -801,7 +865,7 @@ final class SafariProfiles {
 
     /// Which profile a window belongs to, with what's known now, for work done off the main thread.
     func makeResolver() -> ProfileResolver {
-        ProfileResolver(profiles: profiles, copyWindows: copyWindows)
+        ProfileResolver(profiles: profiles, copyWindows: copyWindows, toolbars: knownWindows.map(\.toolbar))
     }
 
     /// A press on the sidebar this recent is the one that started a switch.
@@ -1012,7 +1076,8 @@ final class SafariProfiles {
     private func otherWindowComingBack(_ window: AXUIElement, number: Int, toolbar: ToolbarProfile, title: String?) {
         // Already in front: the sidebar follows it as it is.
         guard number != dockedNumber, !(dockedWindow.map { CFEqual($0, window) } ?? false) else { return }
-        let resolution = ProfileRules.resolve(toolbar, windowTitle: title, profiles: profiles, copyWindows: copyWindows)
+        let resolution = ProfileRules.resolve(toolbar, windowTitle: title, profiles: profiles, copyWindows: copyWindows,
+                                              toolbars: knownWindows.map(\.toolbar))
         guard let id = resolution.profileID, let position = profiles.firstIndex(where: { $0.id == id }),
               let key = profiles[position].key, key != store.shownProfile else { return }
         latestPreview += 1
@@ -1168,11 +1233,16 @@ final class SafariProfiles {
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     self.countLikeWindows()
-                    let resolution = ProfileRules.resolve(toolbar, windowTitle: nil, profiles: self.profiles, copyWindows: [])
+                    if let number, case .profile = toolbar {
+                        self.knownWindows.removeAll { $0.number == number }
+                        self.knownWindows.append(ToolbarWindow(number: number, toolbar: toolbar))
+                    }
+                    let resolution = ProfileRules.resolve(toolbar, windowTitle: nil, profiles: self.profiles, copyWindows: [],
+                                                          toolbars: self.knownWindows.map(\.toolbar))
                     self.minimizing.windowAppeared(number: number, profile: resolution, createdAt: createdAt)
                     guard case .profile(let name, _) = toolbar, !name.isEmpty else { return }
                     if self.profiles.contains(where: { ProfileIdentifiers.sameName($0.name, name) }) {
-                        self.learnSymbols(from: [toolbar])
+                        self.learnSymbols()
                     } else {
                         self.lookUp(toolbar, because: "a window of a profile the list doesn't have")
                     }

@@ -43,10 +43,21 @@ nonisolated enum ProfileResolution: Equatable, Sendable {
 nonisolated struct ProfileResolver: Sendable {
     let profiles: [SafariProfile]
     let copyWindows: [CopyWindow]
+    /// Safari's windows' toolbars as last read, for a symbol changed in Settings (#46).
+    var toolbars: [ToolbarProfile] = []
 
     func callAsFunction(_ toolbar: ToolbarProfile, _ windowTitle: String?) -> ProfileResolution {
-        ProfileRules.resolve(toolbar, windowTitle: windowTitle, profiles: profiles, copyWindows: copyWindows)
+        ProfileRules.resolve(toolbar, windowTitle: windowTitle, profiles: profiles, copyWindows: copyWindows, toolbars: toolbars)
     }
+}
+
+/// One of Safari's windows as its toolbar says, for learning symbols (#46).
+nonisolated struct ToolbarWindow: Equatable, Sendable {
+    /// The window server's number: newer windows have higher ones. Nil when it couldn't be read.
+    let number: Int?
+    let toolbar: ToolbarProfile
+    /// Safari's title for it ("<profile> — <page>"), to tell which copy lists it. Never logged.
+    var title: String? = nil
 }
 
 /// A Safari window, for choosing the one a switch brings forward.
@@ -100,11 +111,16 @@ nonisolated enum ProfileRules {
 
     /// The profile a window's toolbar names. A name only one profile has decides. Profiles sharing
     /// a name are told apart, in this order, by:
-    /// 1. the symbol, once known, or by elimination when it's the only one whose symbol isn't known;
-    /// 2. the one copy listing the window, when its key is known to be one of theirs;
-    /// 3. the menu's ⌘N, which Safari gives the front window's profile (`newWindowShortcut` is that
+    /// 1. the one copy listing the window, when its key is known to be one of theirs. A copy's key can't
+    ///    change, but a symbol can, in Safari's Settings (#46);
+    /// 2. the symbol, once known, or by elimination when it's the only one whose symbol isn't known;
+    /// 3. a symbol none of them has (changed in Settings) by elimination: the profiles whose symbols other
+    ///    windows still show (`toolbars`, Safari's windows' toolbars) aren't this window's, so when one is
+    ///    left, it is;
+    /// 4. the menu's ⌘N, which Safari gives the front window's profile (`newWindowShortcut` is that
     ///    item's position, from a menu read made for this window), only as a last resort.
-    static func resolve(_ toolbar: ToolbarProfile, windowTitle: String?, profiles: [SafariProfile], copyWindows: [CopyWindow], newWindowShortcut: Int? = nil) -> ProfileResolution {
+    static func resolve(_ toolbar: ToolbarProfile, windowTitle: String?, profiles: [SafariProfile], copyWindows: [CopyWindow],
+                        toolbars: [ToolbarProfile] = [], newWindowShortcut: Int? = nil) -> ProfileResolution {
         guard case .profile(let name, let symbol) = toolbar else { return .noProfile }
         if name.isEmpty {
             // A profile button that names no profile: Safari without profiles.
@@ -117,16 +133,6 @@ nonisolated enum ProfileRules {
         if named.count == 1 {
             return .profile(named[0].id)
         }
-        if let symbol {
-            let same = named.filter { $0.symbol == symbol }
-            if same.count == 1 {
-                return .profile(same[0].id)
-            }
-            let unknown = named.filter { $0.symbol == nil }
-            if same.isEmpty, unknown.count == 1 {
-                return .profile(unknown[0].id)
-            }
-        }
         let namedIDs = Set(named.map(\.id))
         let othersKeys = Set(profiles.filter { !namedIDs.contains($0.id) }.compactMap(\.key))
         let keys = copiesListing(windowTitle: windowTitle, profileName: name, in: copyWindows, excluding: othersKeys)
@@ -136,10 +142,81 @@ nonisolated enum ProfileRules {
                 return .profile(byKey[0].id)
             }
         }
+        if let symbol {
+            let same = named.filter { $0.symbol == symbol }
+            if same.count == 1 {
+                return .profile(same[0].id)
+            }
+            let unknown = named.filter { $0.symbol == nil }
+            if same.isEmpty, unknown.count == 1 {
+                return .profile(unknown[0].id)
+            }
+            if same.isEmpty {
+                // Each symbol another window shows for the name, that one of them has, is still that one's.
+                var confirmed = Set<UUID>()
+                for other in toolbars {
+                    guard case .profile(let otherName, let otherSymbol?) = other, otherSymbol != symbol,
+                          ProfileIdentifiers.sameName(otherName, name) else { continue }
+                    let having = named.filter { $0.symbol == otherSymbol }
+                    if having.count == 1 { confirmed.insert(having[0].id) }
+                }
+                let left = named.filter { !confirmed.contains($0.id) }
+                if !confirmed.isEmpty, left.count == 1 {
+                    return .profile(left[0].id)
+                }
+            }
+        }
         if let newWindowShortcut, profiles.indices.contains(newWindowShortcut), namedIDs.contains(profiles[newWindowShortcut].id) {
             return .profile(profiles[newWindowShortcut].id)
         }
         return .ambiguous
+    }
+
+    // MARK: - The symbol a profile's button shows
+
+    /// The profiles with the symbols their windows' toolbars show. A profile's symbol changes in Safari's Settings, and
+    /// Safari may keep the old one in windows that were open then (#46), so when a profile's windows disagree its newest
+    /// window (the highest window number) decides, and the button doesn't flip as its windows come to the front in turn.
+    /// An older window doesn't decide while a newer one of the same name can't be placed yet, unless nothing else can.
+    ///
+    /// `known`: windows whose profile is already decided, by number (the docked window, which can be told apart by
+    /// more than this can). Others go by `resolve`, without guessing from other windows' symbols: an old icon in an
+    /// old window mustn't give another profile of the name its icon.
+    static func learnedSymbols(from windows: [ToolbarWindow], profiles: [SafariProfile], copyWindows: [CopyWindow],
+                               known: [Int: UUID] = [:]) -> [SafariProfile] {
+        var updated = profiles
+        var settled = Set<UUID>()
+        // Newest first; a window whose number isn't known last.
+        let newestFirst = windows.enumerated().sorted { a, b in
+            let (x, y) = (a.element.number ?? Int.min, b.element.number ?? Int.min)
+            return x != y ? x > y : a.offset < b.offset
+        }.map(\.element)
+        var waitForNewer = true
+        while true {
+            var learned = false
+            var unplaced: [String] = []
+            for window in newestFirst {
+                guard case .profile(let name, let symbol?) = window.toolbar, !name.isEmpty else { continue }
+                let id = window.number.flatMap { known[$0] }
+                    ?? resolve(window.toolbar, windowTitle: window.title, profiles: updated, copyWindows: copyWindows).profileID
+                guard let id else {
+                    unplaced.append(name)
+                    continue
+                }
+                guard !settled.contains(id) else { continue }
+                if waitForNewer, unplaced.contains(where: { ProfileIdentifiers.sameName($0, name) }) { continue }
+                settled.insert(id)
+                if let index = updated.firstIndex(where: { $0.id == id }), updated[index].symbol != symbol {
+                    updated[index].symbol = symbol
+                    // A symbol learned can tell other windows of the name apart.
+                    learned = true
+                }
+            }
+            if learned { continue }
+            guard waitForNewer else { break }
+            waitForNewer = false
+        }
+        return updated
     }
 
     // MARK: - When Side Tabs is off in a profile

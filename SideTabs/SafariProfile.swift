@@ -243,8 +243,10 @@ nonisolated struct ProfileListUpdate: Equatable {
     var addedFromWindows: [UUID] = []
     /// The read lacked them and nothing else shows them: kept until a second read agrees.
     var awaitingSecondRead: [UUID] = []
-    /// Gone: two reads agree, and nothing else shows them.
+    /// Gone: two reads agree, and nothing else shows them. Also the ones in `merged`.
     var removed: [UUID] = []
+    /// Second buttons for a profile the read lists (#46), whose copy and symbol went to it.
+    var merged: [UUID] = []
 
     /// The read agrees with everything else known; otherwise it's read again.
     var agrees: Bool {
@@ -260,10 +262,18 @@ extension ProfileList {
     /// copies. The bar never loses a profile because of one read:
     ///
     /// - A profile the read has, or a new one it lists, is taken as the menu says (`reconcile`).
-    /// - A profile the read lacks that an open window's toolbar or a live copy still shows is kept, in
-    ///   its place, with its symbol and key: the read came up short.
-    /// - A profile windows show that neither the read nor the list has is added at the end, from what
-    ///   its toolbar says. That repairs a profiles.json left with too few profiles.
+    /// - The menu decides names (#46). A name the read lists never gets a profile added from windows, whatever
+    ///   symbol they show: a profile's icon changes in Safari's Settings, and windows opened before may still
+    ///   show the old one. Nor does a window keep a profile of that name the read lacks: its live copy does, or
+    ///   else it goes when two reads agree.
+    /// - Only for a name the read doesn't list (a short read, #40), open windows count: a profile the list has
+    ///   by that name, which the read lacks, is kept in its place with its symbol and key; and a name, or more
+    ///   symbols of it than the list has profiles by it, are added at the end from what the toolbars say. That
+    ///   repairs a profiles.json left with too few profiles.
+    /// - A profile a live copy shows is kept too, unless it's a second button for a profile the read lists
+    ///   (#46, made by an earlier version when a profile's icon changed): when the read lists its name with one
+    ///   profile whose copy isn't known, and lacks no profile of another name, that profile is the same one. The
+    ///   duplicate's copy and symbol go to it, and the duplicate goes.
     /// - A profile the read lacks that nothing else shows goes only when a read at least
     ///   `secondReadAfter` after the first that lacked it agrees (`missingSince`), and `mayDrop` (not
     ///   while Safari or Side Tabs is starting). Until then it's kept.
@@ -271,32 +281,58 @@ extension ProfileList {
                        missingSince: [UUID: Date], now: Date, mayDrop: Bool) -> ProfileListUpdate {
         var profiles = reconcile(remembered: remembered, menu: menu)
         var update = ProfileListUpdate(profiles: [])
+        let readIDs = Set(profiles.map(\.id))
 
-        // A window shows a profile when its toolbar names it, with the same symbol once both are known.
-        func shows(_ name: String, _ symbol: String?, _ profile: SafariProfile) -> Bool {
-            ProfileIdentifiers.sameName(name, profile.name) && (symbol == nil || profile.symbol == nil || symbol == profile.symbol)
+        func listed(_ name: String) -> Bool {
+            menu.contains { !$0.name.isEmpty && ProfileIdentifiers.sameName($0.name, name) }
+        }
+        // What the windows show, by name: each name once, with the symbols seen for it.
+        var shown: [(name: String, symbols: [String])] = []
+        for toolbar in evidence.toolbars {
+            guard case .profile(let name, let symbol) = toolbar, !name.isEmpty else { continue }
+            if let index = shown.firstIndex(where: { ProfileIdentifiers.sameName($0.name, name) }) {
+                if let symbol, !shown[index].symbols.contains(symbol) { shown[index].symbols.append(symbol) }
+            } else {
+                shown.append((name, symbol.map { [$0] } ?? []))
+            }
         }
         var windowsShow = Set<UUID>()
         var unknown: [(name: String, symbol: String?)] = []
-        for toolbar in evidence.toolbars {
-            guard case .profile(let name, let symbol) = toolbar, !name.isEmpty,
-                  !profiles.contains(where: { shows(name, symbol, $0) }) else { continue }
-            let before = remembered.filter { shows(name, symbol, $0) }
-            if before.isEmpty {
-                if !unknown.contains(where: { ProfileIdentifiers.sameName($0.name, name) && $0.symbol == symbol }) {
-                    unknown.append((name, symbol))
-                }
-            } else {
-                before.forEach { windowsShow.insert($0.id) }
+        for group in shown where !listed(group.name) {
+            let kept = remembered.filter { !readIDs.contains($0.id) && ProfileIdentifiers.sameName($0.name, group.name) }
+            kept.forEach { windowsShow.insert($0.id) }
+            // The default keeps its name through a read that names no profile, so it counts too.
+            let have = profiles.filter { ProfileIdentifiers.sameName($0.name, group.name) } + kept
+            if have.isEmpty, group.symbols.isEmpty {
+                unknown.append((group.name, nil))
+                continue
+            }
+            // Symbols no profile of the name has, past as many profiles as the list has by it.
+            let unexplained = group.symbols.filter { symbol in !have.contains { $0.symbol == symbol } }
+            for symbol in unexplained.prefix(max(0, group.symbols.count - have.count)) {
+                unknown.append((group.name, symbol))
             }
         }
 
-        let readIDs = Set(profiles.map(\.id))
         for (index, profile) in remembered.enumerated() where !readIDs.contains(profile.id) {
+            // The read lacks a profile of another name too: it may be short (#40), and this a real profile.
+            let lacksOthers = remembered.contains { !readIDs.contains($0.id) && !ProfileIdentifiers.sameName($0.name, profile.name) }
             let keep: Bool
+            // The read's own profiles of the name, whose copy isn't known.
+            let sameNamed = profiles.indices.filter {
+                readIDs.contains(profiles[$0].id) && !profiles[$0].isDefault && profiles[$0].key == nil
+                    && ProfileIdentifiers.sameName(profiles[$0].name, profile.name)
+            }
             if windowsShow.contains(profile.id) {
                 update.keptForWindows.append(profile.id)
                 keep = true
+            } else if let key = profile.key, !profile.isDefault, listed(profile.name), !lacksOthers, sameNamed.count == 1 {
+                // A second button for the listed profile (#46): it takes over the duplicate's copy and symbol.
+                profiles[sameNamed[0]].key = key
+                if let symbol = profile.symbol { profiles[sameNamed[0]].symbol = symbol }
+                update.merged.append(profile.id)
+                update.removed.append(profile.id)
+                keep = false
             } else if let key = profile.key, evidence.liveKeys.contains(key) {
                 update.keptForCopies.append(profile.id)
                 keep = true
