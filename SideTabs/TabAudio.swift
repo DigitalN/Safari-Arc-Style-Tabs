@@ -14,10 +14,13 @@ nonisolated struct TabAudio: Equatable {
     let playing: [Int]
     /// Muted tabs, whether they make sound or not.
     let muted: [Int]
+    /// Tabs that aren't muted, whether they make sound or not.
+    let unmuted: [Int]
 
     init(_ tabs: [BrowserTab]) {
         playing = tabs.filter { $0.audible && !$0.muted }.map(\.id)
         muted = tabs.filter(\.muted).map(\.id)
+        unmuted = tabs.filter { !$0.muted }.map(\.id)
     }
 
     /// Whether a speaker shows.
@@ -47,6 +50,24 @@ nonisolated struct TabAudio: Equatable {
         }
         return nil
     }
+
+    /// What Mute Tabs or Unmute Tabs in a folder's menu does, open or closed, for every tab inside it that's open,
+    /// silent or not, so a tab can be muted before it plays: mutes each one that isn't muted, or unmutes them all when
+    /// they're all muted. Nothing, and no item in the menu, while none is open.
+    var menuClick: (tabIds: [Int], mute: Bool)? {
+        if !unmuted.isEmpty {
+            return (unmuted, true)
+        }
+        if !muted.isEmpty {
+            return (muted, false)
+        }
+        return nil
+    }
+
+    /// The menu item's name: "Tabs" for any number, like Close Tabs beside it.
+    var menuTitle: String? {
+        menuClick.map { $0.mute ? "Mute Tabs" : "Unmute Tabs" }
+    }
 }
 
 extension TabStore {
@@ -72,9 +93,21 @@ extension TabStore {
     /// the sidebar shows, or unmutes them all when they're all muted. Each shows at once (`setMuted`).
     @discardableResult
     func toggleMute(inFolder id: UUID) -> Bool {
+        setMuted(inFolder: id) { $0.click }
+    }
+
+    /// Mute Tabs or Unmute Tabs in a folder's menu (`TabAudio.menuClick`): mutes every tab inside it, at any depth,
+    /// that's open in the window the sidebar shows and isn't muted, playing or not, or unmutes them all when they're
+    /// all muted. Each shows at once (`setMuted`).
+    @discardableResult
+    func toggleMuteFromMenu(inFolder id: UUID) -> Bool {
+        setMuted(inFolder: id) { $0.menuClick }
+    }
+
+    private func setMuted(inFolder id: UUID, by rule: (TabAudio) -> (tabIds: [Int], mute: Bool)?) -> Bool {
         guard let selection = shownWindow, let folder = folder(id) else { return false }
         let tabs = folder.children.flattenedBookmarks.compactMap(openTab(for:))
-        guard let click = TabAudio(tabs).click else { return false }
+        guard let click = rule(TabAudio(tabs)) else { return false }
         let changing = Set(click.tabIds)
         for tab in tabs where changing.contains(tab.id) {
             setMuted(click.mute, tab: tab, instance: selection.instance)

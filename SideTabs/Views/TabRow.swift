@@ -188,9 +188,8 @@ struct TabRow: View {
             .disabled(tab.url == nil)
         Button("Duplicate Tab") { store.duplicate(tab, instance: instance) }
         Button("Reload Tab") { store.reload(tab, instance: instance) }
-        if tab.audible || tab.muted {
-            Button(tab.muted ? "Unmute Tab" : "Mute Tab") { store.setMuted(!tab.muted, tab: tab, instance: instance) }
-        }
+        // Always, like Reload Tab, so a tab can be muted before it plays (#89).
+        Button(tab.muted ? "Unmute Tab" : "Mute Tab") { store.setMuted(!tab.muted, tab: tab, instance: instance) }
         Divider()
         Button("Close Tab") { store.close([tab], instance: instance) }
         Button("Close Other Tabs") { store.closeOtherTabs(than: tab, instance: instance, bookmarksShown: settings.showBookmarks) }

@@ -5,7 +5,7 @@ import SwiftUI
 /// (SidebarPanel). While it's collapsed, a count on the right says how many tabs of the items inside are open in this
 /// window: those tabs aren't listed under Tabs (#25), so without it they'd be shown nowhere. For the same reason, while
 /// any of them plays sound or is muted, a speaker beside the count shows it, and a click on it mutes or unmutes them
-/// (#89).
+/// (#89). Mute Tabs in its menu, open or closed, works on every open tab inside, silent or not (`TabAudio.menuClick`).
 struct FolderRow: View {
     let folder: PinnedFolder
     let depth: Int
@@ -126,7 +126,7 @@ struct FolderRow: View {
             onClick: released
         )
         .onSidebarTop { rowTop = $0 }
-        .contextMenu { FolderMenu(folder: folder, list: list, hasOpenTabs: !openTabs.isEmpty) }
+        .contextMenu { FolderMenu(folder: folder, list: list, openTabs: openTabs) }
         .help(folder.name)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(folder.name)
@@ -147,15 +147,19 @@ struct FolderRow: View {
 struct FolderMenu: View {
     let folder: PinnedFolder
     let list: BookmarkList
-    /// Whether any item inside it, at any depth, has a tab open in the window the sidebar shows.
-    let hasOpenTabs: Bool
+    /// The tabs of the items inside it, at any depth, that are open in the window the sidebar shows.
+    let openTabs: [BrowserTab]
     @Environment(TabStore.self) private var store
 
     var body: some View {
         Button("Rename…") { store.beginRename(.folder(folder.id)) }
         Button("New Folder") { store.newFolder(in: list, .inside(folder.id)) }
         Divider()
-        if hasOpenTabs {
+        // Silent tabs too, so they can be muted before they play (#89).
+        if let mute = TabAudio(openTabs).menuTitle {
+            Button(mute) { store.toggleMuteFromMenu(inFolder: folder.id) }
+        }
+        if !openTabs.isEmpty {
             Button("Close Tabs") { store.closeTabs(inFolder: folder.id) }
         }
         Button("Delete Folder") { store.deleteFolder(folder.id) }

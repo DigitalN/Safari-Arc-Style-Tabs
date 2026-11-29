@@ -4188,6 +4188,23 @@ do {
 }
 
 do {
+    // Mute Tabs and Unmute Tabs in a folder's menu: every open tab, silent or not, so one can be muted before it plays.
+    let allSilent = TabAudio([audioTab(1, audible: false, muted: false), audioTab(2, audible: false, muted: false)])
+    check(allSilent.menuClick?.tabIds == [1, 2] && allSilent.menuClick?.mute == true && allSilent.menuTitle == "Mute Tabs",
+          "a folder whose open tabs are all silent offers Mute Tabs, for all of them")
+    let someMuted = TabAudio([audioTab(1, audible: false, muted: true), audioTab(2, audible: true, muted: false),
+                              audioTab(3, audible: false, muted: false)])
+    check(someMuted.menuClick?.tabIds == [2, 3] && someMuted.menuClick?.mute == true && someMuted.menuTitle == "Mute Tabs",
+          "with some muted, Mute Tabs mutes the rest, playing or not")
+    let allMuted = TabAudio([audioTab(1, audible: false, muted: true), audioTab(2, audible: true, muted: true)])
+    check(allMuted.menuClick?.tabIds == [1, 2] && allMuted.menuClick?.mute == false && allMuted.menuTitle == "Unmute Tabs",
+          "with all muted, Unmute Tabs unmutes them all")
+    let noneOpen = TabAudio([])
+    check(noneOpen.menuClick == nil && noneOpen.menuTitle == nil, "with none open, there's no item")
+    check(TabAudio([audioTab(1, audible: false, muted: false)]).menuTitle == "Mute Tabs", "it says Tabs for one, like Close Tabs")
+}
+
+do {
     // In the store: a pinned row's and a favorite's speaker and menu, and a collapsed folder's speaker at any depth.
     let spaces = Spaces()
     let store = spaces.store
@@ -4273,6 +4290,36 @@ do {
     check(!store.toggleBookmarkTabMute(loose.id), "a closed item has no tab to mute")
     store.reloadBookmarkTab(loose.id)
     check(spaces.commands.count == sent, "nor to reload")
+
+    // Mute Tabs in the folder's menu, open or closed: silent tabs too, at any depth.
+    spaces.audible = []
+    spaces.muted = []
+    spaces.show(.personal)
+    store.setFolderOpen(folder, true)
+    let fromMenu = mutes(spaces.commands).count
+    check(store.toggleMuteFromMenu(inFolder: folder), "Mute Tabs in an open folder's menu, with every tab silent")
+    check(store.openTab(for: top)?.muted == true && store.openTab(for: deep)?.muted == true, "mutes each open tab inside at once, two folders down too")
+    check(Set(mutes(spaces.commands).dropFirst(fromMenu).map(\.tabId)) == [10, 11] && mutes(spaces.commands).dropFirst(fromMenu).allSatisfy(\.muted),
+          "and asks Safari to mute each")
+    spaces.muted = [11]
+    spaces.show(.personal)
+    store.setFolderOpen(folder, false)
+    let some = mutes(spaces.commands).count
+    check(store.toggleMuteFromMenu(inFolder: folder) && mutes(spaces.commands).dropFirst(some).map(\.tabId) == [10],
+          "in a closed folder with one muted, it mutes only the other")
+    spaces.muted = [10, 11]
+    spaces.show(.personal)
+    let all = mutes(spaces.commands).count
+    check(store.toggleMuteFromMenu(inFolder: folder) && store.openTab(for: top)?.muted == false && store.openTab(for: deep)?.muted == false,
+          "with all muted, Unmute Tabs unmutes them all at once")
+    check(Set(mutes(spaces.commands).dropFirst(all).map(\.tabId)) == [10, 11] && mutes(spaces.commands).dropFirst(all).allSatisfy { !$0.muted },
+          "and asks Safari to unmute each")
+    spaces.muted = []
+    spaces.show(.personal)
+    store.closeBookmarkTab(top.id)
+    store.closeBookmarkTab(deep.id)
+    let none = spaces.commands.count
+    check(!store.toggleMuteFromMenu(inFolder: folder) && spaces.commands.count == none, "with no tab open inside, it does nothing")
 }
 
 // MARK: - Closing Pinned's folders when Safari opens (#90)
