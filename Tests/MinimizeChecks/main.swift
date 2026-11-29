@@ -367,6 +367,31 @@ do {
     check(asides(of: missingURL).isEmpty, "a missing file makes no copy aside")
 }
 
+// Hand-written coding (#59) has to name every property: one added later with a default is otherwise neither saved nor read.
+do {
+    /// Whether every stored property of `value` is filled in: no nil, no empty list. A property added later with a
+    /// default would be left out here, and fail this until the check fills it in.
+    func filled(_ value: Any) -> Bool {
+        Mirror(reflecting: value).children.allSatisfy { child in
+            let inner = Mirror(reflecting: child.value)
+            switch inner.displayStyle {
+            case .optional?, .collection?, .dictionary?, .set?: return !inner.children.isEmpty
+            default: return true
+            }
+        }
+    }
+    /// Whether `value` comes back the same through its own encoder and decoder. Compared as text, so every stored
+    /// property counts, those Equatable doesn't cover too.
+    func roundTrips<T: Codable>(_ value: T) -> Bool {
+        guard let data = try? JSONEncoder().encode(value), let back = try? JSONDecoder().decode(T.self, from: data) else { return false }
+        return String(describing: back) == String(describing: value)
+    }
+    let full = MinimizedWindowsFile(safariProcessIdentifier: 7, currentProfile: home,
+                                    windows: [MinimizedWindow(number: 1, uuid: "U", profile: work, usedLast: true)])
+    check(Mirror(reflecting: full).children.count == 3 && filled(full) && roundTrips(full),
+          "MinimizedWindowsFile: every property is saved and read (update its CodingKeys, init(from:), encode(to:) and this check for a new one)")
+}
+
 // MARK: - A window's UUID
 
 do {

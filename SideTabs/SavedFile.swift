@@ -110,6 +110,8 @@ extension KeyedDecodingContainer {
 /// fails only when it isn't a list at all.
 nonisolated struct LenientList<Element: Decodable>: Decodable {
     var elements: [Element] = []
+    /// How many entries were left out.
+    var dropped = 0
 
     init(from decoder: Decoder) throws {
         var container = try decoder.unkeyedContainer()
@@ -117,6 +119,8 @@ nonisolated struct LenientList<Element: Decodable>: Decodable {
             // An entry never fails to decode, so the container always moves on to the next.
             if let element = try container.decode(Entry.self).value {
                 elements.append(element)
+            } else {
+                dropped += 1
             }
         }
     }
@@ -176,6 +180,14 @@ nonisolated enum SavedFile {
 
     private static let guards = Mutex<[String: Guard]>([:])
 
+    /// Where the rolling backups are written, one after another.
+    private static let backups = DispatchQueue(label: "com.digitaln.sidetabs.saved-backups", qos: .utility)
+
+    /// Waits until every backup asked for so far is written. For the checks.
+    static func waitForBackups() {
+        backups.sync {}
+    }
+
     private static func guardKey(_ url: URL) -> String {
         url.standardizedFileURL.path(percentEncoded: false)
     }
@@ -183,7 +195,7 @@ nonisolated enum SavedFile {
     /// Reads the file at `url` as `T`, whose decoder should read leniently and note what it drops in the decoder's
     /// `savedFileReport`. Nil when there's no file, or it can't be read at all. Logs what was read, by key names
     /// and counts, and arms the guard on the file's next save when anything was lost. `rollingBackup`: after a read
-    /// that dropped nothing, the file is also copied to `<name>.bak`, over the last one.
+    /// that dropped nothing, the file is also copied to `<name>.bak`, over the last one, on a utility queue.
     static func load<T: Decodable>(_ type: T.Type, from url: URL, rollingBackup: Bool = false) -> (value: T?, report: SavedFileReport) {
         let file = url.lastPathComponent
         let report = SavedFileReport()
@@ -218,10 +230,14 @@ nonisolated enum SavedFile {
             setGuard(.clear, for: url)
             log.notice("\(file, privacy: .public) read: \(report.summary, privacy: .public)")
             if rollingBackup {
-                do {
-                    try data.write(to: backupURL(of: url), options: .atomic)
-                } catch {
-                    log.error("\(file, privacy: .public) couldn't be backed up (error \((error as NSError).code))")
+                // From the bytes already read, off the thread that's launching. Nothing else writes the .bak.
+                let backup = backupURL(of: url)
+                backups.async {
+                    do {
+                        try data.write(to: backup, options: .atomic)
+                    } catch {
+                        log.error("\(file, privacy: .public) couldn't be backed up (error \((error as NSError).code))")
+                    }
                 }
             }
         }

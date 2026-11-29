@@ -695,12 +695,49 @@ do {
     check(asides(of: unreadableURL).first.flatMap { try? Data(contentsOf: $0) } == Data("{ \"profiles\": [".utf8),
           "and is copied aside before it's saved over")
 
+    file = good()
+    var order = file["order"] as! [[String: Any]]
+    order[1]["id"] = "not an id"
+    file["order"] = order
+    let fromBadPlace = ProfilesFile.read(from: place(file, "profiles"))
+    check(fromBadPlace.order?.map(\.id) == [ids[2], ids[1]], "one bad place in the order loses only itself")
+    check(ProfileOrder.merged(fromBadPlace.order, with: fromBadPlace.profiles)?.map(\.id).sorted { $0.uuidString < $1.uuidString } == ids.sorted { $0.uuidString < $1.uuidString }
+          && ProfileOrder.merged(fromBadPlace.order, with: fromBadPlace.profiles)?.prefix(2).map(\.id) == [ids[2], ids[1]],
+          "the others keep their order, and the profile it was for is put back")
+    file["order"] = [["id": "not an id"]]
+    check(ProfilesFile.read(from: place(file, "profiles")).order == nil, "an order with no place that can be read is no order")
+
     let missingURL = folder.appending(path: "missing-profiles.json")
     check(ProfilesFile.read(from: missingURL).profiles.isEmpty, "no file: no profiles")
     try? ProfilesFile.save(fromGood.profiles, to: missingURL)
     check(asides(of: missingURL).isEmpty, "a missing file makes no copy aside")
     let saved = (try? JSONSerialization.jsonObject(with: Data(contentsOf: missingURL))) as? [String: Any] ?? [:]
     check(Set(saved.keys) == ["profiles", "order"], "every key is saved, an order not chosen yet as null")
+}
+
+// Hand-written coding (#59) has to name every property: one added later with a default is otherwise neither saved nor read.
+do {
+    /// Whether every stored property of `value` is filled in: no nil, no empty list. A property added later with a
+    /// default would be left out here, and fail this until the check fills it in.
+    func filled(_ value: Any) -> Bool {
+        Mirror(reflecting: value).children.allSatisfy { child in
+            let inner = Mirror(reflecting: child.value)
+            switch inner.displayStyle {
+            case .optional?, .collection?, .dictionary?, .set?: return !inner.children.isEmpty
+            default: return true
+            }
+        }
+    }
+    /// Whether `value` comes back the same through its own encoder and decoder. Compared as text, so every stored
+    /// property counts, those Equatable doesn't cover too.
+    func roundTrips<T: Codable>(_ value: T) -> Bool {
+        guard let data = try? JSONEncoder().encode(value), let back = try? JSONDecoder().decode(T.self, from: data) else { return false }
+        return String(describing: back) == String(describing: value)
+    }
+    let full = ProfilesFile(profiles: [SafariProfile(name: "P", isDefault: false, symbol: "star", key: ProfileKey(rawValue: "K"))],
+                            order: [ProfileOrder.Place(id: UUID(), key: ProfileKey(rawValue: "K"))])
+    check(Mirror(reflecting: full).children.count == 2 && filled(full) && roundTrips(full),
+          "ProfilesFile: every property is saved and read (update its CodingKeys, init(from:), encode(to:) and this check for a new one)")
 }
 
 // MARK: - The user's order of the buttons (#88)

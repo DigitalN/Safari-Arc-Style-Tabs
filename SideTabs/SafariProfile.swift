@@ -332,8 +332,9 @@ nonisolated struct ProfilesFile: Codable, Equatable {
     /// In Safari's order.
     var profiles: [SafariProfile]
     /// The order the user put the profiles in (#88, ProfileOrder). Nil until the user moves a profile (saved as
-    /// null), and optional so a version without it still reads the file. Read as a whole: a damaged order is
-    /// dropped, and the profiles show in Safari's order, rather than losing the file.
+    /// null), and optional so a version without it still reads the file. Read place by place (#59): a place that
+    /// can't be read is left out, and `ProfileOrder.merged` puts its profile back. An order that isn't a list, or
+    /// whose every place can't be read, is dropped, and the profiles show in Safari's order, rather than losing the file.
     var order: [ProfileOrder.Place]?
 
     private enum CodingKeys: String, CodingKey {
@@ -345,13 +346,15 @@ nonisolated struct ProfilesFile: Codable, Equatable {
         self.order = order
     }
 
-    /// Profile by profile (#59): one this build can't read is left out, and the others keep their places in the
-    /// order. What's left out is noted in the read's report (`SavedFile`).
+    /// Profile by profile and place by place (#59): one this build can't read is left out, and the others keep their
+    /// places in the order. What's left out is noted in the read's report (`SavedFile`).
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let report = decoder.savedFileReport
         profiles = container.lenientList(SafariProfile.self, forKey: .profiles, report: report) ?? []
-        order = container.lenient([ProfileOrder.Place].self, forKey: .order, report: report)
+        order = container.lenient(LenientList<ProfileOrder.Place>.self, forKey: .order, report: report).flatMap { read in
+            read.elements.isEmpty && read.dropped > 0 ? nil : read.elements
+        }
         report?.noteCount("profiles", profiles.count)
         report?.noteCount("order", order?.count ?? 0)
     }

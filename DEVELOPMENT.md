@@ -300,9 +300,10 @@ key; the flat `pinned` key is still written, with every pinned item in display o
 without folders can still read the file, and a file without `pinnedTree` loads from it.
 
 state.json, profiles.json and minimized-windows.json are read key by key and entry by entry (`SavedFile`, #59), so
-something a build can't read, like a node of a kind it doesn't know, costs only itself. A newer key that can't be
-read falls back to its older twin: `pinnedTree` to the flat `pinned` list (the folders are lost), `favorites` to
-`bookmarks`. Every save writes every key, empty (or null) rather than left out. A file that's there but can't be read,
+something a build can't read, like a node of a kind it doesn't know, costs only itself. A folder with a field it
+can't read keeps its place and its items. What the newer key loses its older twin gives back: a pinned item missing
+from `pinnedTree` that the flat `pinned` list has goes back at the end of its list (the folders are lost), and so does
+a default-profile favorite from `bookmarks`. Every save writes every key, empty (or null) rather than left out. A file that's there but can't be read,
 or was read with anything left out, is copied aside before the first save over it, as
 `state unreadable <yyyy-MM-dd at HH.mm.ss>.json` (likewise `profiles unreadable …` and `minimized-windows unreadable …`),
 beside it. Side Tabs never reads those copies: they're there to put back by hand. If the copy fails, that file isn't

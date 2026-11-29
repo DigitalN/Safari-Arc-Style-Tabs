@@ -1773,6 +1773,7 @@ do {
     let goodURL = place(good())
     let goodBytes = try! Data(contentsOf: goodURL)
     let fromGood = load(goodURL)
+    SavedFile.waitForBackups()
     check(keepsLists(fromGood) && fromGood.cleanup.closedTabs.count == 1 && fromGood.cleanup.lastViewed.count == 1, "a good file loads whole")
     check((try? Data(contentsOf: SavedFile.backupURL(of: goodURL))) == goodBytes, "a file read with nothing dropped is copied to state.json.bak at launch")
     check(SavedFile.backupURL(of: goodURL).lastPathComponent == "\(goodURL.lastPathComponent).bak", "named <file>.bak, one for the file")
@@ -1794,6 +1795,7 @@ do {
     let fromBadTab = load(badTabURL)
     check(keepsLists(fromBadTab), "one bad closed tab keeps every list")
     check(fromBadTab.cleanup.closedTabs.map(\.title) == ["c1"] && fromBadTab.cleanup.lastViewed.count == 1, "and the other closed tabs and the clocks")
+    SavedFile.waitForBackups()
     check(asides(of: badTabURL).isEmpty && !FileManager.default.fileExists(atPath: SavedFile.backupURL(of: badTabURL).path(percentEncoded: false)),
           "nothing is copied before a save, and a file read with something dropped doesn't become state.json.bak")
     fromBadTab.save()
@@ -1836,6 +1838,39 @@ do {
     state["pinnedTree"] = trees
     let fromFolder = load(place(state))
     check(keepsLists(fromFolder) && fromFolder.folder(folderID)?.isOpen == false, "a folder without open keeps its children, closed")
+
+    // Items inside a node this build can't read come back from the flat pinned list, at the end, and stay in both keys.
+    func withDefaultTree(_ second: [String: Any]) -> [String: Any] {
+        var state = good()
+        var trees = state["pinnedTree"] as! [String: Any]
+        trees["default"] = [["bookmark": item(pin1, "p1")], second]
+        state["pinnedTree"] = trees
+        return state
+    }
+    let containerURL = place(withDefaultTree(["group": ["id": UUID().uuidString, "children": [["bookmark": item(pin2, "p2")]]]]))
+    let fromContainer = load(containerURL)
+    check(fromContainer.pinnedTree(in: .pinned(.defaultProfile)).map(\.id) == [pin1, pin2] && titles(fromContainer, .pinned(otherKey)) == ["po"],
+          "an unknown container node loses itself, not the items in it: they come back from the flat list, at the end")
+    fromContainer.save()
+    let containerSaved = saved(containerURL)
+    check(count(containerSaved, "pinned") == 3 && (containerSaved["pinnedTree"] as? [String: [Any]])?["default"]?.count == 2,
+          "and the next save keeps them, in both keys")
+    let badName = load(place(withDefaultTree(["folder": ["id": folderID.uuidString, "name": 42, "open": true, "children": [["bookmark": item(pin2, "p2")]]]])))
+    check(keepsLists(badName) && badName.folder(folderID)?.name == "" && badName.folder(folderID)?.isOpen == true,
+          "a folder whose name can't be read keeps its place and its items, named \"\"")
+    let badID = load(place(withDefaultTree(["folder": ["id": "not an id", "name": "F", "open": true, "children": [["bookmark": item(pin2, "p2")]]]])))
+    let badIDTree = badID.pinnedTree(in: .pinned(.defaultProfile))
+    check(badIDTree.count == 2 && badIDTree.allFolders.first?.name == "F" && badIDTree.allFolders.first?.children.map(\.id) == [pin2],
+          "a folder whose id can't be read gets a new one, and keeps its items")
+    let badChildren = load(place(withDefaultTree(["folder": ["id": folderID.uuidString, "name": "F", "open": true, "children": ["not": "a list"]]])))
+    check(badChildren.pinnedTree(in: .pinned(.defaultProfile)).map(\.id) == [pin1, folderID, pin2] && badChildren.folder(folderID)?.children.isEmpty == true,
+          "a folder whose children aren't a list keeps itself, and its items come back from the flat list")
+    state = good()
+    var someFavorites = state["favorites"] as! [String: Any]
+    someFavorites["default"] = [item(fav1, "f1"), ["id": fav2.uuidString, "url": "https://example.com/f2"]]
+    state["favorites"] = someFavorites
+    let fromBadFavorite = load(place(state))
+    check(keepsLists(fromBadFavorite), "a favorite that can't be read comes back from bookmarks")
 
     // A newer key that can't be read falls back to its older twin.
     state = good()
@@ -1880,6 +1915,7 @@ do {
         let url = place(Data(broken.utf8))
         let store = load(url)
         check(store.bookmarkLists.all.isEmpty, "\(label): nothing loads")
+        SavedFile.waitForBackups()
         check(asides(of: url).isEmpty && !FileManager.default.fileExists(atPath: SavedFile.backupURL(of: url).path(percentEncoded: false)),
               "\(label): nothing is copied before a save, and no state.json.bak")
         send(store, snapshotObject(seq: 1, active: 1))
@@ -1918,6 +1954,7 @@ do {
     let missingURL = folder.appending(path: "missing.json")
     let fromMissing = load(missingURL)
     fromMissing.save()
+    SavedFile.waitForBackups()
     check(asides(of: missingURL).isEmpty && !FileManager.default.fileExists(atPath: SavedFile.backupURL(of: missingURL).path(percentEncoded: false)),
           "a missing file makes no copy aside and no state.json.bak")
     check(Set(saved(missingURL).keys) == everyKey, "and the first save makes the file")
@@ -1950,6 +1987,46 @@ do {
           "no file and an unreadable one are told apart")
 
     try? FileManager.default.removeItem(at: folder)
+}
+
+// Hand-written coding (#59) has to name every property: one added later with a default is otherwise neither saved nor
+// read, and nothing fails. Each type here is filled in completely, its properties counted, and round-tripped.
+do {
+    /// Whether every stored property of `value` is filled in: no nil, no empty list. A property added later with a
+    /// default would be left out here, and fail this until the check fills it in.
+    func filled(_ value: Any) -> Bool {
+        Mirror(reflecting: value).children.allSatisfy { child in
+            let inner = Mirror(reflecting: child.value)
+            switch inner.displayStyle {
+            case .optional?, .collection?, .dictionary?, .set?: return !inner.children.isEmpty
+            default: return true
+            }
+        }
+    }
+    /// Whether `value` comes back the same through its own encoder and decoder. Compared as text, so every stored
+    /// property counts, those Equatable doesn't cover too.
+    func roundTrips<T: Codable>(_ value: T) -> Bool {
+        guard let data = try? JSONEncoder().encode(value), let back = try? JSONDecoder().decode(T.self, from: data) else { return false }
+        return String(describing: back) == String(describing: value)
+    }
+    let now = Date(timeIntervalSinceReferenceDate: 800_000_000)
+    let item = Bookmark(title: "t", url: "https://example.com/t", faviconURL: "https://example.com/i")
+    let inner = PinnedFolder(name: "Inner", isOpen: false, children: [.bookmark(Bookmark(title: "u", url: "https://example.com/u", faviconURL: "x"))])
+    let folder = PinnedFolder(name: "Outer", isOpen: true, children: [.folder(inner)])
+    check(Mirror(reflecting: folder).children.count == 4 && filled(folder) && roundTrips(folder),
+          "PinnedFolder: every property is saved and read (update its init(from:) and this check for a new one)")
+    let closed = ClosedTab(title: "c", customName: "n", url: "https://example.com/c", faviconURL: "f", closedAt: now, profile: "p")
+    check(filled(closed), "the closed tab below is filled in")
+    let cleanupSaved = TabCleanup.Saved(lastViewed: [.init(instance: "i", tabId: 1, at: now)], closedTabs: [closed], savedAt: now)
+    check(Mirror(reflecting: cleanupSaved).children.count == 3 && filled(cleanupSaved) && roundTrips(cleanupSaved),
+          "TabCleanup.Saved: every property is saved and read (update its CodingKeys and init(from:) for a new one)")
+    let state = TabStore.SavedState(
+        cleanup: cleanupSaved, bookmarks: [item], favorites: ["default": [item]], pinned: ["default": [item]],
+        pinnedTree: ["default": [.bookmark(item), .folder(folder)]],
+        names: [TabStore.SavedName(instance: "i", tabId: 1, name: CustomName(name: "n", url: "u"))],
+        orphanNames: ["u": "n"], bookmarkTabs: [BookmarkTabs.Saved(instance: "i", tabId: 1, bookmark: item.id)], instances: ["i"])
+    check(Mirror(reflecting: state).children.count == 9 && filled(state) && roundTrips(state),
+          "SavedState: every property is saved and read (update its CodingKeys, init(from:), encode(to:) and this check for a new one)")
 }
 
 // MARK: - Favorites and a Pinned list for each profile (#34, #38)

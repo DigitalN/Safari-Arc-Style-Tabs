@@ -21,14 +21,14 @@ struct PinnedFolder: Codable, Equatable, Identifiable {
 }
 
 extension PinnedFolder {
-    /// Read leniently (#59): a folder needs its id and name, but whether it's open and each of its children are read
-    /// one by one, so a folder doesn't lose what's inside it to one entry this build can't read. A missing or
-    /// unreadable `open` loads closed, and is noted in the read's report like a child left out.
+    /// Read field by field (#59), so a folder never loses what's inside it to one field or child this build can't
+    /// read: a missing or unreadable id is a new one, a name is "", `open` is closed, and each child is read on its
+    /// own. Each is noted in the read's report. Only something that isn't an object at all isn't a folder.
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let report = decoder.savedFileReport
-        id = try container.decode(UUID.self, forKey: .id)
-        name = try container.decode(String.self, forKey: .name)
+        id = container.lenient(UUID.self, forKey: .id, report: report, expected: true) ?? UUID()
+        name = container.lenient(String.self, forKey: .name, report: report, expected: true) ?? ""
         isOpen = container.lenient(Bool.self, forKey: .isOpen, report: report, expected: true) ?? false
         children = container.lenient(LenientList<PinnedNode>.self, forKey: .children, report: report, expected: true)?.elements ?? []
     }
