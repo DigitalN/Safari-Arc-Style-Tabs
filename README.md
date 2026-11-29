@@ -27,11 +27,15 @@ Apple, so Apple hasn't checked it; all of its code is on this page.
 - **Tabs**: click to switch, ✕ or middle-click to close, right-click for more.
 - **Spaces**: a button for each Safari profile at the bottom of the sidebar. Click one to
   switch to that profile's window in the same spot. Swipe left or right on the sidebar to
-  switch profiles.
+  switch profiles. Right-click a button to move it, or set the order in Settings.
 - **Favorites and Pinned**: your sites as tiles at the top, and a Pinned list below, for
   each profile. An opened one keeps its tab; − closes it, back to the saved page.
 - **Folders**: right-click in Pinned and choose New Folder, then drag sites in. Folders can
-  hold folders.
+  hold folders, and can close each time Safari opens.
+- **Mute**: click the speaker on anything playing sound, or right-click a tab, site or
+  folder to mute it before it plays.
+- **Import from Arc**: brings each Arc space's favorites and pinned tabs into the Safari
+  profile you choose, in Settings.
 - **Drag to reorder** tabs, favorites and pinned sites. Drag a tab up to keep it, or a
   pinned site down to Tabs to unpin it with its tab still open.
 - **Rename tabs**: double-click a tab to give it your own name.
