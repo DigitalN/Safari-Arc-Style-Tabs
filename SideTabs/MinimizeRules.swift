@@ -549,6 +549,21 @@ nonisolated enum MinimizeRules {
         return !isLandingOfAnother(landingProfile, current: current)
     }
 
+    /// The fresh front window (`freshFront`) as far as the user is concerned: none when its arrival is Side Tabs' own
+    /// doing (`landingProfile`, any profile: a switch's target or a sweep's bring-back landing, or landed less than
+    /// `StepTiming.landingGrace` ago), since Safari makes the window that lands main and the tracker docks to it. Such a
+    /// landing doesn't count as a click: it neither stops a sweep, nor is spared, nor blocks a raise (live test, 16:14).
+    static func userFront(_ fresh: PublishedFront?, landingProfile: UUID?) -> PublishedFront? {
+        landingProfile == nil ? fresh : nil
+    }
+
+    /// Whether to watch a confirmed bring-back a little longer before deciding about the raise: Safari makes the
+    /// window main a moment after it first reads open (the 16:14 live test). `mainLooks`: looks after the first that
+    /// read it open.
+    static func watchesLanding(main: Bool, mainLooks: Int) -> Bool {
+        !main && mainLooks < StepTiming.landingMainLooks
+    }
+
     /// Whether the front window's arrival is Side Tabs' own doing for another profile than `current`: a switch's
     /// target or a sweep's bring-back still landing, or landed a moment ago. Such a landing neither changes the current
     /// profile nor stops a sweep.
@@ -776,6 +791,9 @@ nonisolated enum StepTiming {
     static let incompleteReadDelay: TimeInterval = 0.3
     /// How long after its bring-back landed a window still counts as Side Tabs' doing.
     static let landingGrace: TimeInterval = 1
+    /// After a bring-back first reads open, how many more looks (`lookInterval` apart) wait for Safari to make it
+    /// main, before the sweep decides whether to raise its front window over it.
+    static let landingMainLooks = 2
     /// While a set's animation plays, a background read or a sweep that would wait on Safari looks again this soon.
     static let busyRetry: TimeInterval = 0.05
 }

@@ -1042,6 +1042,40 @@ do {
           "nothing is raised over the sweep's own front window")
 }
 
+// MARK: - The sweep's own landings aren't clicks (live test, 16:14)
+
+do {
+    // A switch from 2 to 1: the target 21520 is main; the sweep brings back 21517, 21518 and 21519. The last lands,
+    // Safari makes it main a moment after it reads open, and the tracker docks to it.
+    let target = 21520, last = 21519
+    let restored: Set<Int> = [21517, 21518, 21519]
+    let published = PublishedFront(number: last, profile: home, resolved: true)
+    let fresh = MinimizeRules.freshFront(published, dockedAtRequest: 21600, sweepFront: target)
+    check(fresh?.number == last, "the landed window is published as the front window, docked since the sweep was asked for")
+    check(!MinimizeRules.raisesAfterLanding(front: target, landed: last, landedIsMain: true, restored: restored, freshFront: fresh),
+          "taken for the user's click, it would block the raise, as it did in the live test")
+    let user = MinimizeRules.userFront(fresh, landingProfile: home)
+    check(user == nil, "a window whose landing Side Tabs caused is no click of the user's")
+    check(MinimizeRules.raisesAfterLanding(front: target, landed: last, landedIsMain: true, restored: restored, freshFront: user),
+          "so the raise after its landing happens")
+    check(MinimizeRules.raisesFront(target, main: last, restored: restored)
+          && MinimizeRules.raisesAfterLanding(front: target, landed: last, landedIsMain: true, restored: restored, freshFront: user),
+          "and so does the one at the end")
+    check(!MinimizeRules.frontStopsSweep(current: work, front: MinimizeRules.userFront(PublishedFront(number: last, profile: home, resolved: true), landingProfile: home),
+                                         windows: [window(last, .profile(home))]),
+          "nor does a landing stop a sweep, of whichever profile")
+    check(!MinimizeRules.isSpared(last, front: user), "nor is it spared")
+    check(MinimizeRules.userFront(fresh, landingProfile: nil)?.number == last, "a window the user brought forward is still theirs")
+
+    // Safari makes the window main a moment after it first reads open: the sweep watches a couple more looks.
+    check(MinimizeRules.watchesLanding(main: false, mainLooks: 0) && MinimizeRules.watchesLanding(main: false, mainLooks: 1),
+          "a bring-back that reads open but not main yet is looked at again")
+    check(!MinimizeRules.watchesLanding(main: false, mainLooks: StepTiming.landingMainLooks), "for a couple of looks")
+    check(!MinimizeRules.watchesLanding(main: true, mainLooks: 0), "and decided at once once it's main")
+    check(Double(StepTiming.landingMainLooks) * StepTiming.lookInterval + StepTiming.beat < StepTiming.landingGrace,
+          "the watch and the beat fit within the landing grace, so the end raise still sees the landing as Side Tabs'")
+}
+
 if failures > 0 {
     print("\(failures) minimize check(s) failed")
     exit(1)

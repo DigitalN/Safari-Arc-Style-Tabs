@@ -509,6 +509,10 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
         var resends = 0
         /// A bring-back of a window still on its way into the Dock (#53).
         let keepListed: Bool
+        /// When the bring-back was confirmed: its landing is watched for Safari making it main.
+        var landedAt: Date?
+        /// Looks at the landed window since.
+        var mainLooks = 0
     }
 
     /// What a step asks of the run next.
@@ -710,7 +714,7 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
         if let current = run.current {
             let fresh = run.freshFront(frontSince(run.frontSerialAtRequest))
             let landing = fresh.flatMap { self.landing($0.number) }
-            if MinimizeRules.frontStopsSweep(current: current, front: fresh, windows: run.windows, landingProfile: landing) {
+            if MinimizeRules.frontStopsSweep(current: current, front: MinimizeRules.userFront(fresh, landingProfile: landing), windows: run.windows) {
                 // The window in front is another profile's: the user clicked it, and its change of profile sweeps
                 // next. This one stops as a supersede would (#55).
                 run.outcome.superseded = true
@@ -774,8 +778,7 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
             guard let element = run.elements[number],
                   let window = run.windows.first(where: { $0.number == number }),
                   let profile = window.profile.profileID else { return .advance }
-            let fresh = run.freshFront(frontSince(run.frontSerialAtRequest))
-            let isFront = MinimizeRules.isSpared(number, front: fresh, landingProfile: fresh.flatMap { self.landing($0.number) }, current: run.current)
+            let isFront = MinimizeRules.isSpared(number, front: userFront(run))
             let look = lookAt(element)
             if case .gone = look {
                 run.outcome.notMinimized += 1
@@ -863,7 +866,8 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
             let mainNumber = main.flatMap { reader.number(of: $0) }
             guard MinimizeRules.raisesFront(number, main: mainNumber, restored: run.restoredNumbers),
                   MinimizeRules.raisesAfterLanding(front: number, landed: mainNumber ?? -1, landedIsMain: true, restored: run.restoredNumbers,
-                                                   freshFront: run.freshFront(frontSince(run.frontSerialAtRequest))) else { return .advance }
+                                                   freshFront: userFront(run)) else { return .advance }
+            log.notice("window \(mainNumber ?? -1), which the sweep brought back, ended main at the end: raising window \(number) again")
             raise(element)
             run.outcome.raisedFrontAgain = true
             return .advance
@@ -883,11 +887,23 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
         }
     }
 
+    /// The window the user brought forward since the sweep was asked for, if any: the fresh front window, unless Side
+    /// Tabs' own bring-back put it there (MinimizeRules.userFront).
+    private func userFront(_ run: Run) -> PublishedFront? {
+        let fresh = run.freshFront(frontSince(run.frontSerialAtRequest))
+        return MinimizeRules.userFront(fresh, landingProfile: fresh.flatMap { landing($0.number) })
+    }
+
     /// Looks at the set in flight: once Safari answers and the window reads as asked, the step is done; otherwise it
-    /// looks again, sends an un-minimize again, or gives up (MinimizeRules.confirm).
+    /// looks again, sends an un-minimize again, or gives up (MinimizeRules.confirm). A bring-back that has landed is
+    /// watched a moment longer, until Safari makes it main or `StepTiming.landingMainLooks` looks have passed.
     private func confirmPending(_ run: Run) {
         var run = run
         guard var pending = run.pending else { return }
+        if pending.landedAt != nil {
+            watchLanding(run, pending)
+            return
+        }
         let look = lookAt(pending.element)
         let now = Date()
         let superseded = !isLatest(run.generation)
@@ -924,13 +940,13 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
                 // Back: off the list, and its landing counts as Side Tabs' for a moment (#55).
                 settledOff(pending.number)
                 noteLanding(pending.number, profile: nil, until: now.addingTimeInterval(StepTiming.landingGrace))
-                // Safari makes the window that lands main: raise the sweep's front window again over it, at once.
-                if let front = run.keepOnTop, let element = run.elements[front],
-                   MinimizeRules.raisesAfterLanding(front: front, landed: pending.number, landedIsMain: look.answer?.main ?? false,
-                                                    restored: run.restoredNumbers, freshFront: run.freshFront(frontSince(run.frontSerialAtRequest))) {
-                    raise(element)
-                    run.outcome.raisedFrontAgain = true
-                }
+                // Safari makes the window that lands main a moment after it reads open: watch it, and raise the
+                // sweep's front window again over it once it's main.
+                setInProgress = false
+                pending.landedAt = now
+                run.pending = pending
+                watchLanding(run, pending, look: look.answer)
+                return
             }
         case .giveUp:
             if case .gone = look {
@@ -967,6 +983,37 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
         setInProgress = false
         run.pending = nil
         run.lastSettledAt = now
+        reader.queue.async { [self, run] in self.run(run) }
+    }
+
+    /// A bring-back that has landed: once Safari makes it main, the sweep's front window is raised again over it, at
+    /// once (`raisesAfterLanding`); after `StepTiming.landingMainLooks` looks without that, the sweep goes on.
+    /// `look`: the confirming look, when it's the first.
+    private func watchLanding(_ run: Run, _ pending: Pending, look: MinimizeRules.WindowLook? = nil) {
+        var run = run
+        var pending = pending
+        let main: Bool
+        if let look {
+            main = look.main
+        } else {
+            main = lookAt(pending.element).answer?.main ?? false
+            pending.mainLooks += 1
+        }
+        if !main, MinimizeRules.watchesLanding(main: main, mainLooks: pending.mainLooks) {
+            run.pending = pending
+            reader.queue.asyncAfter(deadline: .now() + StepTiming.lookInterval) { [self, run] in self.run(run) }
+            return
+        }
+        if let front = run.keepOnTop, let element = run.elements[front],
+           MinimizeRules.raisesAfterLanding(front: front, landed: pending.number, landedIsMain: main, restored: run.restoredNumbers,
+                                            freshFront: userFront(run)) {
+            log.notice("window \(pending.number) landed and Safari made it main: raising window \(front) again")
+            raise(element)
+            run.outcome.raisedFrontAgain = true
+        }
+        MinimizeProbe.shared.note("window \(pending.number)'s landing watched: main \(main ? "yes" : "no") after \(pending.mainLooks) more look(s)")
+        run.pending = nil
+        run.lastSettledAt = Date()
         reader.queue.async { [self, run] in self.run(run) }
     }
 
