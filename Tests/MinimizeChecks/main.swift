@@ -18,8 +18,10 @@ let home = UUID()
 let work = UUID()
 let school = UUID()
 
-func window(_ number: Int, _ profile: ProfileResolution, uuid: String? = nil, minimized: Bool = false, fullScreen: Bool = false, shown: Bool = true) -> ProfileWindow {
-    ProfileWindow(number: number, uuid: uuid ?? "UUID-\(number)", profile: profile, isMinimized: minimized, isFullScreen: fullScreen, isOnShownSpace: shown)
+func window(_ number: Int, _ profile: ProfileResolution, uuid: String? = nil, minimized: Bool = false, fullScreen: Bool = false, shown: Bool = true,
+            toolbarIsSettled: Bool = true) -> ProfileWindow {
+    ProfileWindow(number: number, uuid: uuid ?? "UUID-\(number)", profile: profile, isMinimized: minimized, isFullScreen: fullScreen, isOnShownSpace: shown,
+                  toolbarIsSettled: toolbarIsSettled)
 }
 
 // MARK: - The current profile
@@ -318,29 +320,91 @@ do {
     ]
     check(DockIconRule.applies(isOn: true, current: work, windows: noneOpen), "it applies while the current profile has no open window")
     check(DockIconRule.applies(isOn: true, current: work, windows: []), "including when Safari has no window at all")
-    check(DockIconRule.applies(isOn: true, current: work, windows: noneOpen + [window(4, .profile(work), shown: false)]),
-          "a window on a desktop that isn't shown doesn't count as open")
+    check(!DockIconRule.applies(isOn: true, current: work, windows: noneOpen + [window(4, .profile(work), shown: false)]),
+          "the current profile's window on another desktop counts as open (#54): the click goes to it")
     check(!DockIconRule.applies(isOn: true, current: work, windows: noneOpen + [window(4, .profile(work))]), "not while it has one")
     check(!DockIconRule.applies(isOn: true, current: work, windows: noneOpen + [window(4, .profile(work), fullScreen: true, shown: true)]),
           "a full-screen window on the desktop shown is open")
+    check(!DockIconRule.applies(isOn: true, current: work, windows: noneOpen + [window(4, .profile(work), fullScreen: true, shown: false)]),
+          "and so is one in full screen on its own desktop, not shown (#54)")
     check(!DockIconRule.applies(isOn: false, current: work, windows: noneOpen), "never with the setting off")
     check(!DockIconRule.applies(isOn: true, current: nil, windows: noneOpen), "nor before there's a current profile")
 
     let click = Date()
-    check(DockIconRule.broughtByClick(windowProfile: .profile(home), current: work, clickAt: click, windowAt: click.addingTimeInterval(0.4)),
-          "another profile's window coming within a second of the click counts")
-    check(DockIconRule.broughtByClick(windowProfile: .profile(home), current: work, clickAt: click, windowAt: click.addingTimeInterval(-0.2)),
+    let fromDock = DockIconRule.Origin(cameOutOfDock: true)
+    check(DockIconRule.broughtByClick(windowProfile: .profile(home), current: work, clickAt: click, windowAt: click.addingTimeInterval(0.4), origin: fromDock),
+          "another profile's window coming out of the Dock within a second of the click counts")
+    check(DockIconRule.broughtByClick(windowProfile: .profile(home), current: work, clickAt: click, windowAt: click.addingTimeInterval(-0.2), origin: fromDock),
           "and so does one reported just before the click")
-    check(!DockIconRule.broughtByClick(windowProfile: .profile(home), current: work, clickAt: click, windowAt: click.addingTimeInterval(1.5)),
+    check(!DockIconRule.broughtByClick(windowProfile: .profile(home), current: work, clickAt: click, windowAt: click.addingTimeInterval(1.5), origin: fromDock),
           "not a window that comes later")
-    check(!DockIconRule.broughtByClick(windowProfile: .profile(work), current: work, clickAt: click, windowAt: click.addingTimeInterval(0.4)),
+    check(!DockIconRule.broughtByClick(windowProfile: .profile(work), current: work, clickAt: click, windowAt: click.addingTimeInterval(0.4), origin: fromDock),
           "only another profile's window: the current profile's own (minimized with ⌘M, say) is what the click should bring")
-    check(!DockIconRule.broughtByClick(windowProfile: .noProfile, current: work, clickAt: click, windowAt: click.addingTimeInterval(0.4)),
+    check(!DockIconRule.broughtByClick(windowProfile: .noProfile, current: work, clickAt: click, windowAt: click.addingTimeInterval(0.4), origin: fromDock),
           "never a private window")
-    check(!DockIconRule.broughtByClick(windowProfile: .unknownName, current: work, clickAt: click, windowAt: click.addingTimeInterval(0.4)),
+    check(!DockIconRule.broughtByClick(windowProfile: .unknownName, current: work, clickAt: click, windowAt: click.addingTimeInterval(0.4), origin: fromDock),
           "nor one whose profile can't be told")
-    check(!DockIconRule.broughtByClick(windowProfile: .profile(home), current: work, clickAt: nil, windowAt: click),
+    check(!DockIconRule.broughtByClick(windowProfile: .profile(home), current: work, clickAt: nil, windowAt: click, origin: fromDock),
           "nor without a click on the icon: the Window menu, App Exposé or a Dock tile is a change of profile")
+}
+
+// MARK: - The Dock icon: when the watcher arms (#54)
+
+do {
+    let noneOpen = [window(1, .profile(home), minimized: true), window(2, .profile(work), minimized: true)]
+    func decide(held: Bool = false, front: Bool = false, _ windows: [ProfileWindow]?, complete: Bool = true) -> DockIconRule.Decision {
+        DockIconRule.decide(isOn: true, current: work, held: held, frontIsCurrentAndShown: front, windows: windows, complete: complete)
+    }
+    check(decide(noneOpen) == .arm, "a complete, certain read with no open window of the current profile arms it")
+    check(decide(front: true, noneOpen) == .disarm,
+          "armed, with the front window the current profile's and shown: disarms, judged when the answer is applied, so a stale read can't arm it")
+    check(decide(front: true, nil) == .disarm, "and that needs no read")
+    check(decide(nil) == .unsure, "with nothing in front that settles it, it takes a read")
+    check(decide(held: true, noneOpen) == .disarm, "never armed while something holds Safari back (asleep, the screen locked)")
+
+    // Reads that can't tell don't arm.
+    check(decide(noneOpen + [window(3, .noProfile, toolbarIsSettled: false)]) == .unsure,
+          "a toolbar not read yet (before its profile button exists, or one that timed out) doesn't arm")
+    check(decide(noneOpen + [window(3, .unknownName)]) == .unsure, "nor does a window of a profile the list doesn't have (renamed, say)")
+    check(decide(noneOpen + [window(3, .ambiguous)]) == .unsure, "nor one whose profile shares its name")
+    check(decide(noneOpen, complete: false) == .unsure, "nor an incomplete read: a window Safari didn't answer for isn't a closed one")
+    check(decide(noneOpen + [window(3, .noProfile)]) == .arm, "a private window, its toolbar read for good, says nothing about the current profile")
+    check(decide(noneOpen + [window(3, .unknownName, minimized: true)]) == .arm, "nor does a minimized window, whatever its profile")
+    check(decide(noneOpen + [window(3, .profile(work)), window(4, .unknownName)], complete: false) == .disarm,
+          "an open window of the current profile disarms even in a read that couldn't tell the rest")
+    check(DockIconRule.unsureRetries == 5, "a read that couldn't tell is made again, up to 5 times")
+
+    // The current profile's window on another desktop, or in full screen, doesn't arm it.
+    check(decide(noneOpen + [window(4, .profile(work), shown: false)]) == .disarm, "the current profile's window on another desktop: doesn't arm")
+    check(decide(noneOpen + [window(4, .profile(work), fullScreen: true, shown: false)]) == .disarm, "nor in full screen")
+
+    // After a Dock click, only a window that came out of the Dock, or that Safari created on the click, is its doing.
+    let click = Date()
+    let at = click.addingTimeInterval(0.3)
+    check(!DockIconRule.broughtByClick(windowProfile: .profile(home), current: work, clickAt: click, windowAt: at, origin: DockIconRule.Origin()),
+          "a desktop switch after a Dock click (macOS took the user to another profile's window there): not the click's doing")
+    check(DockIconRule.broughtByClick(windowProfile: .profile(home), current: work, clickAt: click, windowAt: at,
+                                      origin: DockIconRule.Origin(createdAt: click.addingTimeInterval(0.1))),
+          "a window Safari created on the click is")
+    check(!DockIconRule.broughtByClick(windowProfile: .profile(home), current: work, clickAt: click, windowAt: at,
+                                       origin: DockIconRule.Origin(createdAt: click.addingTimeInterval(-5))),
+          "one created well before the click isn't")
+    check(DockIconRule.mayStillLearnOrigin(DockIconRule.Origin(), clickAt: click, now: at),
+          "Safari's word that it created the window can come after it's in front: waited for until a second after the click")
+    check(!DockIconRule.mayStillLearnOrigin(DockIconRule.Origin(), clickAt: click, now: click.addingTimeInterval(DockIconRule.clickWindow)),
+          "and no longer")
+    check(!DockIconRule.mayStillLearnOrigin(DockIconRule.Origin(cameOutOfDock: true), clickAt: click, now: at), "nothing to wait for once it's known")
+
+    // An older read never overrides a newer one: a switch from a full-screen window, whose sweep read the new window
+    // before its profile button existed, and the check 0.1 s later that found it.
+    var reads = NewestRead()
+    let sweep = reads.take()
+    let check1 = reads.take()
+    check(reads.accepts(check1), "the newer check's answer is applied")
+    check(!reads.accepts(sweep), "the sweep's older read, coming in after it, isn't")
+    let disarm = reads.take()
+    let check2 = reads.take()
+    check(reads.accepts(check2) && !reads.accepts(disarm), "whatever order they come in, only answers newer than the last applied go")
 }
 
 // MARK: - The Dock icon's blank window

@@ -259,6 +259,13 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
 
     // MARK: - Reading
 
+    /// The same, as they will be once the animations Side Tabs started are over, for the Dock icon rule (#54): a
+    /// window on its way out of the Dock is open. Call on `reader.queue`.
+    func readSettledWindows(application: AXUIElement, resolve: ProfileResolver) -> (windows: [ProfileWindow], complete: Bool) {
+        let read = readWindows(application: application, resolve: resolve)
+        return (MinimizeRules.settled(read.windows, inFlight: inFlight, now: Date()), read.complete)
+    }
+
     /// Safari's browser windows, front to back, as the rules need them, with each one's element and whether
     /// Safari answered for all of them. Call on `reader.queue`.
     func readWindows(application: AXUIElement, resolve: ProfileResolver) -> (windows: [ProfileWindow], elements: [Int: AXUIElement], complete: Bool) {
@@ -273,7 +280,9 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
                 isMinimized: info.isMinimized,
                 isFullScreen: info.isFullScreen,
                 // A minimized window is on no desktop; it doesn't matter where it was.
-                isOnShownSpace: info.isMinimized || SafariTracker.isOnShownSpace(windowNumber: info.number)
+                isOnShownSpace: info.isMinimized || SafariTracker.isOnShownSpace(windowNumber: info.number),
+                // Read before its profile button was there, or not answered: kept only once read for good (#54).
+                toolbarIsSettled: reader.knownToolbar(info.number) != nil
             )
         }
         return (windows, elements, read.complete)

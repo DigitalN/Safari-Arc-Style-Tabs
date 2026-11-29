@@ -24,18 +24,33 @@ nonisolated struct ProfileWindow: Equatable, Sendable {
     /// On a desktop being shown. Accessibility doesn't list windows on other desktops, so this is in case
     /// it does after all. Says nothing for a minimized window.
     var isOnShownSpace = true
+    /// Its toolbar has been read for good (ProfileReader keeps it): false while Safari hasn't answered for it, or
+    /// right after it opened, before Safari has added its profile button (#54).
+    var toolbarIsSettled = true
 
-    init(number: Int, uuid: String? = nil, profile: ProfileResolution, isMinimized: Bool = false, isFullScreen: Bool = false, isOnShownSpace: Bool = true) {
+    init(number: Int, uuid: String? = nil, profile: ProfileResolution, isMinimized: Bool = false, isFullScreen: Bool = false, isOnShownSpace: Bool = true,
+         toolbarIsSettled: Bool = true) {
         self.number = number
         self.uuid = uuid
         self.profile = profile
         self.isMinimized = isMinimized
         self.isFullScreen = isFullScreen
         self.isOnShownSpace = isOnShownSpace
+        self.toolbarIsSettled = toolbarIsSettled
     }
 
     /// Open where the user can see it: not minimized, and on a desktop being shown.
     var isOpenHere: Bool { !isMinimized && isOnShownSpace }
+
+    /// Which profile it's in isn't known for sure: a toolbar not read yet or that timed out, a profile the list
+    /// doesn't have (renamed, say), or one whose name it shares (#54).
+    var profileIsUncertain: Bool {
+        if !toolbarIsSettled { return true }
+        switch profile {
+        case .unknownName, .ambiguous: return true
+        case .profile, .noProfile: return false
+        }
+    }
 }
 
 /// A window Side Tabs minimized.
@@ -377,12 +392,42 @@ nonisolated enum DockIconRule {
     /// reported first. An unknown the live test settles.
     static let lateClick: TimeInterval = 0.3
 
-    /// Whether to watch for a click on the icon: the setting is on, the current profile is known, and it has
-    /// no open window on a desktop being shown. A window the user minimized doesn't count as open: the click
-    /// brings that window back itself when it's the one minimized most recently, and otherwise a switch would.
+    /// What a check of the rule decides (#54).
+    enum Decision: Equatable, Sendable {
+        /// Watch for a click: the current profile has no open window.
+        case arm
+        case disarm
+        /// The read can't tell: a window whose profile isn't known for sure, or one Safari didn't answer for. Nothing
+        /// changes; it's looked at again after `ProfileReader.settleTime`, up to `unsureRetries` times.
+        case unsure
+    }
+
+    static let unsureRetries = 5
+
+    /// Whether to watch for a click on the icon (#54), judged when the answer is applied, so an old read can't arm it
+    /// over what's in front now. Watching takes:
+    /// - the setting on, a current profile, and nothing holding Safari back (asleep, the screen locked and the like);
+    /// - the window in front not one of the current profile's, open on a desktop being shown (`frontIsCurrentAndShown`):
+    ///   that settles it without a read;
+    /// - no open window of the current profile in `windows`, on any desktop or in full screen: those count as open,
+    ///   since a click on the icon goes to them. A window the user minimized doesn't count: the click brings it back
+    ///   itself when it's the one minimized most recently, and otherwise a switch would;
+    /// - a read that can tell: complete, with every open window's profile known for sure.
+    static func decide(isOn: Bool, current: UUID?, held: Bool, frontIsCurrentAndShown: Bool, windows: [ProfileWindow]?, complete: Bool) -> Decision {
+        guard isOn, let current, !held, !frontIsCurrentAndShown else { return .disarm }
+        guard let windows else { return .unsure }
+        if windows.contains(where: { $0.profile == .profile(current) && !$0.isMinimized }) {
+            return .disarm
+        }
+        if !complete || windows.contains(where: { !$0.isMinimized && $0.profileIsUncertain }) {
+            return .unsure
+        }
+        return .arm
+    }
+
+    /// Whether the rule applies, from a complete read alone.
     static func applies(isOn: Bool, current: UUID?, windows: [ProfileWindow]) -> Bool {
-        guard isOn, let current else { return false }
-        return !windows.contains { $0.profile == .profile(current) && $0.isOpenHere }
+        decide(isOn: isOn, current: current, held: false, frontIsCurrentAndShown: false, windows: windows, complete: true) == .arm
     }
 
     /// Whether the window in front, as the tracker docks to it, settles the rule without a read of every window: it's
@@ -392,13 +437,61 @@ nonisolated enum DockIconRule {
         return frontShown
     }
 
-    /// Whether a window that has come to the front was brought by a click on the icon: it's another
-    /// profile's (never a private window or one whose profile can't be told), and it came within
-    /// `clickWindow` of the click, or the click came within `lateClick` after it.
-    static func broughtByClick(windowProfile: ProfileResolution, current: UUID?, clickAt: Date?, windowAt: Date) -> Bool {
+    /// Where a window that has come to the front came from, as far as Side Tabs knows (#54).
+    struct Origin: Equatable, Sendable {
+        /// It came out of the Dock: Side Tabs minimized it, or the last read had it minimized.
+        var cameOutOfDock = false
+        /// When Safari said it created it, if it did lately.
+        var createdAt: Date?
+
+        init(cameOutOfDock: Bool = false, createdAt: Date? = nil) {
+            self.cameOutOfDock = cameOutOfDock
+            self.createdAt = createdAt
+        }
+    }
+
+    /// Whether a window that has come to the front was brought by a click on the icon: it's another profile's (never
+    /// a private window or one whose profile can't be told), it came within `clickWindow` of the click, or the click
+    /// came within `lateClick` after it, and it's one the click can bring: one that came out of the Dock, or one Safari
+    /// created on the click (#54). A window on another desktop that macOS took the user to is neither, and stays a
+    /// normal change of profile: windows on other desktops are never touched (#42).
+    static func broughtByClick(windowProfile: ProfileResolution, current: UUID?, clickAt: Date?, windowAt: Date, origin: Origin) -> Bool {
         guard let current, let clickAt, let profile = windowProfile.profileID, profile != current else { return false }
         let after = windowAt.timeIntervalSince(clickAt)
-        return after >= -lateClick && after <= clickWindow
+        guard after >= -lateClick && after <= clickWindow else { return false }
+        if origin.cameOutOfDock { return true }
+        guard let createdAt = origin.createdAt else { return false }
+        let created = createdAt.timeIntervalSince(clickAt)
+        return created >= -lateClick && created <= clickWindow
+    }
+
+    /// Whether the origin of the window may still be learned: Safari reports a window it created a moment after it
+    /// comes to the front. So with the click in, a window whose origin isn't known yet is waited for until
+    /// `clickWindow` after the click.
+    static func mayStillLearnOrigin(_ origin: Origin, clickAt: Date, now: Date) -> Bool {
+        !origin.cameOutOfDock && origin.createdAt == nil && now.timeIntervalSince(clickAt) < clickWindow
+    }
+}
+
+/// The newest read wins (#54): each check of the Dock icon rule, and each sweep, takes a token when it's asked for,
+/// and an answer is applied only if no newer one has been. So a sweep's read from its start never overrides a check
+/// asked for after it, such as the one that finds a new window's profile button once Safari has added it.
+nonisolated struct NewestRead: Equatable, Sendable {
+    private var issued = 0
+    private var applied = 0
+
+    init() {}
+
+    mutating func take() -> Int {
+        issued += 1
+        return issued
+    }
+
+    /// Whether the answer of `token` may be applied; if so, it's the newest applied from now on.
+    mutating func accepts(_ token: Int) -> Bool {
+        guard token > applied else { return false }
+        applied = token
+        return true
     }
 }
 

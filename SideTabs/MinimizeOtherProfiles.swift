@@ -96,9 +96,19 @@ final class MinimizeOtherProfiles {
     var watchesDockIcon: Bool { isOn && dockIconArmed }
     private var dockIconClickAt: Date?
     private var dockIconCheck: DispatchWorkItem?
-    /// A window of another profile came to the front while the rule applied, with no click yet: its change
-    /// waits `DockIconRule.lateClick` for a click reported after it.
+    /// A window of another profile came to the front while the rule applied, and it isn't known yet that the click
+    /// brought it: its change waits `DockIconRule.lateClick` for a click reported after it, and with the click in,
+    /// until `DockIconRule.clickWindow` after it for Safari's word that it created the window (#54).
     private var lateClick: (work: DispatchWorkItem, front: Front, at: Date)?
+    /// Each check of the rule, and each sweep, takes a token when it's asked for; an answer older than the last one
+    /// applied is dropped, so a sweep's read from its start never overrides a newer check (#54).
+    private var dockIconReads = NewestRead()
+    /// Looks again after a read that couldn't tell, up to `DockIconRule.unsureRetries`.
+    private var dockIconRetries = 0
+    /// The windows minimized in the last read applied: one of them coming to the front came out of the Dock (#54).
+    private var minimizedAtLastRead: Set<Int> = []
+    /// What holds Safari back now (asleep, the screen locked and the like): the rule isn't armed meanwhile (#54).
+    var currentHolds: (() -> Set<CopySilence.Hold>)?
     /// Where the current profile's window last was, for the window the Dock icon opens.
     private var closedFrame: CGRect?
 
@@ -114,8 +124,10 @@ final class MinimizeOtherProfiles {
     private var blankCandidate: BlankCandidate?
     /// When each window was created, from Safari's notification, for a few seconds.
     private var windowCreatedAt: [Int: Date] = [:]
-    /// The copies' windows when the Dock icon rule began to apply, by instance: a window not among them is new.
-    private var copyWindowsWhenArmed: [String: Set<Int>] = [:]
+    /// The copies' windows at the click on the Dock icon, by instance, or when the window it brought came to the
+    /// front, if that was first (#54): a window not among them is new. Not from when the watcher armed, which can be
+    /// hours before.
+    private var copyWindowsAtClick: [String: Set<Int>]?
 
     private var workspaceTokens: [NSObjectProtocol] = []
 
@@ -152,7 +164,11 @@ final class MinimizeOtherProfiles {
         workspaceTokens.append(center.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
             // The tracker reads the front window again when the desktop changes; look once it has.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-                MainActor.assumeIsolated { self?.reconsiderFront() }
+                MainActor.assumeIsolated {
+                    self?.reconsiderFront()
+                    // Which windows are on a desktop being shown has changed (#54).
+                    self?.scheduleDockIconCheck()
+                }
             }
         })
 
@@ -245,7 +261,7 @@ final class MinimizeOtherProfiles {
         log.notice("minimizing other profiles' windows: turned off; bringing back the \(self.list.windows.count) windows on the list")
         deferred = nil
         cancelLateClick()
-        setDockIconRule(applies: false)
+        disarmDockIconNow()
         blankCandidate = nil
         let generation = minimizer.supersede()
         guard let app = host.application else {
@@ -324,12 +340,15 @@ final class MinimizeOtherProfiles {
         guard front != lastFront else { return }
         lastFront = front
         cancelLateClick()
-        if id == nil {
-            // The last window closed, say: the Dock icon rule may apply now.
+        let onShownSpace = number.map { tracker.isOnActiveSpace(windowNumber: $0) } ?? true
+        if dockIconArmed, let id, id == currentProfileID, onShownSpace {
+            // The current profile's window is in front: it has an open window, and the rule can't apply (#54).
+            disarmDockIconNow()
+        } else {
+            // Every change of the front window: the last window closed, say, and the rule may apply now (#54).
             scheduleDockIconCheck()
         }
         defer { checkSafariStarted() }
-        let onShownSpace = number.map { tracker.isOnActiveSpace(windowNumber: $0) } ?? true
         let resolution: ProfileResolution = id.map { .profile($0) } ?? .noProfile
         guard let next = MinimizeRules.currentProfile(currentProfileID, front: resolution, onShownSpace: onShownSpace),
               next != currentProfileID else {
@@ -346,18 +365,20 @@ final class MinimizeOtherProfiles {
         }
         if isOn, dockIconArmed {
             let now = Date()
-            if DockIconRule.broughtByClick(windowProfile: resolution, current: currentProfileID, clickAt: dockIconClickAt, windowAt: now) {
+            if DockIconRule.broughtByClick(windowProfile: resolution, current: currentProfileID, clickAt: dockIconClickAt, windowAt: now,
+                                           origin: origin(of: number)) {
                 dockIconBroughtOut(front)
                 return
             }
-            // The click may be reported after the window: wait for it a moment before calling it a change.
-            let work = DispatchWorkItem { [weak self] in
-                guard let self, let pending = self.lateClick else { return }
-                self.lateClick = nil
-                self.changeCurrent(to: next, front: pending.front.number)
+            if dockIconClickAt == nil {
+                // The copies' windows now, if the click comes after this window (#54).
+                copyWindowsAtClick = copyWindows()
             }
-            lateClick = (work, front, now)
-            DispatchQueue.main.asyncAfter(deadline: .now() + DockIconRule.lateClick, execute: work)
+            // The click may be reported after the window, and Safari's word that it created the window may come after
+            // it too: wait for them a moment before calling it a change.
+            lateClick = (DispatchWorkItem {}, front, now)
+            schedulePendingFront(at: now.addingTimeInterval(DockIconRule.lateClick))
+            considerPendingFront(timedOut: false)
             return
         }
         changeCurrent(to: next, front: number)
@@ -421,12 +442,14 @@ final class MinimizeOtherProfiles {
     }
 
     private func makeSweep(_ reason: MinimizeReason, current: UUID, left: UUID?, front: Int?, application: AXUIElement) -> WindowMinimizer.Sweep {
-        WindowMinimizer.Sweep(
+        // Its read decides the Dock icon rule unless a newer check has (#54).
+        let token = nextDockIconToken()
+        return WindowMinimizer.Sweep(
             application: application, current: current, left: left, front: front, reason: reason,
             resolve: host.makeResolver(),
             completion: { [weak self] outcome in
                 DispatchQueue.main.async {
-                    MainActor.assumeIsolated { self?.sweepFinished(outcome) }
+                    MainActor.assumeIsolated { self?.sweepFinished(outcome, dockIconToken: token) }
                 }
             },
             // The Dock icon's new window waits to be closed or minimized.
@@ -440,14 +463,16 @@ final class MinimizeOtherProfiles {
         ownSetsUntil = max(ownSetsUntil, Date().addingTimeInterval(MinimizeRules.animationAllowance))
     }
 
-    private func sweepFinished(_ outcome: WindowMinimizer.Outcome) {
+    /// `dockIconToken`: the token the sweep took for the Dock icon rule when it was asked for; nil when it doesn't
+    /// decide it (turning the setting off).
+    private func sweepFinished(_ outcome: WindowMinimizer.Outcome, dockIconToken token: Int? = nil) {
         logOutcome(outcome)
         if !outcome.minimized.isEmpty || !outcome.restored.isEmpty {
             // Their animations play on after the sets went out.
             noteOwnSets()
         }
-        if outcome.reason != .settingOff, let windows = outcome.windows, !outcome.superseded {
-            setDockIconRule(applies: DockIconRule.applies(isOn: isOn, current: currentProfileID, windows: windows))
+        if let token, outcome.reason != .settingOff, let windows = outcome.windows, !outcome.superseded {
+            applyDockIcon(decideDockIcon(windows: windows, complete: !outcome.incompleteRead), token: token, windows: windows)
         }
     }
 
@@ -600,6 +625,10 @@ final class MinimizeOtherProfiles {
         if let number {
             windowCreatedAt = windowCreatedAt.filter { createdAt.timeIntervalSince($0.value) < 10 }
             windowCreatedAt[number] = createdAt
+            if lateClick?.front.number == number {
+                // Safari created the window waiting to be told apart: the click may have (#54).
+                considerPendingFront(timedOut: false)
+            }
         }
         // A window opened without a switch (#87) isn't swept for opening behind.
         if exemption.claims(number: number, profile: profile.profileID, at: Date()) { return }
@@ -673,7 +702,7 @@ final class MinimizeOtherProfiles {
         blankCandidate = nil
         windowCreatedAt = [:]
         cancelLateClick()
-        setDockIconRule(applies: false)
+        disarmDockIconNow()
         // The list waits to be matched by UUID against the next Safari's windows; the file keeps it meanwhile.
         let minimizer = minimizer
         reader.queue.async { minimizer.safariQuit() }
@@ -740,21 +769,35 @@ final class MinimizeOtherProfiles {
         }
     }
 
-    /// The windows of `profile`'s copy that weren't there when the Dock icon rule began to apply, private ones
-    /// left out. Nil when the profile's copy isn't known or isn't live.
+    /// The windows of `profile`'s copy that weren't there at the click (`copyWindowsAtClick`), private ones left
+    /// out. Nil when the profile's copy isn't known or isn't live, or nothing was noted at the click.
     private func newCopyWindows(of profile: UUID) -> [BrowserWindow]? {
-        guard let key = host.profiles.first(where: { $0.id == profile })?.key else { return nil }
+        guard let key = host.profiles.first(where: { $0.id == profile })?.key, let atClick = copyWindowsAtClick else { return nil }
         let copies = store.liveSnapshots.values.filter { ProfileKey(snapshotProfile: $0.profile) == key }
         guard !copies.isEmpty else { return nil }
         return copies.flatMap { snapshot in
-            snapshot.windows.filter { !$0.incognito && !(copyWindowsWhenArmed[snapshot.instance]?.contains($0.id) ?? false) }
+            snapshot.windows.filter { !$0.incognito && !(atClick[snapshot.instance]?.contains($0.id) ?? false) }
         }
     }
 
-    private func scheduleDockIconCheck() {
+    /// The copies' windows now, by instance.
+    private func copyWindows() -> [String: Set<Int>] {
+        store.liveSnapshots.mapValues { Set($0.windows.map(\.id)) }
+    }
+
+    /// Something holding Safari back started or ended (#54): asleep, the screen locked and the like.
+    func holdsChanged() {
+        scheduleDockIconCheck()
+    }
+
+    /// `retry`: a look again after a read that couldn't tell; anything else starts the count of those over.
+    private func scheduleDockIconCheck(retry: Bool = false) {
         guard isOn else {
-            setDockIconRule(applies: false)
+            disarmDockIconNow()
             return
+        }
+        if !retry {
+            dockIconRetries = 0
         }
         dockIconCheck?.cancel()
         let work = DispatchWorkItem { [weak self] in
@@ -762,31 +805,79 @@ final class MinimizeOtherProfiles {
             self?.checkDockIconRule()
         }
         dockIconCheck = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + (retry ? ProfileReader.settleTime : 0.1), execute: work)
     }
 
-    /// Reads Safari's windows off the main thread, and arms or disarms the watcher. No read while the docked window
-    /// is an open window of the current profile on a desktop being shown: the rule can't apply then (#51).
+    /// Arms or disarms the watcher (DockIconRule.decide). No read while the docked window is an open window of the
+    /// current profile on a desktop being shown, or while something holds Safari back: the rule can't apply then
+    /// (#51, #54). Otherwise reads Safari's windows off the main thread, as a read nobody waits on, and decides once
+    /// the answer is in, with what's in front then.
     private func checkDockIconRule() {
+        let token = nextDockIconToken()
         guard isOn, let current = currentProfileID, let app = host.application else {
-            setDockIconRule(applies: false)
+            applyDockIcon(.disarm, token: token, windows: nil)
             return
         }
-        if dockedIsCurrentAndShown(current) {
-            setDockIconRule(applies: false)
+        let first = decideDockIcon(windows: nil, complete: false)
+        guard first == .unsure else {
+            applyDockIcon(first, token: token, windows: nil)
             return
         }
         let resolve = host.makeResolver()
         let minimizer = minimizer
-        reader.queue.async { [weak self] in
-            let windows = minimizer.readWindows(application: app.element, resolve: resolve).windows
+        host.backgroundRead("the Dock icon rule") { [weak self] in
+            let read = minimizer.readSettledWindows(application: app.element, resolve: resolve)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self, self.currentProfileID == current else { return }
-                    self.setDockIconRule(applies: DockIconRule.applies(isOn: self.isOn, current: current, windows: windows))
+                    self.applyDockIcon(self.decideDockIcon(windows: read.windows, complete: read.complete), token: token, windows: read.windows)
                 }
             }
         }
+    }
+
+    private func nextDockIconToken() -> Int {
+        dockIconReads.take()
+    }
+
+    /// The rule's decision with what's known now: the setting, the current profile, what holds Safari back, and the
+    /// docked window, with `windows` from a read if there is one.
+    private func decideDockIcon(windows: [ProfileWindow]?, complete: Bool) -> DockIconRule.Decision {
+        DockIconRule.decide(isOn: isOn, current: currentProfileID, held: !(currentHolds?() ?? []).isEmpty,
+                            frontIsCurrentAndShown: currentProfileID.map(dockedIsCurrentAndShown) ?? false,
+                            windows: windows, complete: complete)
+    }
+
+    /// Applies a decision unless a newer one has been applied (#54). A read that couldn't tell changes nothing, and
+    /// is made again after `ProfileReader.settleTime`, up to `DockIconRule.unsureRetries` times.
+    private func applyDockIcon(_ decision: DockIconRule.Decision, token: Int, windows: [ProfileWindow]?) {
+        guard dockIconReads.accepts(token) else {
+            log.info("an older read of Safari's windows for the Dock icon rule came in after a newer one: ignored")
+            return
+        }
+        if let windows {
+            minimizedAtLastRead = Set(windows.filter(\.isMinimized).map(\.number))
+        }
+        switch decision {
+        case .arm:
+            dockIconRetries = 0
+            setDockIconRule(applies: true)
+        case .disarm:
+            dockIconRetries = 0
+            setDockIconRule(applies: false)
+        case .unsure:
+            guard dockIconRetries < DockIconRule.unsureRetries else {
+                log.info("Safari's windows still can't tell whether the current profile has an open window: the Dock icon rule stays as it is")
+                return
+            }
+            dockIconRetries += 1
+            scheduleDockIconCheck(retry: true)
+        }
+    }
+
+    /// Disarms now, over any read still on its way.
+    private func disarmDockIconNow() {
+        applyDockIcon(.disarm, token: nextDockIconToken(), windows: nil)
     }
 
     /// Whether the tracker's docked window, not `lastFront`, which lags behind the reader's queue, is a window of
@@ -802,8 +893,6 @@ final class MinimizeOtherProfiles {
         dockIconArmed = applies
         dockIconClickAt = nil
         if applies {
-            // What the copies have now: a window the click makes Safari open is one not among these.
-            copyWindowsWhenArmed = store.liveSnapshots.mapValues { Set($0.windows.map(\.id)) }
             dockIconWatcher?.arm()
             log.notice("the current profile has no open window: watching for a click on Safari's Dock icon\(self.dockIconWatcher == nil ? " (no watcher yet)" : "", privacy: .public)")
         } else {
@@ -817,13 +906,53 @@ final class MinimizeOtherProfiles {
         guard isOn, dockIconArmed else { return }
         dockIconClickAt = Date()
         log.notice("a click on Safari's Dock icon")
-        // The window it brought out came first.
-        if let pending = lateClick, DockIconRule.broughtByClick(windowProfile: pending.front.profile.map { .profile($0) } ?? .noProfile,
-                                                                 current: currentProfileID, clickAt: dockIconClickAt, windowAt: pending.at) {
-            pending.work.cancel()
-            lateClick = nil
-            dockIconBroughtOut(pending.front)
+        if lateClick == nil {
+            // What the copies have now: a window the click makes Safari open is one not among these (#54). When the
+            // window it brought out came first, they were noted then.
+            copyWindowsAtClick = copyWindows()
         }
+        // The window it brought out came first.
+        considerPendingFront(timedOut: false)
+    }
+
+    /// Where the window `number` came from, as far as is known now (#54).
+    private func origin(of number: Int?) -> DockIconRule.Origin {
+        guard let number else { return DockIconRule.Origin() }
+        return DockIconRule.Origin(cameOutOfDock: list.contains(number) || minimizedAtLastRead.contains(number),
+                                   createdAt: windowCreatedAt[number])
+    }
+
+    /// Looks again at a window of another profile that came to the front while the rule applied: with the click in
+    /// and the window one the click can bring, it's the click's doing. Otherwise, while the click or Safari's word
+    /// that it created the window may still come, it waits; and once that's over, it's a change of profile.
+    private func considerPendingFront(timedOut: Bool) {
+        guard let pending = lateClick else { return }
+        let resolution: ProfileResolution = pending.front.profile.map { .profile($0) } ?? .noProfile
+        let origin = origin(of: pending.front.number)
+        if DockIconRule.broughtByClick(windowProfile: resolution, current: currentProfileID, clickAt: dockIconClickAt, windowAt: pending.at,
+                                       origin: origin) {
+            cancelLateClick()
+            dockIconBroughtOut(pending.front)
+            return
+        }
+        if let clickAt = dockIconClickAt, DockIconRule.mayStillLearnOrigin(origin, clickAt: clickAt, now: Date()) {
+            // Safari reports a window it created a moment after it comes to the front.
+            schedulePendingFront(at: clickAt.addingTimeInterval(DockIconRule.clickWindow))
+            return
+        }
+        guard timedOut else { return }
+        cancelLateClick()
+        guard let id = pending.front.profile else { return }
+        changeCurrent(to: id, front: pending.front.number)
+    }
+
+    /// When the window waiting in `lateClick` is looked at for the last time.
+    private func schedulePendingFront(at deadline: Date) {
+        guard let pending = lateClick else { return }
+        pending.work.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.considerPendingFront(timedOut: true) }
+        lateClick = (work, pending.front, pending.at)
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, deadline.timeIntervalSinceNow), execute: work)
     }
 
     private func cancelLateClick() {

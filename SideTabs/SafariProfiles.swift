@@ -156,6 +156,18 @@ final class SafariProfiles {
         set { minimizing.dockIconWatcher = newValue }
     }
 
+    /// What holds Safari back now (asleep, the screen locked and the like), for the Dock icon rule, which isn't armed
+    /// meanwhile (#54). Set it before `start`.
+    var currentHolds: (() -> Set<CopySilence.Hold>)? {
+        get { minimizing.currentHolds }
+        set { minimizing.currentHolds = newValue }
+    }
+
+    /// Something holding Safari back started or ended: the Dock icon rule is looked at again (#54).
+    func holdsMayHaveChanged() {
+        minimizing.holdsChanged()
+    }
+
     /// Call after the tracker has started.
     func start() {
         startedAt = Date()
