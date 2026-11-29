@@ -53,8 +53,9 @@ brings it out and puts it away, which pointer movements it needs to look at, and
 again (only while it's out, right after it comes out, and as the pointer nears the edge); which tabs cleanup closes, the clocks it keeps, its list of closed tabs
 and where they reopen; with *Minimize other profiles' windows* on, which windows a change of profile
 minimizes and brings back, which window a switch brings forward, the list of windows Side Tabs minimized
-and how it's matched after a restart, and when a click on Safari's Dock icon opens a window and which presses
-the Dock is asked about at all; what the
+and how it's matched after a restart, windows still on their way into or out of the Dock, when a sweep gives way to
+a window the user clicked, when a click on Safari's Dock icon opens a window and which presses the Dock is asked about
+at all, and what the window Safari opened on that click must look like right before it's closed; what the
 sidebar shows while a switch's window comes back from the Dock, and when Safari's report ends it, or another window
 coming to the front does, and what clicks act on meanwhile; the user's order of the profile buttons
 and how it follows Safari's profiles as they're added, deleted and renamed; swiping between profiles (which way a gesture goes, the
@@ -266,7 +267,10 @@ separate window that the app keeps attached to Safari's window:
   - With *Minimize other profiles' windows* on, `MinimizeOtherProfiles` keeps the current profile and
     decides when to sweep, `WindowMinimizer` minimizes the other profiles' windows and brings the
     current one's back, on `ProfileReader`'s queue one window at a time, and `MinimizeRules` holds the
-    rules. The windows Side Tabs minimized are listed in `minimized-windows.json`, beside
+    rules. Each set goes out with a 50 ms timeout, so nothing on the queue waits for an animation, and until a
+    window's animation is over it counts as it will be (the in-flight list). For a live test, `defaults write
+    com.digitaln.sidetabs MinimizeProbe -bool YES` and a restart log, in the `probe` category, whether Safari
+    answered while each set's animation played (`MinimizeProbe`); `defaults delete` it afterwards. The windows Side Tabs minimized are listed in `minimized-windows.json`, beside
     `profiles.json`; a minimized window that isn't on it is the user's. Quitting Side Tabs brings
     nothing back: turning the setting off does.
   - While a switch's window comes back from the Dock, the sidebar doesn't wait for Safari

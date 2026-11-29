@@ -24,18 +24,33 @@ nonisolated struct ProfileWindow: Equatable, Sendable {
     /// On a desktop being shown. Accessibility doesn't list windows on other desktops, so this is in case
     /// it does after all. Says nothing for a minimized window.
     var isOnShownSpace = true
+    /// Its toolbar has been read for good (ProfileReader keeps it): false while Safari hasn't answered for it, or
+    /// right after it opened, before Safari has added its profile button (#54).
+    var toolbarIsSettled = true
 
-    init(number: Int, uuid: String? = nil, profile: ProfileResolution, isMinimized: Bool = false, isFullScreen: Bool = false, isOnShownSpace: Bool = true) {
+    init(number: Int, uuid: String? = nil, profile: ProfileResolution, isMinimized: Bool = false, isFullScreen: Bool = false, isOnShownSpace: Bool = true,
+         toolbarIsSettled: Bool = true) {
         self.number = number
         self.uuid = uuid
         self.profile = profile
         self.isMinimized = isMinimized
         self.isFullScreen = isFullScreen
         self.isOnShownSpace = isOnShownSpace
+        self.toolbarIsSettled = toolbarIsSettled
     }
 
     /// Open where the user can see it: not minimized, and on a desktop being shown.
     var isOpenHere: Bool { !isMinimized && isOnShownSpace }
+
+    /// Which profile it's in isn't known for sure: a toolbar not read yet or that timed out, a profile the list
+    /// doesn't have (renamed, say), or one whose name it shares (#54).
+    var profileIsUncertain: Bool {
+        if !toolbarIsSettled { return true }
+        switch profile {
+        case .unknownName, .ambiguous: return true
+        case .profile, .noProfile: return false
+        }
+    }
 }
 
 /// A window Side Tabs minimized.
@@ -104,6 +119,7 @@ nonisolated enum MinimizeReason: String, Sendable {
     case safariStarted = "Safari started"
     case openedBehind = "another profile's window opened behind"
     case dockIcon = "the Dock icon"
+    case lookAgain = "a window was still on its way into or out of the Dock"
 }
 
 /// A window Side Tabs has just minimized or brought back. Until its animation is over, Safari may still
@@ -111,6 +127,33 @@ nonisolated enum MinimizeReason: String, Sendable {
 nonisolated struct WindowInFlight: Equatable, Sendable {
     let minimized: Bool
     let at: Date
+}
+
+/// A window the tracker docked to, and when (#55 review). `number` nil: no window.
+nonisolated struct DockedWindow: Equatable, Sendable {
+    let number: Int?
+    let at: Date
+
+    init(_ number: Int?, at: Date) {
+        self.number = number
+        self.at = at
+    }
+}
+
+/// The window the tracker docks to, as the main thread last published it for sweeps in progress (#55).
+nonisolated struct PublishedFront: Equatable, Sendable {
+    let number: Int
+    /// Its profile once known; nil for a private window, one whose profile can't be told, or one opened without a
+    /// switch (#87).
+    let profile: UUID?
+    /// False while its toolbar is being read: then the sweep's own read says which profile it's in, if it can.
+    let resolved: Bool
+
+    init(number: Int, profile: UUID?, resolved: Bool) {
+        self.number = number
+        self.profile = profile
+        self.resolved = resolved
+    }
 }
 
 /// What a change of profile does.
@@ -146,11 +189,100 @@ nonisolated enum MinimizeRules {
     /// `windows` as they will be once the animations Side Tabs started are over.
     static func settled(_ windows: [ProfileWindow], inFlight: [Int: WindowInFlight], now: Date) -> [ProfileWindow] {
         windows.map { window in
-            guard let flight = inFlight[window.number], now.timeIntervalSince(flight.at) < animationAllowance else { return window }
             var settled = window
-            settled.isMinimized = flight.minimized
+            settled.isMinimized = settledMinimized(window.number, reported: window.isMinimized, inFlight: inFlight, now: now)
             return settled
         }
+    }
+
+    /// Whether window `number`, which Safari reports as `reported`, will be minimized once the animations Side Tabs
+    /// started are over (#51). A switch reads Safari's windows with this too, so a target still on its way into the
+    /// Dock is brought back rather than taken for open.
+    static func settledMinimized(_ number: Int, reported: Bool, inFlight: [Int: WindowInFlight], now: Date) -> Bool {
+        guard let flight = inFlight[number], now.timeIntervalSince(flight.at) < animationAllowance else { return reported }
+        return flight.minimized
+    }
+
+    /// Side Tabs asked Safari to minimize window `number` less than `animationAllowance` ago: if Safari reports it
+    /// open, its minimize may not have landed yet (#53).
+    static func isMinimizing(_ number: Int, inFlight: [Int: WindowInFlight], now: Date) -> Bool {
+        guard let flight = inFlight[number] else { return false }
+        return flight.minimized && now.timeIntervalSince(flight.at) < animationAllowance
+    }
+
+    /// The list after a complete read of Safari's windows, as Safari reports them (not `settled`): a window that
+    /// closed comes off it, and so does one that reads as open (the user brought it back, an un-minimize Side Tabs
+    /// sent has landed, or Safari didn't minimize it after all, in which case the next change minimizes it again).
+    ///
+    /// Two kinds stay on (#51, #53). A window Side Tabs minimized less than `animationAllowance` ago that reads as
+    /// open: its minimize may land late, and dropping it then would lose it in the Dock. It's in `lookAgain`, to be
+    /// looked at once the allowance is over. And a window whose un-minimize timed out and that still reads as
+    /// minimized: it comes off only once a read shows it open.
+    static func reconciled(_ list: MinimizedList, with windows: [ProfileWindow], inFlight: [Int: WindowInFlight], now: Date) -> (list: MinimizedList, lookAgain: Set<Int>) {
+        let byNumber = Dictionary(windows.map { ($0.number, $0) }, uniquingKeysWith: { first, _ in first })
+        var lookAgain = Set<Int>()
+        let kept = list.windows.filter { entry in
+            guard let window = byNumber[entry.number] else { return false }
+            if window.isMinimized { return true }
+            if isMinimizing(entry.number, inFlight: inFlight, now: now) {
+                lookAgain.insert(entry.number)
+                return true
+            }
+            return false
+        }
+        return (MinimizedList(kept), lookAgain)
+    }
+
+    /// What a sweep's step to bring back a window on the list does, after looking at it once more (#53).
+    enum RestoreLook: Equatable, Sendable {
+        /// It's minimized, or Safari didn't answer: send the un-minimize.
+        case send
+        /// It reads as open but Side Tabs minimized it a moment ago: it's on its way into the Dock. The un-minimize
+        /// goes out all the same, as a switch's does, and it stays on the list until a read shows it open.
+        case sendKeepingListed
+        /// It's open: the user brought it back. It comes off the list.
+        case alreadyBack
+    }
+
+    /// `minimizedNow`: what the look said, nil if Safari didn't answer.
+    static func restoreLook(_ number: Int, minimizedNow: Bool?, inFlight: [Int: WindowInFlight], now: Date) -> RestoreLook {
+        guard let minimizedNow, !minimizedNow else { return .send }
+        return isMinimizing(number, inFlight: inFlight, now: now) ? .sendKeepingListed : .alreadyBack
+    }
+
+    /// Side Tabs asked Safari to bring window `number` back less than `animationAllowance` ago: if Safari reports it
+    /// minimized, it may be on its way out of the Dock still.
+    static func isRestoring(_ number: Int, inFlight: [Int: WindowInFlight], now: Date) -> Bool {
+        guard let flight = inFlight[number] else { return false }
+        return !flight.minimized && now.timeIntervalSince(flight.at) < animationAllowance
+    }
+
+    /// What a sweep's step to minimize a window does, after looking at it once more (#53 review), as `restoreLook` for
+    /// the other way: one that reads as minimized while Side Tabs brought it back a moment ago is on its way out of the
+    /// Dock, and is minimized all the same (and listed). `minimizedNow` nil: Safari didn't answer.
+    enum MinimizeLook: Equatable, Sendable {
+        case send
+        /// It's minimized or full screen already.
+        case already
+        /// Safari's main window: the user clicked it (#55).
+        case spared
+    }
+
+    static func minimizeLook(_ number: Int, minimizedNow: Bool?, fullScreen: Bool?, main: Bool?, inFlight: [Int: WindowInFlight], now: Date) -> MinimizeLook {
+        if fullScreen == true { return .already }
+        if minimizedNow == true, !isRestoring(number, inFlight: inFlight, now: now) { return .already }
+        if main == true { return .spared }
+        return .send
+    }
+
+    /// Safari says a window has come out of the Dock (its deminiaturized notification): one kept on the list until a
+    /// read showed it open, after an un-minimize that timed out (`awaitingOpen`), comes off now, so a ⌘M from the
+    /// user afterwards is theirs and isn't undone.
+    static func cameOutOfDock(_ number: Int, list: MinimizedList, awaitingOpen: Set<Int>) -> MinimizedList {
+        guard awaitingOpen.contains(number) else { return list }
+        var updated = list
+        updated.remove(number)
+        return updated
     }
 
     /// The list after a complete read of Safari's windows: a window that closed comes off it, and so does one
@@ -215,8 +347,10 @@ nonisolated enum MinimizeRules {
     /// - **Used last:** each profile left behind notes its frontmost window, which was in front when it was
     ///   left. Only for `left`, or a profile with no window noted yet: a stray window of a profile left
     ///   earlier (one opened while Side Tabs wasn't running, say) doesn't take the mark.
-    /// - **Brought back:** the current profile's windows on the list, except `front`. Back to front, ending
-    ///   with the one used last. A window the user minimized isn't on the list, and stays minimized.
+    /// - **Brought back:** the current profile's windows on the list. Back to front, ending with the one used last,
+    ///   and then `front` if it's on the list and minimized: the user clicked a window that a sweep still minimized,
+    ///   and their click wins (#55). After a switch, its target is off the list or counts as open in flight. A
+    ///   window the user minimized isn't on the list, and stays minimized.
     ///
     /// `spare`: windows to leave alone for now, such as the window the Dock icon brought out while Side Tabs
     /// decides whether to close it.
@@ -234,7 +368,99 @@ nonisolated enum MinimizeRules {
         let minimized = Set(windows.filter(\.isMinimized).map(\.number))
         let own = list.windows.filter { $0.profile == current && $0.number != front && minimized.contains($0.number) }
         plan.restore = own.reversed().filter { !$0.usedLast }.map(\.number) + own.filter(\.usedLast).map(\.number)
+        if let front, minimized.contains(front), list.windows.contains(where: { $0.number == front && $0.profile == current }) {
+            plan.restore.append(front)
+        }
         return plan
+    }
+
+    // MARK: - The user's click wins (#55)
+
+    /// The window the tracker docks to, when it's another than the one docked when the sweep was asked for
+    /// (`dockedAtRequest`): one the user has brought forward since. A switch's sweep starts before the tracker has
+    /// followed Safari to the target, so the window docked at its request is the one being left, which it minimizes.
+    ///
+    /// The window docked at the request counts as fresh again once the tracker has docked to the sweep's own front
+    /// window (`sweepFront`: a switch's target, the Dock icon's new window) since the request and then back to it
+    /// (`dockedSince`, in order): the user clicked the window being left, or the one macOS brought out (#55 review).
+    ///
+    /// `ignoringUntil`: returns docked before then aren't the user's. The switch raised its target again over the window
+    /// docked at the click (the click bringing Safari forward with it), so a return before it landed, or tracked a
+    /// little after (`trackerLag`), is that bounce. A return after it is the user's (#55 review).
+    static func freshFront(_ published: PublishedFront?, dockedAtRequest: Int?, sweepFront: Int? = nil, dockedSince: [DockedWindow] = [],
+                           ignoringUntil: Date? = nil) -> PublishedFront? {
+        guard let published else { return nil }
+        if published.number != dockedAtRequest { return published }
+        return cameBack(to: published.number, after: sweepFront, dockedSince: dockedSince, ignoringUntil: ignoringUntil) ? published : nil
+    }
+
+    /// Whether the tracker docked to `target` and, after that, to `number` again, in `dockedSince`, the return docked
+    /// no earlier than `ignoringUntil`.
+    static func cameBack(to number: Int, after target: Int?, dockedSince: [DockedWindow], ignoringUntil: Date? = nil) -> Bool {
+        guard let target, target != number else { return false }
+        var sawTarget = false
+        for docked in dockedSince {
+            if docked.number == target {
+                sawTarget = true
+            } else if docked.number == number, sawTarget {
+                if ignoringUntil.map({ docked.at >= $0 }) ?? true { return true }
+                sawTarget = false
+            }
+        }
+        return false
+    }
+
+    /// How long after a switch's window landed the tracker may still report the bounce of the window docked at the
+    /// click: the tracker reads Safari off the main thread, after its notifications.
+    static let trackerLag: TimeInterval = 0.3
+
+    /// Until when a return to the window docked at the click is the bounce, not the user (#55 review): only when the
+    /// switch raised its window again over it, until `trackerLag` after it landed. Nil otherwise, as after a switch
+    /// that opened a new window (the Dock icon's), where nothing is ignored.
+    static func bounceUntil(raisedAgain: Bool, landedAt: Date) -> Date? {
+        raisedAgain ? landedAt.addingTimeInterval(trackerLag) : nil
+    }
+
+    /// Whether a switch's own sweep covers what waited while the switch ran (#56 review). Not when it spared the Dock
+    /// icon's window and that window is no longer waiting for its verdict (`candidate`, the one waiting now): its
+    /// verdict came, or was dropped, meanwhile, so a sweep runs after the switch, whatever reason waited (`deferred`
+    /// keeps the first, so a Dock icon sweep can be folded into another). Otherwise the window would stay open until
+    /// the next change.
+    static func switchCovers(deferred: MinimizeReason?, switchSpared: Set<Int>, candidate: Int?) -> Bool {
+        guard !switchSpared.isEmpty else { return true }
+        return candidate.map(switchSpared.contains) ?? false
+    }
+
+    /// A sweep's step leaves the window the tracker docks to alone, once it's a fresh one (`freshFront`): it's in
+    /// front, whatever the plan said.
+    static func isSpared(_ number: Int, front: PublishedFront?) -> Bool {
+        front?.number == number
+    }
+
+    /// Whether a sweep for `current` stops before its next step: the fresh window in front (`freshFront`) is another
+    /// profile's, so the user has clicked it, and its change of profile sweeps next. Its profile is the published one once known, else
+    /// what the sweep read. A private window, or one whose profile can't be told, doesn't stop it.
+    static func frontStopsSweep(current: UUID, front: PublishedFront?, windows: [ProfileWindow]) -> Bool {
+        guard let front else { return false }
+        let profile = front.resolved ? front.profile : windows.first { $0.number == front.number }?.profile.profileID
+        guard let profile else { return false }
+        return profile != current
+    }
+
+    /// Whether a sweep raises its front window again after bringing windows back: only when Safari's main window is
+    /// one this sweep brought back, which came up over it. Never over a window the user clicked meanwhile.
+    static func raisesFront(_ front: Int, main: Int?, restored: Set<Int>) -> Bool {
+        guard let main, main != front else { return false }
+        return restored.contains(main)
+    }
+
+    /// Whether a window Safari says it has just created may be one opened behind the front one: not one on the list
+    /// or in flight, since a minimize seems to make Safari post a window-created notification. (A minimized one
+    /// isn't either; that takes a look at it.)
+    static func mayHaveOpenedBehind(_ number: Int, list: MinimizedList, inFlight: [Int: WindowInFlight], now: Date) -> Bool {
+        if list.contains(number) { return false }
+        if let flight = inFlight[number], now.timeIntervalSince(flight.at) < animationAllowance { return false }
+        return true
     }
 
     /// Turning the setting off: every window on the list that's still minimized comes back, back to front,
@@ -259,21 +485,197 @@ nonisolated enum DockIconRule {
     /// reported first. An unknown the live test settles.
     static let lateClick: TimeInterval = 0.3
 
-    /// Whether to watch for a click on the icon: the setting is on, the current profile is known, and it has
-    /// no open window on a desktop being shown. A window the user minimized doesn't count as open: the click
-    /// brings that window back itself when it's the one minimized most recently, and otherwise a switch would.
-    static func applies(isOn: Bool, current: UUID?, windows: [ProfileWindow]) -> Bool {
-        guard isOn, let current else { return false }
-        return !windows.contains { $0.profile == .profile(current) && $0.isOpenHere }
+    /// What a check of the rule decides (#54).
+    enum Decision: Equatable, Sendable {
+        /// Watch for a click: the current profile has no open window.
+        case arm
+        case disarm
+        /// The read can't tell: a window whose profile isn't known for sure, or one Safari didn't answer for. Nothing
+        /// changes; it's looked at again after `ProfileReader.settleTime`, up to `unsureRetries` times.
+        case unsure
     }
 
-    /// Whether a window that has come to the front was brought by a click on the icon: it's another
-    /// profile's (never a private window or one whose profile can't be told), and it came within
-    /// `clickWindow` of the click, or the click came within `lateClick` after it.
-    static func broughtByClick(windowProfile: ProfileResolution, current: UUID?, clickAt: Date?, windowAt: Date) -> Bool {
+    static let unsureRetries = 5
+
+    /// The holds that keep the watcher off: asleep, the displays asleep, the screen locked, the screen saver, the
+    /// session switched away. Not Safari hidden: a click on the Dock icon is how a hidden Safari comes back, and the
+    /// rule has to see it then.
+    static func holdsThatCount(_ holds: Set<CopySilence.Hold>) -> Set<CopySilence.Hold> {
+        holds.subtracting([.safariHidden])
+    }
+
+    /// Whether to watch for a click on the icon (#54), judged when the answer is applied, so an old read can't arm it
+    /// over what's in front now. Watching takes:
+    /// - the setting on, a current profile, and nothing holding Safari back (asleep, the screen locked and the like);
+    /// - the window in front not one of the current profile's, open on a desktop being shown (`frontIsCurrentAndShown`):
+    ///   that settles it without a read;
+    /// - no open window of the current profile in `windows`, on any desktop or in full screen: those count as open,
+    ///   since a click on the icon goes to them. A window the user minimized doesn't count: the click brings it back
+    ///   itself when it's the one minimized most recently, and otherwise a switch would;
+    /// - a read that can tell: complete, with every open window's profile known for sure.
+    static func decide(isOn: Bool, current: UUID?, held: Bool, frontIsCurrentAndShown: Bool, windows: [ProfileWindow]?, complete: Bool) -> Decision {
+        guard isOn, let current, !held, !frontIsCurrentAndShown else { return .disarm }
+        guard let windows else { return .unsure }
+        if windows.contains(where: { $0.profile == .profile(current) && !$0.isMinimized }) {
+            return .disarm
+        }
+        if !complete || windows.contains(where: { !$0.isMinimized && $0.profileIsUncertain }) {
+            return .unsure
+        }
+        return .arm
+    }
+
+    /// Whether the rule applies, from a complete read alone.
+    static func applies(isOn: Bool, current: UUID?, windows: [ProfileWindow]) -> Bool {
+        decide(isOn: isOn, current: current, held: false, frontIsCurrentAndShown: false, windows: windows, complete: true) == .arm
+    }
+
+    /// Whether the window in front, as the tracker docks to it, settles the rule without a read of every window: it's
+    /// the current profile's, open on a desktop being shown, so the current profile has an open window (#51, #54).
+    static func frontRulesOut(current: UUID?, frontProfile: UUID?, frontShown: Bool) -> Bool {
+        guard let current, frontProfile == current else { return false }
+        return frontShown
+    }
+
+    /// Where a window that has come to the front came from, as far as Side Tabs knows (#54).
+    struct Origin: Equatable, Sendable {
+        /// It came out of the Dock: Side Tabs minimized it, or the last read had it minimized.
+        var cameOutOfDock = false
+        /// When Safari said it created it, if it did lately.
+        var createdAt: Date?
+
+        init(cameOutOfDock: Bool = false, createdAt: Date? = nil) {
+            self.cameOutOfDock = cameOutOfDock
+            self.createdAt = createdAt
+        }
+    }
+
+    /// Whether a window that has come to the front was brought by a click on the icon: it's another profile's (never
+    /// a private window or one whose profile can't be told), it came within `clickWindow` of the click, or the click
+    /// came within `lateClick` after it, and it's one the click can bring: one that came out of the Dock, or one Safari
+    /// created on the click (#54). A window on another desktop that macOS took the user to is neither, and stays a
+    /// normal change of profile: windows on other desktops are never touched (#42).
+    static func broughtByClick(windowProfile: ProfileResolution, current: UUID?, clickAt: Date?, windowAt: Date, origin: Origin) -> Bool {
         guard let current, let clickAt, let profile = windowProfile.profileID, profile != current else { return false }
         let after = windowAt.timeIntervalSince(clickAt)
-        return after >= -lateClick && after <= clickWindow
+        guard after >= -lateClick && after <= clickWindow else { return false }
+        if origin.cameOutOfDock { return true }
+        guard let createdAt = origin.createdAt else { return false }
+        let created = createdAt.timeIntervalSince(clickAt)
+        return created >= -lateClick && created <= clickWindow
+    }
+
+    /// Whether the origin of the window may still be learned: Safari reports a window it created a moment after it
+    /// comes to the front. So with the click in, a window whose origin isn't known yet is waited for until
+    /// `clickWindow` after the click.
+    static func mayStillLearnOrigin(_ origin: Origin, clickAt: Date, now: Date) -> Bool {
+        !origin.cameOutOfDock && origin.createdAt == nil && now.timeIntervalSince(clickAt) < clickWindow
+    }
+}
+
+/// The holds the Dock icon rule last decided with (#54 review): a change of them takes a look, and nothing else that
+/// HoldWatcher reports does (every app's hiding, unhiding and quitting). Seeded by every decision, so holds that
+/// were there when Side Tabs started, and end, are a change.
+nonisolated struct HoldGate: Equatable, Sendable {
+    private var last: Set<CopySilence.Hold> = []
+
+    init() {}
+
+    /// The rule decided with these holds.
+    mutating func decided(with holds: Set<CopySilence.Hold>) {
+        last = DockIconRule.holdsThatCount(holds)
+    }
+
+    /// HoldWatcher reported a change: whether the holds the rule uses changed, which takes a look.
+    mutating func changed(to holds: Set<CopySilence.Hold>) -> Bool {
+        let counted = DockIconRule.holdsThatCount(holds)
+        guard counted != last else { return false }
+        last = counted
+        return true
+    }
+}
+
+/// `NewestRead` for the Dock icon rule, shared by the main thread, where decisions that need no read take their
+/// token, and the reader's queue, where each read takes its token when it starts, a check's or a sweep's alike: so
+/// tokens follow the order the reads ran in (#54 review).
+nonisolated final class ReadTokens: @unchecked Sendable {
+    private let lock = NSLock()
+    private var reads = NewestRead()
+
+    init() {}
+
+    /// A token: call when a read starts, on the queue it runs on, or when a decision is made.
+    func take() -> Int {
+        lock.withLock { reads.take() }
+    }
+
+    func accepts(_ token: Int) -> Bool {
+        lock.withLock { reads.accepts(token) }
+    }
+}
+
+extension DockIconRule {
+    /// A decision about the watcher, made with `holds`, applied unless a newer one has been: then, and only then, the
+    /// hold gate is seeded with the holds it used (#54 review). Nil when it's older than one applied.
+    static func apply(_ decision: Decision, holds: Set<CopySilence.Hold>, token: Int, tokens: ReadTokens, gate: inout HoldGate) -> Decision? {
+        guard tokens.accepts(token) else { return nil }
+        gate.decided(with: holds)
+        return decision
+    }
+}
+
+/// How often a window is looked at again after its animation (#53 review): a window whose un-minimize Safari never
+/// carries out would otherwise be looked at again every second for good. Past that, the next change tries again.
+nonisolated struct LookAgainBudget: Equatable, Sendable {
+    static let looks = 3
+    private var spent: [Int: Int] = [:]
+    /// The windows counted for the look again being asked for: each counts once per round, however many times a
+    /// sweep asks for it (#53 review).
+    private var round: Set<Int> = []
+
+    init() {}
+
+    /// Whether window `number` may be looked at again once more; if so, that look is counted, once per round.
+    mutating func spend(_ number: Int) -> Bool {
+        if round.contains(number) { return true }
+        let count = spent[number, default: 0]
+        guard count < Self.looks else { return false }
+        spent[number] = count + 1
+        round.insert(number)
+        return true
+    }
+
+    /// The look again asked for has run: the next request starts a new round.
+    mutating func newRound() {
+        round = []
+    }
+
+    /// It settled (came off the list, or Safari answered for it): the count starts over.
+    mutating func reset(_ number: Int) {
+        spent[number] = nil
+    }
+}
+
+/// The newest read wins (#54): each check of the Dock icon rule, and each sweep, takes a token when it's asked for,
+/// and an answer is applied only if no newer one has been. So a sweep's read from its start never overrides a check
+/// asked for after it, such as the one that finds a new window's profile button once Safari has added it.
+nonisolated struct NewestRead: Equatable, Sendable {
+    private var issued = 0
+    private var applied = 0
+
+    init() {}
+
+    mutating func take() -> Int {
+        issued += 1
+        return issued
+    }
+
+    /// Whether the answer of `token` may be applied; if so, it's the newest applied from now on. The same token can be
+    /// applied twice: two reads of one check that both started after it was taken, the later one last.
+    mutating func accepts(_ token: Int) -> Bool {
+        guard token >= applied else { return false }
+        applied = token
+        return true
     }
 }
 
@@ -341,6 +743,84 @@ nonisolated enum DockIconBlankWindow {
         guard let newWindows, !newWindows.isEmpty else { return .keep(.noReport) }
         guard newWindows.count == 1 else { return .keep(.unclear) }
         return verdict(of: newWindows[0])
+    }
+
+    // MARK: - Right before the close (#56)
+
+    /// What happens to the window, on the main thread, once the copy's verdict is `.close`.
+    enum BeforeClose: Equatable, Sendable {
+        /// The look on the reader's queue decides.
+        case look
+        /// It's the window in front: the user picked it, and the copy's report is older than that. It stays open, and
+        /// its change of profile's sweep does the rest.
+        case leaveOpen
+        /// The current profile has changed since the switch: no close. It's minimized, as any other profile's window
+        /// in a normal change of profile, since sweeps spared it while it was the candidate (#56 review).
+        case minimize
+    }
+
+    /// `switchInFlight`: a switch is on its way, so the tracker's window in front says nothing yet; the user has moved
+    /// on, and the window is minimized as in that change of profile (#56 review).
+    static func beforeClose(candidate: Int, front: Int?, currentAtSwitch: UUID?, currentNow: UUID?, switchInFlight: Bool = false) -> BeforeClose {
+        if switchInFlight { return .minimize }
+        if candidate == front { return .leaveOpen }
+        return currentAtSwitch == currentNow ? .look : .minimize
+    }
+
+    /// What the window looks like through Accessibility right before the close, read when its turn on the reader's
+    /// queue comes: the copy's report may be older than what the user has done since. Never the address field's text.
+    struct Look: Equatable, Sendable {
+        var isMinimized = false
+        var isFullScreen = false
+        /// Safari's main or focused window: the user picked it.
+        var isMain = false
+        var isFocused = false
+        /// The tab bar's tab buttons, nil when the window has no tab bar (the separate tab layout hides it for a lone
+        /// tab).
+        var tabCount: Int?
+        /// The address field is empty: nothing typed and no page's address. Nil when it wasn't found or Safari didn't
+        /// give its value.
+        var addressFieldIsEmpty: Bool?
+
+        init(isMinimized: Bool = false, isFullScreen: Bool = false, isMain: Bool = false, isFocused: Bool = false, tabCount: Int?, addressFieldIsEmpty: Bool?) {
+            self.isMinimized = isMinimized
+            self.isFullScreen = isFullScreen
+            self.isMain = isMain
+            self.isFocused = isFocused
+            self.tabCount = tabCount
+            self.addressFieldIsEmpty = addressFieldIsEmpty
+        }
+    }
+
+    /// Why the look keeps the window, for the log.
+    enum LookReason: String, Equatable, Sendable {
+        case noAnswer = "Safari didn't answer for it"
+        case notOpen = "it's minimized or in full screen"
+        case front = "it's Safari's main or focused window"
+        case severalTabs = "its tab bar has more than one tab"
+        case noTabButtons = "its tab bar shows no tab"
+        case tabsUnclear = "it shows no tab bar, and its copy doesn't say it has one tab"
+        case addressField = "its address field isn't empty, or wasn't found"
+    }
+
+    /// Whether the look lets the window close: an open window that isn't Safari's main or focused one, with one tab (a
+    /// tab bar with exactly one tab button; no tab bar counts as one only when its copy says one, `copyTabCount`), and
+    /// an empty address field. Text
+    /// typed there and not submitted is something in the window. Nil `look`: Safari didn't answer. When in doubt, the
+    /// window is minimized, never closed (#56).
+    static func lookKeeps(_ look: Look?, copyTabCount: Int?) -> LookReason? {
+        guard let look else { return .noAnswer }
+        if look.isMinimized || look.isFullScreen { return .notOpen }
+        if look.isMain || look.isFocused { return .front }
+        if let tabs = look.tabCount {
+            if tabs > 1 { return .severalTabs }
+            // A tab bar whose buttons weren't read: when in doubt, minimize.
+            if tabs < 1 { return .noTabButtons }
+        } else if copyTabCount != 1 {
+            return .tabsUnclear
+        }
+        guard look.addressFieldIsEmpty == true else { return .addressField }
+        return nil
     }
 }
 

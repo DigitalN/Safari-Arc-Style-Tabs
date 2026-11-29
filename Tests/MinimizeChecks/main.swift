@@ -18,8 +18,15 @@ let home = UUID()
 let work = UUID()
 let school = UUID()
 
-func window(_ number: Int, _ profile: ProfileResolution, uuid: String? = nil, minimized: Bool = false, fullScreen: Bool = false, shown: Bool = true) -> ProfileWindow {
-    ProfileWindow(number: number, uuid: uuid ?? "UUID-\(number)", profile: profile, isMinimized: minimized, isFullScreen: fullScreen, isOnShownSpace: shown)
+func window(_ number: Int, _ profile: ProfileResolution, uuid: String? = nil, minimized: Bool = false, fullScreen: Bool = false, shown: Bool = true,
+            toolbarIsSettled: Bool = true) -> ProfileWindow {
+    ProfileWindow(number: number, uuid: uuid ?? "UUID-\(number)", profile: profile, isMinimized: minimized, isFullScreen: fullScreen, isOnShownSpace: shown,
+                  toolbarIsSettled: toolbarIsSettled)
+}
+
+/// Windows the tracker docked to, in order, all at the same moment.
+func docked(_ numbers: [Int?], at: Date = Date()) -> [DockedWindow] {
+    numbers.map { DockedWindow($0, at: at) }
 }
 
 // MARK: - The current profile
@@ -318,29 +325,97 @@ do {
     ]
     check(DockIconRule.applies(isOn: true, current: work, windows: noneOpen), "it applies while the current profile has no open window")
     check(DockIconRule.applies(isOn: true, current: work, windows: []), "including when Safari has no window at all")
-    check(DockIconRule.applies(isOn: true, current: work, windows: noneOpen + [window(4, .profile(work), shown: false)]),
-          "a window on a desktop that isn't shown doesn't count as open")
+    check(!DockIconRule.applies(isOn: true, current: work, windows: noneOpen + [window(4, .profile(work), shown: false)]),
+          "the current profile's window on another desktop counts as open (#54): the click goes to it")
     check(!DockIconRule.applies(isOn: true, current: work, windows: noneOpen + [window(4, .profile(work))]), "not while it has one")
     check(!DockIconRule.applies(isOn: true, current: work, windows: noneOpen + [window(4, .profile(work), fullScreen: true, shown: true)]),
           "a full-screen window on the desktop shown is open")
+    check(!DockIconRule.applies(isOn: true, current: work, windows: noneOpen + [window(4, .profile(work), fullScreen: true, shown: false)]),
+          "and so is one in full screen on its own desktop, not shown (#54)")
     check(!DockIconRule.applies(isOn: false, current: work, windows: noneOpen), "never with the setting off")
     check(!DockIconRule.applies(isOn: true, current: nil, windows: noneOpen), "nor before there's a current profile")
 
     let click = Date()
-    check(DockIconRule.broughtByClick(windowProfile: .profile(home), current: work, clickAt: click, windowAt: click.addingTimeInterval(0.4)),
-          "another profile's window coming within a second of the click counts")
-    check(DockIconRule.broughtByClick(windowProfile: .profile(home), current: work, clickAt: click, windowAt: click.addingTimeInterval(-0.2)),
+    let fromDock = DockIconRule.Origin(cameOutOfDock: true)
+    check(DockIconRule.broughtByClick(windowProfile: .profile(home), current: work, clickAt: click, windowAt: click.addingTimeInterval(0.4), origin: fromDock),
+          "another profile's window coming out of the Dock within a second of the click counts")
+    check(DockIconRule.broughtByClick(windowProfile: .profile(home), current: work, clickAt: click, windowAt: click.addingTimeInterval(-0.2), origin: fromDock),
           "and so does one reported just before the click")
-    check(!DockIconRule.broughtByClick(windowProfile: .profile(home), current: work, clickAt: click, windowAt: click.addingTimeInterval(1.5)),
+    check(!DockIconRule.broughtByClick(windowProfile: .profile(home), current: work, clickAt: click, windowAt: click.addingTimeInterval(1.5), origin: fromDock),
           "not a window that comes later")
-    check(!DockIconRule.broughtByClick(windowProfile: .profile(work), current: work, clickAt: click, windowAt: click.addingTimeInterval(0.4)),
+    check(!DockIconRule.broughtByClick(windowProfile: .profile(work), current: work, clickAt: click, windowAt: click.addingTimeInterval(0.4), origin: fromDock),
           "only another profile's window: the current profile's own (minimized with ⌘M, say) is what the click should bring")
-    check(!DockIconRule.broughtByClick(windowProfile: .noProfile, current: work, clickAt: click, windowAt: click.addingTimeInterval(0.4)),
+    check(!DockIconRule.broughtByClick(windowProfile: .noProfile, current: work, clickAt: click, windowAt: click.addingTimeInterval(0.4), origin: fromDock),
           "never a private window")
-    check(!DockIconRule.broughtByClick(windowProfile: .unknownName, current: work, clickAt: click, windowAt: click.addingTimeInterval(0.4)),
+    check(!DockIconRule.broughtByClick(windowProfile: .unknownName, current: work, clickAt: click, windowAt: click.addingTimeInterval(0.4), origin: fromDock),
           "nor one whose profile can't be told")
-    check(!DockIconRule.broughtByClick(windowProfile: .profile(home), current: work, clickAt: nil, windowAt: click),
+    check(!DockIconRule.broughtByClick(windowProfile: .profile(home), current: work, clickAt: nil, windowAt: click, origin: fromDock),
           "nor without a click on the icon: the Window menu, App Exposé or a Dock tile is a change of profile")
+}
+
+// MARK: - The Dock icon: when the watcher arms (#54)
+
+do {
+    let noneOpen = [window(1, .profile(home), minimized: true), window(2, .profile(work), minimized: true)]
+    func decide(held: Bool = false, front: Bool = false, _ windows: [ProfileWindow]?, complete: Bool = true) -> DockIconRule.Decision {
+        DockIconRule.decide(isOn: true, current: work, held: held, frontIsCurrentAndShown: front, windows: windows, complete: complete)
+    }
+    check(decide(noneOpen) == .arm, "a complete, certain read with no open window of the current profile arms it")
+    check(decide(front: true, noneOpen) == .disarm,
+          "armed, with the front window the current profile's and shown: disarms, judged when the answer is applied, so a stale read can't arm it")
+    check(decide(front: true, nil) == .disarm, "and that needs no read")
+    check(decide(nil) == .unsure, "with nothing in front that settles it, it takes a read")
+    check(decide(held: true, noneOpen) == .disarm, "never armed while something holds Safari back (asleep, the screen locked)")
+    // #54 review: Safari hidden is no hold for the rule. A click on the Dock icon is how a hidden Safari comes back.
+    check(DockIconRule.holdsThatCount([.safariHidden]).isEmpty, "Safari hidden doesn't keep the watcher off")
+    check(decide(held: !DockIconRule.holdsThatCount([.safariHidden]).isEmpty, noneOpen) == .arm, "so with Safari hidden and no open window, it arms")
+    check(DockIconRule.holdsThatCount([.screenLocked, .safariHidden]) == [.screenLocked]
+          && DockIconRule.holdsThatCount([.asleep, .displaysAsleep, .screenSaver, .sessionInactive]).count == 4,
+          "sleep, the displays asleep, the screen locked, the screen saver and the session switched away do")
+
+    // Reads that can't tell don't arm.
+    check(decide(noneOpen + [window(3, .noProfile, toolbarIsSettled: false)]) == .unsure,
+          "a toolbar not read yet (before its profile button exists, or one that timed out) doesn't arm")
+    check(decide(noneOpen + [window(3, .unknownName)]) == .unsure, "nor does a window of a profile the list doesn't have (renamed, say)")
+    check(decide(noneOpen + [window(3, .ambiguous)]) == .unsure, "nor one whose profile shares its name")
+    check(decide(noneOpen, complete: false) == .unsure, "nor an incomplete read: a window Safari didn't answer for isn't a closed one")
+    check(decide(noneOpen + [window(3, .noProfile)]) == .arm, "a private window, its toolbar read for good, says nothing about the current profile")
+    check(decide(noneOpen + [window(3, .unknownName, minimized: true)]) == .arm, "nor does a minimized window, whatever its profile")
+    check(decide(noneOpen + [window(3, .profile(work)), window(4, .unknownName)], complete: false) == .disarm,
+          "an open window of the current profile disarms even in a read that couldn't tell the rest")
+    check(DockIconRule.unsureRetries == 5, "a read that couldn't tell is made again, up to 5 times")
+
+    // The current profile's window on another desktop, or in full screen, doesn't arm it.
+    check(decide(noneOpen + [window(4, .profile(work), shown: false)]) == .disarm, "the current profile's window on another desktop: doesn't arm")
+    check(decide(noneOpen + [window(4, .profile(work), fullScreen: true, shown: false)]) == .disarm, "nor in full screen")
+
+    // After a Dock click, only a window that came out of the Dock, or that Safari created on the click, is its doing.
+    let click = Date()
+    let at = click.addingTimeInterval(0.3)
+    check(!DockIconRule.broughtByClick(windowProfile: .profile(home), current: work, clickAt: click, windowAt: at, origin: DockIconRule.Origin()),
+          "a desktop switch after a Dock click (macOS took the user to another profile's window there): not the click's doing")
+    check(DockIconRule.broughtByClick(windowProfile: .profile(home), current: work, clickAt: click, windowAt: at,
+                                      origin: DockIconRule.Origin(createdAt: click.addingTimeInterval(0.1))),
+          "a window Safari created on the click is")
+    check(!DockIconRule.broughtByClick(windowProfile: .profile(home), current: work, clickAt: click, windowAt: at,
+                                       origin: DockIconRule.Origin(createdAt: click.addingTimeInterval(-5))),
+          "one created well before the click isn't")
+    check(DockIconRule.mayStillLearnOrigin(DockIconRule.Origin(), clickAt: click, now: at),
+          "Safari's word that it created the window can come after it's in front: waited for until a second after the click")
+    check(!DockIconRule.mayStillLearnOrigin(DockIconRule.Origin(), clickAt: click, now: click.addingTimeInterval(DockIconRule.clickWindow)),
+          "and no longer")
+    check(!DockIconRule.mayStillLearnOrigin(DockIconRule.Origin(cameOutOfDock: true), clickAt: click, now: at), "nothing to wait for once it's known")
+
+    // An older read never overrides a newer one: a switch from a full-screen window, whose sweep read the new window
+    // before its profile button existed, and the check 0.1 s later that found it.
+    var reads = NewestRead()
+    let sweep = reads.take()
+    let check1 = reads.take()
+    check(reads.accepts(check1), "the newer check's answer is applied")
+    check(!reads.accepts(sweep), "the sweep's older read, coming in after it, isn't")
+    let disarm = reads.take()
+    let check2 = reads.take()
+    check(reads.accepts(check2) && !reads.accepts(disarm), "whatever order they come in, only answers newer than the last applied go")
 }
 
 // MARK: - The Dock icon's blank window
@@ -385,6 +460,376 @@ do {
     let windows = [ProfileWindow(number: 1, profile: .profile(work)), ProfileWindow(number: 2, profile: .profile(home)), ProfileWindow(number: 3, profile: .profile(school))]
     let spared = MinimizeRules.plan(current: work, left: nil, front: 1, windows: windows, list: MinimizedList(), spare: [3])
     check(spared.minimize == [2], "a sweep spares the window the Dock icon brought out while its fate is decided")
+}
+
+// MARK: - Sets that don't wait for the animation (#51, #53)
+
+do {
+    let now = Date()
+    let just = now.addingTimeInterval(-0.1)
+    let long = now.addingTimeInterval(-MinimizeRules.animationAllowance - 0.1)
+
+    // The in-flight list: a window counts as it will be once its animation is over, for sweeps and switches alike.
+    let inFlight = [
+        1: WindowInFlight(minimized: true, at: just),     // on its way into the Dock: Safari still says open
+        2: WindowInFlight(minimized: false, at: just),    // on its way out: Safari still says minimized
+        3: WindowInFlight(minimized: true, at: long),     // long landed: what Safari says goes
+    ]
+    check(MinimizeRules.settledMinimized(1, reported: false, inFlight: inFlight, now: now), "a window just minimized counts as minimized while Safari still reports it open")
+    check(!MinimizeRules.settledMinimized(2, reported: true, inFlight: inFlight, now: now), "a window just brought back counts as open while Safari still reports it minimized")
+    check(!MinimizeRules.settledMinimized(3, reported: false, inFlight: inFlight, now: now), "once the allowance is over, Safari's report goes")
+    check(!MinimizeRules.settledMinimized(4, reported: false, inFlight: inFlight, now: now) && MinimizeRules.settledMinimized(4, reported: true, inFlight: inFlight, now: now),
+          "a window not in flight is as Safari reports it")
+    check(MinimizeRules.isMinimizing(1, inFlight: inFlight, now: now) && !MinimizeRules.isMinimizing(2, inFlight: inFlight, now: now)
+          && !MinimizeRules.isMinimizing(3, inFlight: inFlight, now: now), "only a minimize sent within the allowance is still on its way")
+
+    // `settled` with windows in flight: a sweep plans from it, so the window on its way into the Dock isn't
+    // minimized again, and the one on its way out isn't brought back twice.
+    var list = MinimizedList()
+    list.add(1, uuid: nil, profile: home, usedLast: true)
+    list.add(2, uuid: nil, profile: work, usedLast: true)
+    let reported = [window(5, .profile(work)), window(1, .profile(home)), window(2, .profile(work), minimized: true)]
+    let settled = MinimizeRules.settled(reported, inFlight: inFlight, now: now)
+    let plan = MinimizeRules.plan(current: work, left: home, front: 5, windows: settled, list: list)
+    check(plan.minimize.isEmpty, "a window on its way into the Dock isn't minimized a second time")
+    check(plan.restore.isEmpty, "nor is one on its way out brought back a second time")
+
+    // A switch reads Safari's windows the same way: a target on its way into the Dock counts as minimized, so the
+    // switch brings it back rather than taking it for open.
+    let facts = reported.map {
+        WindowFacts(number: $0.number, profile: $0.profile, isMinimized: MinimizeRules.settledMinimized($0.number, reported: $0.isMinimized, inFlight: inFlight, now: now))
+    }
+    check(facts.first { $0.number == 1 }?.isMinimized == true, "a switch sees the window on its way into the Dock as minimized")
+    check(ProfileRules.switchTarget(for: home, among: facts, usedLast: list.usedLast(in: home), listed: list.numbers)?.number == 1,
+          "and brings it forward as the window used last")
+
+    // A late minimize stays on the list: Safari may report it open until its minimize lands (#53).
+    let late = MinimizeRules.reconciled(list, with: reported, inFlight: inFlight, now: now)
+    check(late.list.contains(1), "a window minimized a moment ago that reads as open stays on the list")
+    check(late.lookAgain == [1], "and is looked at again once the allowance is over")
+    let landedLate = MinimizeRules.reconciled(list, with: reported, inFlight: inFlight, now: now.addingTimeInterval(MinimizeRules.animationAllowance))
+    check(!landedLate.list.contains(1) && landedLate.lookAgain.isEmpty,
+          "after the allowance, a window that still reads as open comes off: Safari didn't minimize it, and the next change tries again")
+    check(MinimizeRules.restoreLook(1, minimizedNow: false, inFlight: inFlight, now: now) == .sendKeepingListed,
+          "a restore's look that finds a window minimized a moment ago open doesn't take it for brought back: the un-minimize goes out, and it stays listed")
+    check(MinimizeRules.restoreLook(3, minimizedNow: false, inFlight: inFlight, now: now) == .alreadyBack,
+          "one minimized long ago that reads open was brought back by the user")
+
+    // #53 review, case (b): A→B→A within a second. A2's restore must go out at once, not wait for the minimize to land
+    // and come back a second later.
+    // The switch's target, A1 (11), is already off the list; A2 (12) is on it, its minimize still on its way.
+    var aList = MinimizedList()
+    aList.add(12, uuid: nil, profile: home, usedLast: false)
+    let backToA = [11: WindowInFlight(minimized: true, at: now.addingTimeInterval(-0.3)), 12: WindowInFlight(minimized: true, at: now.addingTimeInterval(-0.3))]
+    let readA = [window(11, .profile(home)), window(12, .profile(home)), window(20, .profile(work))]
+    let planA = MinimizeRules.plan(current: home, left: work, front: 11, windows: MinimizeRules.settled(readA, inFlight: backToA, now: now), list: aList)
+    check(planA.restore == [12], "back to A at once: the plan brings back A2, which counts as minimized in flight")
+    check(MinimizeRules.restoreLook(12, minimizedNow: false, inFlight: backToA, now: now) == .sendKeepingListed,
+          "and its restore sends the un-minimize at once, though Safari still reports it open")
+    // Case (a), the setting turned off a moment after a sweep minimized W (12): restoreAll plans from the settled
+    // windows, where W counts as minimized, its look sends the un-minimize, and W stays listed until a read shows it open.
+    let offSettled = MinimizeRules.settled(readA, inFlight: backToA, now: now)
+    check(MinimizeRules.restoreAll(aList, windows: offSettled) == [12], "turning the setting off right after a minimize brings that window back")
+    check(!MinimizeRules.restoreAll(aList, windows: readA).contains(12), "which Safari's report alone, still saying open, would miss")
+    // With the setting off, nothing would read it open (looks again and Safari's deminiaturized notices need the setting
+    // on, and turning it on clears the list), so after the turn-off the list is cleared, W too, until #53's retries
+    // after a turn-off exist. While the setting is still on, a restore that times out keeps it listed (above).
+    check(MinimizeRules.restoreLook(4, minimizedNow: false, inFlight: inFlight, now: now) == .alreadyBack, "one not in flight that reads open was brought back by the user")
+    check(MinimizeRules.restoreLook(4, minimizedNow: true, inFlight: inFlight, now: now) == .send, "a minimized one is brought back")
+    check(MinimizeRules.restoreLook(1, minimizedNow: nil, inFlight: inFlight, now: now) == .send,
+          "when Safari doesn't answer the look in time, the un-minimize goes out anyway")
+
+    // An un-minimize that timed out stays on the list until a read shows the window open.
+    let unanswered = MinimizeRules.reconciled(list, with: reported, inFlight: inFlight, now: now)
+    check(unanswered.list.contains(2), "a window whose un-minimize timed out, still reported minimized, stays on the list")
+    let opened = MinimizeRules.reconciled(list, with: [window(5, .profile(work)), window(1, .profile(home), minimized: true), window(2, .profile(work))],
+                                          inFlight: inFlight, now: now)
+    check(!opened.list.contains(2) && opened.list.contains(1), "it comes off once a read shows it open")
+    check(MinimizeRules.reconciled(list, with: [window(5, .profile(work))], inFlight: inFlight, now: now).list.isEmpty, "a window that closed comes off, in flight or not")
+
+    // No read of every window for the Dock icon rule while the docked window is an open window of the current profile.
+    check(DockIconRule.frontRulesOut(current: work, frontProfile: work, frontShown: true), "the current profile's window docked and shown: no read")
+    check(!DockIconRule.frontRulesOut(current: work, frontProfile: home, frontShown: true), "another profile's window docked: read")
+    check(!DockIconRule.frontRulesOut(current: work, frontProfile: nil, frontShown: true), "a private window, or one whose profile isn't known yet, docked: read")
+    check(!DockIconRule.frontRulesOut(current: work, frontProfile: work, frontShown: false), "the current profile's window on a desktop not shown: read")
+    check(!DockIconRule.frontRulesOut(current: nil, frontProfile: work, frontShown: true), "no current profile: read")
+}
+
+// MARK: - The user's click wins (#55)
+
+do {
+    let now = Date()
+    // A switch from A to B: the tracker still docks to A1 when the switch's sweep is asked for, and its steps start
+    // before it has followed Safari to B1.
+    let a1 = 1, a2 = 2, b1 = 3
+    let windows = [window(b1, .profile(work)), window(a1, .profile(home)), window(a2, .profile(home))]
+    let atRequest = PublishedFront(number: a1, profile: home, resolved: true)
+    check(MinimizeRules.freshFront(atRequest, dockedAtRequest: a1) == nil, "the window docked when the sweep was asked for isn't a fresh front: it's the one being left")
+    check(!MinimizeRules.isSpared(a1, front: MinimizeRules.freshFront(atRequest, dockedAtRequest: a1)), "so the switch's sweep still minimizes it")
+    check(!MinimizeRules.frontStopsSweep(current: work, front: MinimizeRules.freshFront(atRequest, dockedAtRequest: a1), windows: windows),
+          "and it doesn't stop the switch's sweep")
+    let afterSwitch = MinimizeRules.plan(current: work, left: home, front: b1, windows: windows, list: MinimizedList())
+    check(afterSwitch.minimize == [a1, a2], "a sweep after a switch has the switch's target as its front window, and minimizes the window left")
+
+    // The tracker follows Safari to B1: same profile, nothing stops.
+    let followed = MinimizeRules.freshFront(PublishedFront(number: b1, profile: work, resolved: true), dockedAtRequest: a1)
+    check(followed?.number == b1 && !MinimizeRules.frontStopsSweep(current: work, front: followed, windows: windows),
+          "the switch's own window in front doesn't stop its sweep")
+
+    // The user clicks A2 while A1 shrinks.
+    let clicked = MinimizeRules.freshFront(PublishedFront(number: a2, profile: home, resolved: true), dockedAtRequest: a1)
+    check(MinimizeRules.isSpared(a2, front: clicked), "a step skips the window the tracker now docks to")
+    check(MinimizeRules.frontStopsSweep(current: work, front: clicked, windows: windows), "and the sweep stops: the window in front is another profile's")
+    let unread = MinimizeRules.freshFront(PublishedFront(number: a2, profile: nil, resolved: false), dockedAtRequest: a1)
+    check(MinimizeRules.frontStopsSweep(current: work, front: unread, windows: windows), "before its profile is read, the sweep's own read tells")
+    let privateFront = MinimizeRules.freshFront(PublishedFront(number: 9, profile: nil, resolved: true), dockedAtRequest: a1)
+    check(!MinimizeRules.frontStopsSweep(current: work, front: privateFront, windows: windows), "a private window in front doesn't stop it")
+    check(!MinimizeRules.frontStopsSweep(current: work, front: nil, windows: windows), "nor does nothing new in front")
+
+    // That change of profile, to A with A2 in front: A1, minimized a moment ago, comes back, and B1 goes.
+    var list = MinimizedList()
+    list.add(a1, uuid: nil, profile: home, usedLast: true)
+    let inFlight = [a1: WindowInFlight(minimized: true, at: now.addingTimeInterval(-0.2))]
+    let settled = MinimizeRules.settled([window(a2, .profile(home)), window(a1, .profile(home)), window(b1, .profile(work))], inFlight: inFlight, now: now)
+    let back = MinimizeRules.plan(current: home, left: work, front: a2, windows: settled, list: list)
+    check(back.restore == [a1] && back.minimize == [b1], "A1 comes back and B1 goes, without flipping between profiles")
+
+    // The clicked window landed in the Dock all the same: the change of profile brings it back.
+    var clickedList = MinimizedList()
+    clickedList.add(a2, uuid: nil, profile: home, usedLast: false)
+    clickedList.add(a1, uuid: nil, profile: home, usedLast: true)
+    let landed = [window(a2, .profile(home), minimized: true), window(a1, .profile(home), minimized: true), window(b1, .profile(work))]
+    let wins = MinimizeRules.plan(current: home, left: work, front: a2, windows: landed, list: clickedList)
+    check(wins.restore == [a1, a2], "the plan restores the front window when it's the current profile's, listed and minimized, last so it's on top")
+    check(!MinimizeRules.plan(current: home, left: work, front: a2, windows: landed, list: MinimizedList()).restore.contains(a2),
+          "but not a front window the user minimized themselves")
+    let switchTarget = MinimizeRules.settled(landed, inFlight: [a2: WindowInFlight(minimized: false, at: now.addingTimeInterval(-0.1))], now: now)
+    check(!MinimizeRules.plan(current: home, left: work, front: a2, windows: switchTarget, list: clickedList).restore.contains(a2),
+          "nor a switch's target whose un-minimize is in flight: it isn't brought back twice")
+
+    // raiseFront: only over a window this sweep brought back.
+    check(MinimizeRules.raisesFront(a2, main: a1, restored: [a1]), "the front window is raised over a window the sweep brought back")
+    check(!MinimizeRules.raisesFront(a2, main: b1, restored: [a1]), "never over a window the user clicked meanwhile")
+    check(!MinimizeRules.raisesFront(a2, main: a2, restored: [a1]) && !MinimizeRules.raisesFront(a2, main: nil, restored: [a1]),
+          "nor when it's in front already, or Safari doesn't say")
+
+    // windowAppeared: a window on the list or in flight didn't open behind; Safari posts window-created for minimizes.
+    check(!MinimizeRules.mayHaveOpenedBehind(a1, list: list, inFlight: [:], now: now), "a window on the list didn't open behind")
+    check(!MinimizeRules.mayHaveOpenedBehind(b1, list: MinimizedList(), inFlight: [b1: WindowInFlight(minimized: true, at: now.addingTimeInterval(-0.3))], now: now),
+          "nor one in flight")
+    check(MinimizeRules.mayHaveOpenedBehind(7, list: list, inFlight: inFlight, now: now), "a new window may have")
+
+    // A switch's wait for its window (#55).
+    check(ProfileRules.switchWait(main: b1, target: b1, dockedAtClick: a1, raisedAgain: false) == .landed, "the target main: done")
+    check(ProfileRules.switchWait(main: a1, target: b1, dockedAtClick: a1, raisedAgain: false) == .raiseAgain,
+          "the window docked at the click back in front: the target is raised over it once more, right away")
+    check(ProfileRules.switchWait(main: a1, target: b1, dockedAtClick: a1, raisedAgain: true) == .wait, "only once")
+    check(ProfileRules.switchWait(main: a2, target: b1, dockedAtClick: a1, raisedAgain: false) == .lost,
+          "any other window in front is the user's click, which wins: the switch counts as not done")
+}
+
+// MARK: - The Dock icon's blank window, right before the close (#56)
+
+do {
+    // A blank report that has gone stale: the copy said untouched, but the user has picked the window since.
+    check(DockIconBlankWindow.beforeClose(candidate: 7, front: 7, currentAtSwitch: work, currentNow: work) == .leaveOpen,
+          "a stale blank report, with the window now in front: no close, and it stays open")
+    check(DockIconBlankWindow.beforeClose(candidate: 7, front: 3, currentAtSwitch: work, currentNow: home) == .minimize,
+          "the current profile changed since the switch: no close, and it's minimized as in a normal change of profile")
+    check(DockIconBlankWindow.beforeClose(candidate: 7, front: 7, currentAtSwitch: work, currentNow: home) == .leaveOpen,
+          "but never minimized while it's the window in front")
+    check(DockIconBlankWindow.beforeClose(candidate: 7, front: 3, currentAtSwitch: work, currentNow: work) == .look, "otherwise the look decides")
+
+    typealias Look = DockIconBlankWindow.Look
+    let blank = Look(tabCount: 1, addressFieldIsEmpty: true)
+    check(DockIconBlankWindow.lookKeeps(blank, copyTabCount: 1) == nil, "an open window behind, one tab, an empty address field: closed")
+    check(DockIconBlankWindow.lookKeeps(nil, copyTabCount: 1) == .noAnswer, "Safari doesn't answer: minimized")
+    check(DockIconBlankWindow.lookKeeps(Look(isMain: true, tabCount: 1, addressFieldIsEmpty: true), copyTabCount: 1) == .front,
+          "Safari's main window: minimized, never closed")
+    check(DockIconBlankWindow.lookKeeps(Look(isFocused: true, tabCount: 1, addressFieldIsEmpty: true), copyTabCount: 1) == .front, "nor its focused one")
+    check(DockIconBlankWindow.lookKeeps(Look(tabCount: 0, addressFieldIsEmpty: true), copyTabCount: 1) == .noTabButtons,
+          "a tab bar found with no tab buttons read: minimized, when in doubt")
+    check(DockIconBlankWindow.lookKeeps(Look(tabCount: 2, addressFieldIsEmpty: true), copyTabCount: 1) == .severalTabs,
+          "two tabs in its tab bar, whatever the copy reported: minimized")
+    check(DockIconBlankWindow.lookKeeps(Look(tabCount: nil, addressFieldIsEmpty: true), copyTabCount: 1) == nil,
+          "no tab bar (the separate tab layout hides it for a lone tab) counts as one tab when the copy agrees")
+    check(DockIconBlankWindow.lookKeeps(Look(tabCount: nil, addressFieldIsEmpty: true), copyTabCount: 2) == .tabsUnclear
+          && DockIconBlankWindow.lookKeeps(Look(tabCount: nil, addressFieldIsEmpty: true), copyTabCount: nil) == .tabsUnclear,
+          "and only then")
+    check(DockIconBlankWindow.lookKeeps(Look(tabCount: 1, addressFieldIsEmpty: false), copyTabCount: 1) == .addressField,
+          "text in the address field, typed and not submitted, is something in the window: minimized")
+    check(DockIconBlankWindow.lookKeeps(Look(tabCount: 1, addressFieldIsEmpty: nil), copyTabCount: 1) == .addressField,
+          "an address field not found, or whose value Safari didn't give: minimized")
+    check(DockIconBlankWindow.lookKeeps(Look(isMinimized: true, tabCount: 1, addressFieldIsEmpty: true), copyTabCount: 1) == .notOpen
+          && DockIconBlankWindow.lookKeeps(Look(isFullScreen: true, tabCount: 1, addressFieldIsEmpty: true), copyTabCount: 1) == .notOpen,
+          "a window minimized or in full screen meanwhile isn't closed")
+}
+
+// MARK: - Review of #51–#56
+
+do {
+    // #55 review: a click back on the window being left. A switch A→B, the tracker follows to B1, then the user clicks
+    // A1 again while the sweep runs.
+    let a1 = 1, b1 = 3
+    let windows = [window(b1, .profile(work)), window(a1, .profile(home))]
+    let back = PublishedFront(number: a1, profile: home, resolved: true)
+    let fresh = MinimizeRules.freshFront(back, dockedAtRequest: a1, sweepFront: b1, dockedSince: docked([b1, a1]))
+    check(fresh?.number == a1, "the window being left, docked to again after the switch's target, is fresh")
+    check(MinimizeRules.isSpared(a1, front: fresh) && MinimizeRules.frontStopsSweep(current: work, front: fresh, windows: windows),
+          "so the sweep spares it and stops")
+    check(MinimizeRules.freshFront(back, dockedAtRequest: a1, sweepFront: b1, dockedSince: docked([])) == nil,
+          "while the tracker still docks to it from before the switch, it's the window being left")
+    check(MinimizeRules.freshFront(back, dockedAtRequest: a1, sweepFront: b1, dockedSince: docked([nil, a1])) == nil,
+          "nor does a moment with no window docked make it fresh: only the target in between does")
+    check(MinimizeRules.cameBack(to: a1, after: b1, dockedSince: docked([b1, a1])) && !MinimizeRules.cameBack(to: a1, after: b1, dockedSince: docked([a1, b1])),
+          "switchFinished uses the same test: back to A1 after B1, the user's click wins")
+    // The Dock icon's flow: the user clicks the window macOS brought out after the new window came to the front.
+    let brought = 7, new = 8
+    check(MinimizeRules.freshFront(PublishedFront(number: brought, profile: home, resolved: true), dockedAtRequest: brought, sweepFront: new,
+                                   dockedSince: docked([new, brought]))?.number == brought,
+          "the window macOS brought out, clicked after the Dock icon's new window, is fresh too")
+
+    // #53 review: an un-minimize kept on the list until Safari says the window came out.
+    var list = MinimizedList()
+    list.add(5, uuid: nil, profile: home, usedLast: false)
+    list.add(6, uuid: nil, profile: home, usedLast: false)
+    check(!MinimizeRules.cameOutOfDock(5, list: list, awaitingOpen: [5]).contains(5),
+          "a window whose un-minimize Safari didn't confirm comes off the list when Safari says it came out of the Dock, so a ⌘M after is the user's")
+    check(MinimizeRules.cameOutOfDock(6, list: list, awaitingOpen: [5]).contains(6), "one not waiting for that stays")
+    var budget = LookAgainBudget()
+    var looks = 0
+    for _ in 0..<5 {
+        if budget.spend(5) { looks += 1 }
+        budget.newRound()
+    }
+    check(looks == 3, "a window is looked at again up to three times, and no more: a set Safari never carries out isn't asked about every second for good")
+    check(budget.spend(6), "each window has its own count")
+    budget.reset(5)
+    check(budget.spend(5), "which starts over once the window settles")
+
+    // Counted once per look-again round: A→B→A asks for A2 in reconcile and in its restore step (#53 review).
+    var rounds = LookAgainBudget()
+    check(rounds.spend(9) && rounds.spend(9), "asked twice in one round")
+    rounds.newRound()
+    check(rounds.spend(9), "a second round")
+    rounds.newRound()
+    check(rounds.spend(9), "a third round: so asking twice in the first counted once")
+    rounds.newRound()
+    check(!rounds.spend(9), "and the fourth is past the budget")
+
+    // #55 review: the switch's raise-again and freshness agree. B1 raised, the tracker docks B1, the click's own
+    // activation puts A1 in front, the switch raises B1 again and lands: a return to A1 docked before it landed, or
+    // tracked a moment after, is that bounce, not the user's.
+    let landed = Date()
+    let until = MinimizeRules.bounceUntil(raisedAgain: true, landedAt: landed)
+    check(until == landed.addingTimeInterval(MinimizeRules.trackerLag), "a switch that raised again ignores returns until a moment after it landed")
+    check(MinimizeRules.bounceUntil(raisedAgain: false, landedAt: landed) == nil,
+          "one that didn't (a new window opened for the Dock icon, say) ignores nothing")
+    let bounce = [DockedWindow(b1, at: landed.addingTimeInterval(-0.3)), DockedWindow(a1, at: landed.addingTimeInterval(-0.1))]
+    check(!MinimizeRules.cameBack(to: a1, after: b1, dockedSince: bounce, ignoringUntil: until),
+          "the bounce before landing isn't the user's: switchFinished keeps the switch, and the sweep doesn't stop")
+    check(MinimizeRules.freshFront(back, dockedAtRequest: a1, sweepFront: b1, dockedSince: bounce, ignoringUntil: until) == nil,
+          "the sweep, given the same time from .raised, reads it the same way")
+    let lagged = [DockedWindow(b1, at: landed.addingTimeInterval(-0.3)), DockedWindow(a1, at: landed.addingTimeInterval(0.2))]
+    check(!MinimizeRules.cameBack(to: a1, after: b1, dockedSince: lagged, ignoringUntil: until), "nor a bounce the tracker reports a little late")
+    // [B1, A1 (user)]: the bounce cleared before the tracker read, and the user went back to A1 later.
+    let user = [DockedWindow(b1, at: landed.addingTimeInterval(0.1)), DockedWindow(a1, at: landed.addingTimeInterval(1))]
+    check(MinimizeRules.cameBack(to: a1, after: b1, dockedSince: user, ignoringUntil: until),
+          "a return to A1 after the switch landed is the user's, even if the bounce was never tracked")
+    check(MinimizeRules.freshFront(back, dockedAtRequest: a1, sweepFront: b1, dockedSince: user, ignoringUntil: until)?.number == a1,
+          "and stops the sweep")
+    check(MinimizeRules.cameBack(to: a1, after: b1, dockedSince: bounce + [DockedWindow(b1, at: landed), DockedWindow(a1, at: landed.addingTimeInterval(2))],
+                                 ignoringUntil: until),
+          "a return after the bounce and the target again is the user's")
+    check(ProfileRules.switchWait(main: a1, target: b1, dockedAtClick: a1, raisedAgain: false) == .raiseAgain,
+          "the switch raises again over that bounce, which is what sets the time")
+
+    // #56 review: a sweep runs after a switch whose sweep spared the Dock icon's window once that window no longer waits
+    // for its verdict, whatever reason waited: `deferred` keeps the first reason, so a Dock icon sweep may have been
+    // folded into a look again or a window opened behind.
+    for reason: MinimizeReason? in [.dockIcon, .lookAgain, .openedBehind, .change, nil] {
+        check(!MinimizeRules.switchCovers(deferred: reason, switchSpared: [7], candidate: nil),
+              "the Dock icon's window, spared and no longer waiting: a sweep follows the switch (waiting: \(reason?.rawValue ?? "nothing"))")
+    }
+    check(MinimizeRules.switchCovers(deferred: .lookAgain, switchSpared: [7], candidate: 7),
+          "while it still waits for its verdict, the switch's sweep covers what waited; its verdict sweeps itself")
+    check(MinimizeRules.switchCovers(deferred: .dockIcon, switchSpared: [], candidate: nil) && MinimizeRules.switchCovers(deferred: .change, switchSpared: [], candidate: nil),
+          "a switch that spared nothing covers what waited")
+    check(MinimizeRules.switchCovers(deferred: .lookAgain, switchSpared: [7], candidate: 9) == false,
+          "nor when another window waits now")
+    check(DockIconBlankWindow.beforeClose(candidate: 7, front: 7, currentAtSwitch: work, currentNow: work, switchInFlight: true) == .minimize,
+          "while a switch is on its way, the window in front says nothing: the Dock icon's window is minimized, not left open")
+
+    // #53 review, the other way: B→A→B within one animation. A2's un-minimize is in flight; B's sweep minimizes it
+    // all the same, though Safari still reports it minimized.
+    let now = Date()
+    let restoring = [12: WindowInFlight(minimized: false, at: now.addingTimeInterval(-0.2))]
+    check(MinimizeRules.minimizeLook(12, minimizedNow: true, fullScreen: false, main: false, inFlight: restoring, now: now) == .send,
+          "a window brought back a moment ago that still reads minimized is minimized again, and listed")
+    check(MinimizeRules.minimizeLook(12, minimizedNow: true, fullScreen: false, main: false, inFlight: [:], now: now) == .already,
+          "one minimized with nothing in flight is minimized already")
+    check(MinimizeRules.minimizeLook(12, minimizedNow: false, fullScreen: true, main: false, inFlight: restoring, now: now) == .already,
+          "a full-screen window is never minimized")
+    check(MinimizeRules.minimizeLook(12, minimizedNow: false, fullScreen: false, main: true, inFlight: [:], now: now) == .spared,
+          "Safari's main window is spared")
+    check(MinimizeRules.minimizeLook(12, minimizedNow: nil, fullScreen: nil, main: nil, inFlight: [:], now: now) == .send,
+          "when Safari doesn't answer the look, the minimize goes out on the sweep's own read")
+    check(MinimizeRules.isRestoring(12, inFlight: restoring, now: now) && !MinimizeRules.isRestoring(12, inFlight: restoring, now: now.addingTimeInterval(1)),
+          "only within the allowance")
+}
+
+// MARK: - The Dock icon rule's tokens and holds (#54 review)
+
+do {
+    // Tokens are taken when reads run, on the queue: a check's read queued before a sweep runs first and takes the
+    // older token, so the sweep's outcome wins over it whatever order the answers arrive in. With ReadTokens, as the app
+    // does: each read takes its token in its own work item on a serial queue, the check's queued (and asked for) first.
+    let tokens = ReadTokens()
+    let queue = DispatchQueue(label: "minimize-checks.reads")
+    let askedForSweep = tokens.take()   // a decision on the main thread meanwhile, older than both reads
+    var checkRead = 0, sweepRead = 0
+    queue.async { checkRead = tokens.take() }
+    queue.async { sweepRead = tokens.take() }
+    queue.sync {}
+    check(checkRead > askedForSweep && sweepRead > checkRead, "tokens follow the order the reads started in, not when they were asked for")
+    check(tokens.accepts(sweepRead), "the sweep's answer, from the read that ran later, is applied")
+    check(!tokens.accepts(checkRead), "the check's, arriving after it, isn't")
+    check(!tokens.accepts(askedForSweep), "nor anything taken before either read started")
+    var reads = NewestRead()
+    let first = reads.take()
+    let second = reads.take()
+    check(reads.accepts(second) && !reads.accepts(first), "NewestRead itself: the later token wins")
+    // The same token twice: two reads that both started after it was taken; the later answer goes last.
+    var same = NewestRead()
+    let token = same.take()
+    check(same.accepts(token) && same.accepts(token), "an equal token is accepted")
+    let disarm = same.take()
+    check(same.accepts(disarm) && !same.accepts(token), "but nothing older than the last applied")
+
+    // The hold gate: only a change of the holds the rule uses takes a look, and it's seeded by every decision.
+    var gate = HoldGate()
+    check(!gate.changed(to: [.safariHidden]), "Safari hidden or shown (another app's hide, unhide or quit) takes no look")
+    check(gate.changed(to: [.screenLocked]), "the screen locking does")
+    check(!gate.changed(to: [.screenLocked, .safariHidden]), "and Safari hidden on top of it doesn't")
+    check(gate.changed(to: []), "the screen unlocking does")
+    var relaunched = HoldGate()
+    relaunched.decided(with: [.screenLocked])
+    check(relaunched.changed(to: []), "Side Tabs started while the screen was locked: the rule decided with the lock, so unlocking takes a look")
+    var unseeded = HoldGate()
+    check(!unseeded.changed(to: []), "which an unseeded gate would miss")
+
+    // Applying a decision seeds the gate, and only once it's accepted (#54 review).
+    let ruleTokens = ReadTokens()
+    var seeded = HoldGate()
+    let old = ruleTokens.take()
+    let newer = ruleTokens.take()
+    check(DockIconRule.apply(.disarm, holds: [.screenLocked], token: newer, tokens: ruleTokens, gate: &seeded) == .disarm,
+          "a decision newer than any applied is applied")
+    check(seeded.changed(to: []), "and seeds the gate with its holds: the screen unlocking then takes a look")
+    var notSeeded = HoldGate()
+    check(DockIconRule.apply(.arm, holds: [.screenLocked], token: old, tokens: ruleTokens, gate: &notSeeded) == nil,
+          "an older decision isn't applied")
+    check(!notSeeded.changed(to: []), "and doesn't seed the gate")
 }
 
 if failures > 0 {

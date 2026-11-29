@@ -99,6 +99,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         holdWatcher.onChange = { [store, weak self] in
             store.holdsMayHaveChanged()
             self?.dock?.holdsMayHaveChanged()
+            self?.safariProfiles.holdsMayHaveChanged()
         }
         holdWatcher.start()
         store.holdsMayHaveChanged()
@@ -164,6 +165,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         dock.start()
         // Notices clicks on Safari's Dock icon while the minimize setting needs it (#42).
         safariProfiles.dockIconWatcher = SafariDockIconWatcher()
+        safariProfiles.currentHolds = { [holdWatcher] in holdWatcher.holds }
         safariProfiles.start()
         store.requestSnapshot()
         tabCleanup.start()

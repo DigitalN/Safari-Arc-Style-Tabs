@@ -66,6 +66,18 @@ nonisolated struct ToolbarWindow: Equatable, Sendable {
     var title: String? = nil
 }
 
+/// What a switch does while it waits for its target to be Safari's main window (#55).
+nonisolated enum SwitchWait: Equatable, Sendable {
+    /// The target is main: done.
+    case landed
+    /// The window docked at the click came back to the front (the click brings Safari forward with it): raise the
+    /// target over it once more, right away.
+    case raiseAgain
+    case wait
+    /// Another window came to the front: the user clicked it, and their click wins. The switch counts as not done.
+    case lost
+}
+
 /// A Safari window, for choosing the one a switch brings forward.
 nonisolated struct WindowFacts: Equatable, Sendable {
     let number: Int
@@ -111,6 +123,16 @@ nonisolated enum ProfileRules {
         let keys = copiesListing(windowTitle: windowTitle, profileName: profile.name, in: windows, excluding: othersKeys)
         guard keys.count == 1, let key = keys.first, key.isDefault == profile.isDefault, key != profile.key else { return nil }
         return key
+    }
+
+    // MARK: - A switch waiting for its window (#55)
+
+    /// What a switch does when Safari's main window is `main` (#55). `raisedAgain`: it raised the target once more
+    /// already, which it does only once.
+    static func switchWait(main: Int, target: Int, dockedAtClick: Int?, raisedAgain: Bool) -> SwitchWait {
+        if main == target { return .landed }
+        if main == dockedAtClick { return raisedAgain ? .wait : .raiseAgain }
+        return .lost
     }
 
     // MARK: - Which profile a window belongs to

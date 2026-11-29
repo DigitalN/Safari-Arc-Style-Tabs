@@ -1,6 +1,7 @@
 import AppKit
 import Observation
 import SafariServices
+import os
 import os.log
 
 /// Safari's profiles for the sidebar's bottom bar (#33): one button per profile, which one the front
@@ -168,6 +169,18 @@ final class SafariProfiles {
     var dockIconWatcher: (any SafariDockIconWatching)? {
         get { minimizing.dockIconWatcher }
         set { minimizing.dockIconWatcher = newValue }
+    }
+
+    /// What holds Safari back now (asleep, the screen locked and the like), for the Dock icon rule, which isn't armed
+    /// meanwhile (#54). Set it before `start`.
+    var currentHolds: (() -> Set<CopySilence.Hold>)? {
+        get { minimizing.currentHolds }
+        set { minimizing.currentHolds = newValue }
+    }
+
+    /// Something holding Safari back started or ended: the Dock icon rule is looked at again (#54).
+    func holdsMayHaveChanged() {
+        minimizing.holdsChanged()
     }
 
     /// Call after the tracker has started.
@@ -359,6 +372,44 @@ final class SafariProfiles {
         return (AXUIElementCreateApplication(app.processIdentifier), app.processIdentifier)
     }
 
+    // MARK: - Reads nobody waits on (#51)
+
+    /// The background reads on the reader's queue, by kind, from when they're queued until they start.
+    @ObservationIgnored private let queuedReads = OSAllocatedUnfairLock<Set<String>>(initialState: [])
+
+    /// A read nobody is waiting on, on the reader's queue (#51): skipped while the same one (`key`) is queued and
+    /// hasn't started, and stepping aside, to the back of the queue, while a switch asked for after it waits there.
+    /// So a click never waits behind it.
+    func backgroundRead(_ key: String, _ work: @escaping @Sendable () -> Void) {
+        guard queuedReads.withLock({ $0.insert(key).inserted }) else { return }
+        Self.runAside(key, queued: queuedReads, reader: reader, switcher: switcher, work)
+    }
+
+    /// Forgets every window's toolbar, the reader's cache and its mirror, when a profile's name or symbol may have
+    /// changed (#51 review). The mirror says nothing from now until the forget has run on the reader's queue, and reads
+    /// still queued no longer count as duplicates: every read asked for after this, `backgroundRead` or not, runs
+    /// after the forget and reads the toolbars afresh. Always forget through this: the reader's own forget is
+    /// `carryOutForgetToolbars()`, for this alone.
+    func forgetToolbars() {
+        let reader = reader
+        reader.forgetComing()
+        queuedReads.withLock { $0.removeAll() }
+        reader.queue.async { reader.carryOutForgetToolbars() }
+    }
+
+    nonisolated private static func runAside(_ key: String, queued: OSAllocatedUnfairLock<Set<String>>, reader: ProfileReader,
+                                             switcher: ProfileSwitcher, _ work: @escaping @Sendable () -> Void) {
+        reader.queue.async {
+            if switcher.hasPendingSwitch {
+                // The switch was queued after this: let it go first.
+                runAside(key, queued: queued, reader: reader, switcher: switcher, work)
+                return
+            }
+            queued.withLock { _ = $0.remove(key) }
+            work()
+        }
+    }
+
     /// Reads the File menu and every window's profile, off the main thread, and checks the one against
     /// the other (`menuRead`). `trigger`: something happened that may have changed the profiles, which
     /// starts the reads again from the shortest wait; reads again after one that didn't agree aren't.
@@ -373,7 +424,7 @@ final class SafariProfiles {
         let reader = reader
         let element = app.element
         let pid = app.pid
-        reader.queue.async { [weak self] in
+        backgroundRead("menu") { [weak self] in
             let reading = reader.readMenu(application: element)
             // What the windows say, to check the read against. Each window's profile is read once and
             // kept, so this is cheap after the first time, and the first switch after a launch is quick.
@@ -534,6 +585,8 @@ final class SafariProfiles {
         minimizing.dockedWindowChanging(from: tracker.previousReading, profile: dockedResolved ? dockedProfileID : nil)
         let window = tracker.window
         dockedWindow = window
+        // Sweeps in progress leave it alone from now on, before its profile is read (#55).
+        minimizing.dockedWindowIs(number: window.flatMap { tracker.windowNumber(of: $0) })
         // A window just docked may be one Safari restored without telling its copy (#82).
         store.dockedWindowChanged()
         dockedNumber = nil
@@ -546,6 +599,20 @@ final class SafariProfiles {
         unseenTabs.dockedWindowChanged(to: window)
         guard let window else {
             setDocked(nil)
+            return
+        }
+        // A window whose toolbar has been read before resolves here and now, from the mirror of the reader's cache,
+        // rather than behind whatever is on the reader's queue, such as a sweep's minimizes: a switch's preview, and
+        // the commands held for it, don't wait for those (#51). The tracker's reading is the new window's by now.
+        if let number = tracker.windowNumber(of: window), let toolbar = reader.knownToolbar(number) {
+            // On the next turn of the main thread, as a read from the queue would arrive, not inside the tracker's
+            // own update.
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, let docked = self.dockedWindow, CFEqual(docked, window) else { return }
+                    self.dockedToolbarRead(toolbar, number: number, window: window, isKept: true)
+                }
+            }
             return
         }
         readDockedToolbar(window)
@@ -637,7 +704,7 @@ final class SafariProfiles {
     private func countLikeWindows() {
         guard let element = application?.element else { return }
         let reader = reader
-        reader.queue.async { [weak self] in
+        backgroundRead("count") { [weak self] in
             let windows = reader.windows(application: element).map {
                 ToolbarWindow(number: $0.number, toolbar: $0.toolbar, title: $0.title)
             }
@@ -699,7 +766,8 @@ final class SafariProfiles {
         }
     }
 
-    private func dockedToolbarRead(_ toolbar: ToolbarProfile, number: Int?, window: AXUIElement) {
+    /// `isKept`: the reader's cache had it, so it's final and isn't read again.
+    private func dockedToolbarRead(_ toolbar: ToolbarProfile, number: Int?, window: AXUIElement, isKept: Bool = false) {
         // A read again of the same window that Safari didn't answer keeps what was read before (#46: the toolbars
         // are read again when a profile's symbol changes).
         if toolbar == .unknown, case .profile = dockedToolbar, number != nil, number == dockedNumber {
@@ -727,7 +795,7 @@ final class SafariProfiles {
         dockedOpenSince = max(firstSeen, listening.addingTimeInterval(Self.listenGrace))
         // Right after a window opens, Safari may not have added the profile button yet (up to 50 ms
         // in #28), or may not have answered: look again shortly.
-        let retry = toolbar == .unknown ? 5 : toolbar == .noProfileButton ? 2 : 0
+        let retry = isKept ? 0 : toolbar == .unknown ? 5 : toolbar == .noProfileButton ? 2 : 0
         if toolbarRetries < retry {
             toolbarRetries += 1
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
@@ -973,6 +1041,14 @@ final class SafariProfiles {
         return beginSwitch(to: profile)
     }
 
+    /// The docked window's number and profile, once its toolbar has been read (`profile` nil for a private window or
+    /// one whose profile can't be told); nil while it's being read. Fresher than what MinimizeOtherProfiles last
+    /// heard in `frontResolved` (#51, #54).
+    var dockedFront: (number: Int?, profile: UUID?)? {
+        guard dockedResolved, dockedWindow != nil else { return nil }
+        return (dockedNumber, dockedProfileID)
+    }
+
     /// Which profile a window belongs to, with what's known now, for work done off the main thread.
     func makeResolver() -> ProfileResolver {
         ProfileResolver(profiles: profiles, copyWindows: copyWindows, windows: knownWindows)
@@ -1018,7 +1094,8 @@ final class SafariProfiles {
             resolve: makeResolver()
         )
         request.pageTitle = swipe?.pageTitle
-        let sweepStart = minimizing.switchStarting(to: profile.id, reason: reason)
+        request.dockedAtClick = docked.flatMap { tracker.windowNumber(of: $0) }
+        let sweepStart = minimizing.switchStarting(to: profile.id, reason: reason, dockedAtClick: request.dockedAtClick)
         request.sweep = sweepStart.sweep
         request.sweepGeneration = sweepStart.generation
         // What the sidebar shows while the window comes in (#44): only for the buttons, the dropdown and a closed
@@ -1046,8 +1123,16 @@ final class SafariProfiles {
                     guard let self else { return }
                     self.switchFinished(outcome, pending: pending, position: position, since: since)
                     let succeeded: Bool
+                    var front: Int?
+                    var bounceUntil: Date?
                     switch outcome {
-                    case .raised, .opened: succeeded = true
+                    case .raised(_, _, let window, let until):
+                        succeeded = true
+                        front = window
+                        bounceUntil = until
+                    case .opened(_, let window):
+                        succeeded = true
+                        front = window
                     case .menuOutOfDate, .superseded, .failed: succeeded = false
                     }
                     if case .superseded = outcome {
@@ -1055,7 +1140,8 @@ final class SafariProfiles {
                     } else if !succeeded, self.store.switchPreview?.id == previewID {
                         self.store.endSwitchPreview(because: "the switch didn't work")
                     }
-                    self.minimizing.switchFinished(token: sweepStart.token, profile: profileID, succeeded: succeeded)
+                    self.minimizing.switchFinished(token: sweepStart.token, profile: profileID, succeeded: succeeded, front: front,
+                                                   bounceUntil: bounceUntil)
                     then?(succeeded)
                 }
             }
@@ -1098,13 +1184,13 @@ final class SafariProfiles {
     /// `since`: what the times are from, for the log.
     private func switchFinished(_ outcome: ProfileSwitcher.Outcome, pending: PendingSwitch, position: Int, since: String) {
         switch outcome {
-        case .raised(let milliseconds, let minimized):
+        case .raised(let milliseconds, let minimized, _, _):
             log.notice("switched to profile \(self.logPlace(position), privacy: .public): its window was Safari's main window \(milliseconds) ms after \(since, privacy: .public)\(minimized ? " (it was minimized)" : "", privacy: .public)")
             if minimized {
                 // How long a minimized window takes to land, for the next fade (#44).
                 arrivalEstimate = SwitchPreviewRules.arrivalEstimate(after: arrivalEstimate, measured: Double(milliseconds) / 1000)
             }
-        case .opened(let milliseconds):
+        case .opened(let milliseconds, _):
             log.notice("switched to profile \(self.logPlace(position), privacy: .public): it had no window; a new one appeared \(milliseconds) ms after \(since, privacy: .public)")
         case .superseded:
             break
@@ -1170,7 +1256,7 @@ final class SafariProfiles {
         if let docked = dockedWindow, CFEqual(docked, window) { return }
         let reader = reader
         let minimizer = minimizer
-        reader.queue.async { [weak self] in
+        backgroundRead("back \(CFHash(window))") { [weak self] in
             let (number, toolbar) = reader.toolbarProfile(of: window)
             guard let number, !minimizer.restoredJustNow(number) else { return }
             reader.query.clearTimedOut()
@@ -1331,13 +1417,13 @@ final class SafariProfiles {
         default:
             break
         }
-        minimizing.notified(name)
+        minimizing.notified(name, element: element)
     }
 
     private func windowAppeared(_ window: AXUIElement, createdAt: Date) {
         guard tracker.isTrusted else { return }
         let reader = reader
-        reader.queue.async { [weak self] in
+        backgroundRead("appeared \(CFHash(window))") { [weak self] in
             let (number, toolbar) = reader.toolbarProfile(of: window)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
@@ -1368,7 +1454,7 @@ final class SafariProfiles {
     private func checkSettingsClosed() {
         guard let element = application?.element else { return }
         let reader = reader
-        reader.queue.async { [weak self] in
+        backgroundRead("settings") { [weak self] in
             let isBrowser = reader.focusedWindowIsBrowser(application: element)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
@@ -1378,7 +1464,7 @@ final class SafariProfiles {
                     } else if self.settingsFocused {
                         self.settingsFocused = false
                         // Names and symbols change in Settings, so every window's profile is read again.
-                        reader.queue.async { reader.forgetToolbars() }
+                        self.forgetToolbars()
                         self.readMenu(because: "Settings closed")
                         if let window = self.dockedWindow {
                             self.readDockedToolbar(window)
