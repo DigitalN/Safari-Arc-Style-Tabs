@@ -104,7 +104,7 @@ nonisolated final class ProfileSwitcher: @unchecked Sendable {
             }
             let windows = reader.windows(application: request.application)
             let facts = windows.map {
-                WindowFacts(number: $0.number, profile: request.resolve($0.toolbar, $0.title), isMinimized: $0.isMinimized, title: $0.title)
+                WindowFacts(number: $0.number, profile: request.resolve($0.toolbar, $0.title, number: $0.number), isMinimized: $0.isMinimized, title: $0.title)
             }
             let list = minimizer.list
             let target = ProfileRules.switchTarget(for: request.profile.id, among: facts, pageTitle: request.pageTitle,

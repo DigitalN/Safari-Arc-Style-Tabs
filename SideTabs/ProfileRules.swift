@@ -43,11 +43,17 @@ nonisolated enum ProfileResolution: Equatable, Sendable {
 nonisolated struct ProfileResolver: Sendable {
     let profiles: [SafariProfile]
     let copyWindows: [CopyWindow]
-    /// Safari's windows' toolbars as last read, for a symbol changed in Settings (#46).
-    var toolbars: [ToolbarProfile] = []
+    /// Safari's windows as last read, for a symbol changed in Settings (#46).
+    var windows: [ToolbarWindow] = []
 
     func callAsFunction(_ toolbar: ToolbarProfile, _ windowTitle: String?) -> ProfileResolution {
-        ProfileRules.resolve(toolbar, windowTitle: windowTitle, profiles: profiles, copyWindows: copyWindows, toolbars: toolbars)
+        self(toolbar, windowTitle, number: nil)
+    }
+
+    /// `number`: the window's, so its own entry in `windows` doesn't count as another window's.
+    func callAsFunction(_ toolbar: ToolbarProfile, _ windowTitle: String?, number: Int?) -> ProfileResolution {
+        ProfileRules.resolve(toolbar, windowTitle: windowTitle, profiles: profiles, copyWindows: copyWindows,
+                             windows: windows, windowNumber: number)
     }
 }
 
@@ -112,15 +118,20 @@ nonisolated enum ProfileRules {
     /// The profile a window's toolbar names. A name only one profile has decides. Profiles sharing
     /// a name are told apart, in this order, by:
     /// 1. the one copy listing the window, when its key is known to be one of theirs. A copy's key can't
-    ///    change, but a symbol can, in Safari's Settings (#46);
+    ///    change, but a symbol can, in Safari's Settings (#46). Unless the window shows exactly another of
+    ///    them's known symbol, and not the copy's profile's: then the copy lists another window on the same
+    ///    page. Two profiles given the same icon can't be told apart by it, so there the copy decides;
     /// 2. the symbol, once known, or by elimination when it's the only one whose symbol isn't known;
     /// 3. a symbol none of them has (changed in Settings) by elimination: the profiles whose symbols other
-    ///    windows still show (`toolbars`, Safari's windows' toolbars) aren't this window's, so when one is
-    ///    left, it is;
+    ///    windows still show (`windows`, Safari's windows as last read) aren't this window's, so when one is
+    ///    left, it is. Only a window newer than this one (`windowNumber`) confirms a symbol: an older one,
+    ///    even one its profile's copy lists, may show an icon Safari kept from before a change;
     /// 4. the menu's ⌘N, which Safari gives the front window's profile (`newWindowShortcut` is that
     ///    item's position, from a menu read made for this window), only as a last resort.
+    ///
+    /// Steps 3 and 4 are guesses (`isGuess`): nothing is learned from them.
     static func resolve(_ toolbar: ToolbarProfile, windowTitle: String?, profiles: [SafariProfile], copyWindows: [CopyWindow],
-                        toolbars: [ToolbarProfile] = [], newWindowShortcut: Int? = nil) -> ProfileResolution {
+                        windows: [ToolbarWindow] = [], windowNumber: Int? = nil, newWindowShortcut: Int? = nil) -> ProfileResolution {
         guard case .profile(let name, let symbol) = toolbar else { return .noProfile }
         if name.isEmpty {
             // A profile button that names no profile: Safari without profiles.
@@ -139,7 +150,13 @@ nonisolated enum ProfileRules {
         if keys.count == 1, let key = keys.first {
             let byKey = named.filter { $0.key == key }
             if byKey.count == 1 {
-                return .profile(byKey[0].id)
+                let copys = byKey[0]
+                let anothers = symbol.map { symbol in
+                    copys.symbol != symbol && named.contains { $0.id != copys.id && $0.symbol == symbol }
+                } ?? false
+                if !anothers {
+                    return .profile(copys.id)
+                }
             }
         }
         if let symbol {
@@ -154,11 +171,16 @@ nonisolated enum ProfileRules {
             if same.isEmpty {
                 // Each symbol another window shows for the name, that one of them has, is still that one's.
                 var confirmed = Set<UUID>()
-                for other in toolbars {
-                    guard case .profile(let otherName, let otherSymbol?) = other, otherSymbol != symbol,
+                for other in windows {
+                    guard case .profile(let otherName, let otherSymbol?) = other.toolbar, otherSymbol != symbol,
                           ProfileIdentifiers.sameName(otherName, name) else { continue }
+                    if let number = other.number, number == windowNumber { continue }
                     let having = named.filter { $0.symbol == otherSymbol }
-                    if having.count == 1 { confirmed.insert(having[0].id) }
+                    guard having.count == 1 else { continue }
+                    // Only a newer window. An older one, even one its copy places, may show an icon Safari kept from
+                    // before the change, and would rule out the very profile this window is.
+                    let newer = other.number.map { number in windowNumber.map { number > $0 } ?? false } ?? false
+                    if newer { confirmed.insert(having[0].id) }
                 }
                 let left = named.filter { !confirmed.contains($0.id) }
                 if !confirmed.isEmpty, left.count == 1 {
@@ -170,6 +192,14 @@ nonisolated enum ProfileRules {
             return .profile(profiles[newWindowShortcut].id)
         }
         return .ambiguous
+    }
+
+    /// Whether `resolve` placed the window only by a guess (elimination by other windows' symbols, or ⌘N): it
+    /// shows, but no symbol is learned from it (#46).
+    static func isGuess(_ resolution: ProfileResolution, _ toolbar: ToolbarProfile, windowTitle: String?,
+                        profiles: [SafariProfile], copyWindows: [CopyWindow]) -> Bool {
+        guard case .profile = resolution else { return false }
+        return resolve(toolbar, windowTitle: windowTitle, profiles: profiles, copyWindows: copyWindows) != resolution
     }
 
     // MARK: - The symbol a profile's button shows
@@ -219,7 +249,32 @@ nonisolated enum ProfileRules {
         return updated
     }
 
+    // MARK: - When the docked window counts as one its copy can't see (#41, #57)
+
+    /// When the docked window counts as settled, so a copy that doesn't list it can't see it: `offAfter` after the
+    /// latest of when it was first seen (by any read of Safari's windows), when its profile's copy sent its first
+    /// snapshot, and `listenGrace` after Safari launched, while Safari reports restored windows. Nil before that
+    /// copy has sent a snapshot: until then nothing tells it can't see the window.
+    static func settlesAt(firstSeen: Date, copyFirstSnapshot: Date?, safariLaunchedAt: Date?, listenGrace: TimeInterval) -> Date? {
+        guard let copyFirstSnapshot else { return nil }
+        let launched = safariLaunchedAt.map { $0.addingTimeInterval(listenGrace) } ?? .distantPast
+        return max(firstSeen, copyFirstSnapshot, launched).addingTimeInterval(offAfter)
+    }
+
     // MARK: - When Side Tabs is off in a profile
+
+    /// The copies for `isOff`: each copy with a snapshot, whether it's live and lists a window of `profileName`
+    /// titled `windowTitle` (by any active tab, not as a private window), and each live copy that hasn't sent a
+    /// snapshot yet, which is on: one that has just replaced another loses the old copy's snapshot at its first
+    /// message, and the row to turn Side Tabs on mustn't flash meanwhile (#57).
+    static func copyStates(snapshots: [(key: ProfileKey, isLive: Bool, windows: [CopyWindow])], liveWithoutSnapshot: [ProfileKey],
+                           windowTitle: String?, profileName: String) -> [CopyState] {
+        snapshots.map { copy in
+            CopyState(key: copy.key, isLive: copy.isLive, reportsWindow: copy.windows.contains {
+                !$0.incognito && fits(windowTitle: windowTitle, profileName: profileName, activeTitle: $0.activeTitle)
+            })
+        } + liveWithoutSnapshot.map { CopyState(key: $0, isLive: true, reportsWindow: false) }
+    }
 
     /// How long a window has to have been open, with no copy listing it, before its profile counts
     /// as off. Copies report a new window within a second, even one that starts for it (#28).

@@ -944,6 +944,8 @@ do {
         windowObject(4, incognito: true, [tabObject(40, window: 4, active: true)]),
         windowObject(5, [tabObject(50, window: 5, active: true)]),
     ]))
+    // SafariProfiles counts the profile's windows as it tells the store the profile (#57): one, besides a private one.
+    store.dockedLikeWindowCount = 1
     store.dockedWindowProfile = "work"
     finish?(true)
     var create = creates(commands()).last ?? [:]

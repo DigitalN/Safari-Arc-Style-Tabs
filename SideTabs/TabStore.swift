@@ -168,6 +168,14 @@ final class TabStore {
             if copiesOfOtherProfiles != oldValue { refreshShown() }
         }
     }
+    /// With `copiesOfOtherProfiles`: every other profile's copy is known, so a live copy that isn't one of theirs can
+    /// only be the docked profile's. Otherwise it may be another profile's not learned yet, and only a window that
+    /// fits the docked one's title is taken from it.
+    var everyOtherProfilesCopyKnown = false {
+        didSet {
+            if everyOtherProfilesCopyKnown != oldValue { refreshShown() }
+        }
+    }
     /// The docked window is a private window: in a Safari with profiles, the one kind of window without a
     /// profile button (SafariProfiles). Its copy is the default profile's.
     var dockedWindowIsPrivate = false {
@@ -1569,7 +1577,7 @@ final class TabStore {
         }
         if let others = copiesOfOtherProfiles {
             let candidates = live.filter { !others.contains($0.profile ?? "default") }
-            return (candidates, candidates.count == 1)
+            return (candidates, everyOtherProfilesCopyKnown && candidates.count == 1)
         }
         return nil
     }
@@ -1577,8 +1585,8 @@ final class TabStore {
     /// The docked window among `copies`' windows (private ones for a private window), never another copy's (#57):
     /// 1. the one whose page fits `title`, the docked window's;
     /// 2. else the newest focus change's focused or last focused window, but only while the copies list as many
-    ///    windows as Safari has like the docked one (`likeWindows`, when it's known), so a copy that can see another
-    ///    of the profile's windows but not this one doesn't show that one;
+    ///    windows as Safari has like the docked one (`likeWindows`), so a copy that can see another of the profile's
+    ///    windows but not this one doesn't show that one. Not while that count isn't known;
     /// 3. else none: the sidebar shows the profile's lists with a placeholder for Tabs.
     static func dockedWindow(among copies: [Snapshot], isPrivate: Bool, title: String?, likeWindows: Int?, countable: Bool,
                              fitting: (String) -> [WindowSelection]) -> WindowSelection? {
@@ -1589,8 +1597,7 @@ final class TabStore {
             let matches = fitting(title).filter { windows.contains($0) }
             if matches.count == 1 { return matches[0] }
         }
-        guard countable, !windows.isEmpty else { return nil }
-        if let likeWindows, windows.count < max(likeWindows, 1) { return nil }
+        guard countable, !windows.isEmpty, let likeWindows, windows.count >= max(likeWindows, 1) else { return nil }
         for snapshot in copies {
             let focused = (snapshot.focusedWindowId ?? -1) >= 0 ? snapshot.focusedWindowId : snapshot.lastFocusedWindowId
             if let focused, let window = windows.first(where: { $0.instance == snapshot.instance && $0.window.id == focused }) {
@@ -2112,7 +2119,8 @@ final class TabStore {
 
     /// Opens a new tab in the window the sidebar shows (#48). `ifFailed` runs if the command can't reach the extension.
     func newTab(url: String? = nil, ifFailed: (() -> Void)? = nil) {
-        if heldForSwitch("a new tab", { [weak self] in self?.newTab(url: url, ifFailed: ifFailed) }) { return }
+        // Only Tabs' + counts as the same click again: a link dropped on the sidebar opens a page of its own.
+        if heldForSwitch(url == nil ? Self.newTabCommand : "a new tab for a link", { [weak self] in self?.newTab(url: url, ifFailed: ifFailed) }) { return }
         guard let selection = shownWindow else {
             openInSafari(url ?? "")
             return
@@ -2553,6 +2561,9 @@ final class TabStore {
     @ObservationIgnored private var heldCommands: [(what: String, run: () -> Void)] = []
     /// The held commands wait for the docked window's placeholder to give way, not for a switch (#57).
     @ObservationIgnored private var heldForPlaceholder = false
+    /// When the first command held for the placeholder was held: after `SwitchPreviewRules.lifetime` they're dropped,
+    /// as a switch's are when its preview ends, so clicks made long ago don't act on a window that shows much later.
+    @ObservationIgnored private var heldForPlaceholderSince: Date?
 
     /// While a switch's preview is up and shows no window to act on, holds `command` (the same call again) until
     /// Safari reports the switch's window, and says it did; the caller then does nothing now. Likewise while the
@@ -2572,6 +2583,19 @@ final class TabStore {
             dropHeldCommands(because: "they waited for something else")
             heldForPlaceholder = forPlaceholder
         }
+        if forPlaceholder {
+            dropStaleHeldForPlaceholder()
+            if heldForPlaceholderSince == nil {
+                heldForPlaceholderSince = clock()
+                DispatchQueue.main.asyncAfter(deadline: .now() + SwitchPreviewRules.lifetime + 0.05) { [weak self] in
+                    self?.dropStaleHeldForPlaceholder()
+                }
+            }
+            // Clicked again while nothing happened: one new tab, not one for each click.
+            if what == Self.newTabCommand {
+                heldCommands.removeAll { $0.what == Self.newTabCommand }
+            }
+        }
         heldCommands.append((what, command))
         if heldCommands.count > 8 {
             heldCommands.removeFirst(heldCommands.count - 8)
@@ -2584,10 +2608,20 @@ final class TabStore {
         return true
     }
 
+    private static let newTabCommand = "a new tab"
+
+    /// Drops the commands held for the placeholder once they've waited `SwitchPreviewRules.lifetime` (#57).
+    private func dropStaleHeldForPlaceholder() {
+        guard heldForPlaceholder, let since = heldForPlaceholderSince,
+              clock().timeIntervalSince(since) >= SwitchPreviewRules.lifetime else { return }
+        dropHeldCommands(because: "the docked window didn't show in time")
+    }
+
     private func runHeldCommands() {
         guard !heldCommands.isEmpty else { return }
         let held = heldCommands
         heldCommands = []
+        heldForPlaceholderSince = nil
         if heldForPlaceholder {
             log.notice("the docked window shows: running \(held.count) command(s) held for it")
         } else {
@@ -2604,12 +2638,15 @@ final class TabStore {
         log.notice("dropping \(self.heldCommands.count) command(s) held for \(self.heldForPlaceholder ? "the docked window" : "a switch", privacy: .public): \(reason, privacy: .public)")
         heldCommands = []
         heldForPlaceholder = false
+        heldForPlaceholderSince = nil
     }
 
     /// Commands held for the docked window's placeholder (#57) run once a window, or a window's tabs from its tab bar,
     /// show in its place, and are dropped if the row to turn Side Tabs on does.
     private func settleHeldForPlaceholder() {
         guard heldForPlaceholder, !heldCommands.isEmpty, switchPreview == nil else { return }
+        dropStaleHeldForPlaceholder()
+        guard !heldCommands.isEmpty else { return }
         switch ownContent {
         case .window?, .unseen?:
             runHeldCommands()

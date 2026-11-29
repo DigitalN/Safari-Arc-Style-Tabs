@@ -634,25 +634,61 @@ do {
     check(secondLearned[safe: 1]?.symbol == star && secondLearned[safe: 0]?.symbol == personalSymbol && secondLearned[safe: 1]?.key == keyB,
           "the second Personal takes the new icon, from its copy, and the default keeps its own")
     check(!off(secondID, in: secondLearned, listedBy: keyB), "no turn-on row for it")
-    // The copy before the symbol: a symbol can change, a copy's key can't. A second Personal already showing the default's
-    // old icon, say, is still told apart by its copy.
-    var swappedIcons = rememberedThree
-    swappedIcons[1].symbol = personalSymbol
-    swappedIcons[0].symbol = secondSymbol
-    check(ProfileRules.resolve(.profile(name: "Personal", symbol: personalSymbol), windowTitle: "Personal — C", profiles: swappedIcons, copyWindows: [window(.defaultProfile, "C")]) == .profile(defaultID),
+    // The copy before the symbol: a symbol can change, a copy's key can't. The default copy lists the window, which shows
+    // an icon neither has yet (the default's, just changed): the default's, whatever the elimination would say.
+    check(ProfileRules.resolve(.profile(name: "Personal", symbol: star), windowTitle: "Personal — C", profiles: rememberedThree,
+                               copyWindows: [window(.defaultProfile, "C")]) == .profile(defaultID),
           "the copy decides before the symbol")
-    // The window its copy can't see (#41): no copy decides. The default's window still shows its icon, so the new one is the
-    // second Personal's; with no other window to go by, ⌘N.
+    // But a copy listing another window on the same page doesn't overrule an icon that's exactly the other one's: Side Tabs
+    // is off in the second Personal (no copy of its own), and the default copy has a window on "Google" too.
+    check(ProfileRules.resolve(.profile(name: "Personal", symbol: secondSymbol), windowTitle: "Personal — Google", profiles: rememberedThree,
+                               copyWindows: [window(.defaultProfile, "Google")]) == .profile(secondID),
+          "the window shows exactly the other one's icon: that one, not the copy's")
+    // Both given the same icon: it tells nothing, so the copy decides.
+    var sameIcon = rememberedThree
+    sameIcon[1].symbol = personalSymbol
+    check(ProfileRules.resolve(.profile(name: "Personal", symbol: personalSymbol), windowTitle: "Personal — C", profiles: sameIcon,
+                               copyWindows: [window(keyB, "C")]) == .profile(secondID),
+          "two named alike with the same icon: the copy decides")
+    // The window its copy can't see (#41): no copy decides. A newer window still shows the default's icon, so the new one is
+    // the second Personal's; with no other window to go by, ⌘N.
     let defaultWindow = ToolbarProfile.profile(name: "Personal", symbol: personalSymbol)
-    check(ProfileRules.resolve(secondStar, windowTitle: "Personal — C", profiles: rememberedThree, copyWindows: [], toolbars: [secondStar, defaultWindow, workStar]) == .profile(secondID),
-          "by elimination: another window still shows the default's icon")
-    check(ProfileRules.resolve(secondStar, windowTitle: "Personal — C", profiles: rememberedThree, copyWindows: [], toolbars: [secondStar]) == .ambiguous,
+    let starWindow = ToolbarWindow(number: 12, toolbar: secondStar)
+    func others(_ list: [(Int?, ToolbarProfile, String?)]) -> [ToolbarWindow] { list.map { ToolbarWindow(number: $0.0, toolbar: $0.1, title: $0.2) } }
+    check(ProfileRules.resolve(secondStar, windowTitle: "Personal — C", profiles: rememberedThree, copyWindows: [],
+                               windows: [starWindow] + others([(20, defaultWindow, nil), (21, workStar, nil)]), windowNumber: 12) == .profile(secondID),
+          "by elimination: a newer window still shows the default's icon")
+    check(ProfileRules.resolve(secondStar, windowTitle: "Personal — C", profiles: rememberedThree, copyWindows: [],
+                               windows: [starWindow] + others([(5, defaultWindow, nil)]), windowNumber: 12) == .ambiguous,
+          "an older window doesn't confirm an icon: Safari may have kept it from before a change")
+    check(ProfileRules.resolve(secondStar, windowTitle: "Personal — C", profiles: rememberedThree, copyWindows: [window(.defaultProfile, "Mail")],
+                               windows: [starWindow] + others([(5, defaultWindow, "Personal — Mail")]), windowNumber: 12) == .ambiguous,
+          "nor does one its copy lists")
+    check(ProfileRules.resolve(secondStar, windowTitle: "Personal — C", profiles: rememberedThree, copyWindows: [], windows: [starWindow], windowNumber: 12) == .ambiguous,
           "no other window to go by: can't tell")
-    check(ProfileRules.resolve(secondStar, windowTitle: "Personal — C", profiles: rememberedThree, copyWindows: [], toolbars: [secondStar], newWindowShortcut: 1) == .profile(secondID),
+    check(ProfileRules.resolve(secondStar, windowTitle: "Personal — C", profiles: rememberedThree, copyWindows: [], windows: [starWindow], windowNumber: 12,
+                               newWindowShortcut: 1) == .profile(secondID),
           "then ⌘N")
     check(ProfileRules.resolve(secondStar, windowTitle: "Personal — C", profiles: rememberedThree, copyWindows: [],
-                               toolbars: [defaultWindow, .profile(name: "Personal", symbol: secondSymbol)]) == .ambiguous,
+                               windows: others([(20, defaultWindow, nil), (21, .profile(name: "Personal", symbol: secondSymbol), nil)]), windowNumber: 12) == .ambiguous,
           "both icons still shown elsewhere: elimination can't tell")
+    // The review's case: Work A a briefcase, Work B a gear. B changes to a star, an old B window still shows the gear, A has
+    // no window, and a new B window its copy hasn't listed yet comes in front.
+    let workA = SafariProfile(name: "Work", isDefault: false, symbol: "briefcase.fill", key: keyW)
+    let workB = SafariProfile(name: "Work", isDefault: false, symbol: "gearshape.fill", key: keyX)
+    let twoWorks = [rememberedThree[0], workA, workB]
+    let oldB = ToolbarWindow(number: 10, toolbar: .profile(name: "Work", symbol: "gearshape.fill"), title: "Work — Old")
+    let newB = ToolbarWindow(number: 30, toolbar: workStar, title: "Work — New")
+    check(ProfileRules.resolve(workStar, windowTitle: "Work — New", profiles: twoWorks, copyWindows: [window(keyX, "Old")],
+                               windows: [oldB, newB], windowNumber: 30) == .ambiguous,
+          "the old B window, though its copy lists it, doesn't rule B out: not A's by elimination")
+    let guess = ProfileRules.resolve(workStar, windowTitle: "Work — New", profiles: twoWorks, copyWindows: [],
+                                     windows: [oldB, newB], windowNumber: 30, newWindowShortcut: 2)
+    check(guess == .profile(workB.id) && ProfileRules.isGuess(guess, workStar, windowTitle: "Work — New", profiles: twoWorks, copyWindows: []),
+          "with no copy to go by, only a guess (here ⌘N), which teaches no icon")
+    check(symbols([oldB, newB], twoWorks) == twoWorks, "and an icon learned only from windows doesn't go to A")
+    check(ProfileRules.resolve(workStar, windowTitle: "Work — New", profiles: twoWorks, copyWindows: [window(keyX, "New")]) == .profile(workB.id),
+          "once B's copy lists the new window, it's B's for sure")
     check(symbols([ToolbarWindow(number: 12, toolbar: secondStar)], rememberedThree) == rememberedThree,
           "a window it can't place teaches no icon: another Personal mustn't take it")
 
@@ -688,8 +724,10 @@ do {
     let firstRead = read(withDuplicate, windows: [workStar])
     check(firstRead.awaitingSecondRead == [keylessDuplicate.id] && firstRead.keptForWindows.isEmpty && firstRead.addedFromWindows.isEmpty,
           "a window showing its icon doesn't keep the duplicate")
-    check(ProfileRules.resolve(workStar, windowTitle: "Work — A", profiles: firstRead.profiles, copyWindows: [window(keyW, "A")]) == .profile(workID),
-          "meanwhile its window is the original Work's, by its copy, so no turn-on row flashes")
+    // Meanwhile its window shows exactly the duplicate's icon, which outweighs the copy (a copy can list another window on
+    // the same page): it's the duplicate's until it goes. Only a profiles.json from before the fix has one.
+    check(ProfileRules.resolve(workStar, windowTitle: "Work — A", profiles: firstRead.profiles, copyWindows: [window(keyW, "A")]) == .profile(keylessDuplicate.id),
+          "meanwhile its window goes by the duplicate's icon")
     let secondRead = read(firstRead.profiles, windows: [workStar], missing: firstRead.missingSince, at: 1)
     check(secondRead.profiles.map(\.id) == [defaultID, secondID, workID] && secondRead.removed == [keylessDuplicate.id], "the second read drops it")
     check(secondRead.profiles[safe: 2]?.key == keyW, "and Work keeps its key")
@@ -717,6 +755,29 @@ do {
     check(repaired.profiles.map(\.id) == [defaultID, secondID, workID], "a duplicate that learned the copy goes at once")
     check(repaired.merged == [learnedDuplicate.id] && repaired.keptForCopies.isEmpty && repaired.agrees, "even with its copy live")
     check(repaired.profiles[safe: 2]?.key == keyW && repaired.profiles[safe: 2]?.symbol == star, "the menu's Job takes its copy and its icon")
+    // Nor when its copy has stopped, or no window shows its icon: a profile of the same name that was deleted. Work A has no
+    // copy known, Work B has one and the gear; B is deleted, and its windows close with it.
+    let keylessA = SafariProfile(name: "Work", isDefault: false, symbol: "briefcase.fill")
+    let keyedB = SafariProfile(name: "Work", isDefault: false, symbol: "gearshape.fill", key: keyX)
+    let deletedB = read([rememberedThree[0], keylessA, keyedB], menu([("Personal", true), ("Work", false)]),
+                        windows: [.profile(name: "Work", symbol: "briefcase.fill")], live: [.defaultProfile, keyX])
+    check(deletedB.merged.isEmpty && deletedB.profiles.first(where: { $0.id == keylessA.id })?.key == nil
+              && deletedB.profiles.first(where: { $0.id == keylessA.id })?.symbol == "briefcase.fill",
+          "a deleted same-named profile, its copy still live for a moment: A takes neither its copy nor its icon")
+    check(deletedB.keptForCopies == [keyedB.id], "B is kept while its copy is still live, as any profile the read lacks (#40)")
+    let quietB = read(deletedB.profiles, menu([("Personal", true), ("Work", false)]), windows: [.profile(name: "Work", symbol: "briefcase.fill")], live: [.defaultProfile])
+    let goneB = read(quietB.profiles, menu([("Personal", true), ("Work", false)]), windows: [], live: [.defaultProfile], missing: quietB.missingSince, at: 1)
+    check(quietB.merged.isEmpty && goneB.removed == [keyedB.id] && goneB.profiles.first(where: { $0.id == keylessA.id })?.key == nil,
+          "and goes after two reads once it's quiet, its copy going nowhere")
+    let quietCopy = read(jobBefore + [learnedDuplicate], renameMenu, windows: [jobStar], live: [.defaultProfile, keyB])
+    check(quietCopy.merged.isEmpty, "a duplicate whose copy isn't live merges nothing")
+    // With an order of the user's, the menu's Job keeps its own place, not the duplicate's.
+    let jobOrder = ProfileOrder.reordered(nil, to: [workID, rememberedThree[0].id, secondID, learnedDuplicate.id], profiles: jobBefore + [learnedDuplicate])
+    let afterMerge = ProfileOrder.arranged(repaired.profiles, by: ProfileOrder.forgetting(repaired.merged, in: jobOrder))
+    check(afterMerge.map(\.id) == [workID, rememberedThree[0].id, secondID], "the profile a second button copied keeps its place in the user's order")
+    let withoutForgetting = ProfileOrder.arranged(repaired.profiles, by: jobOrder)
+    check(withoutForgetting.map(\.id) != afterMerge.map(\.id), "(it would take the duplicate's place by the copy's key otherwise)")
+
     // But not from a read that's short elsewhere (#40): then it may be a real profile of the same name.
     let shortElsewhere = read(jobBefore + [learnedDuplicate], menu([("Personal", true), ("Job", false)]), windows: [jobStar])
     check(shortElsewhere.merged.isEmpty && shortElsewhere.keptForCopies.contains(learnedDuplicate.id), "a read that lacks another profile merges nothing")
@@ -728,6 +789,44 @@ do {
     let fullAgain = read(shortRead.profiles, windows: [workStar, .profile(name: "Work", symbol: workSymbol)], live: [], at: 1)
     let fullTwice = read(fullAgain.profiles, windows: [workStar, .profile(name: "Work", symbol: workSymbol)], live: [], missing: fullAgain.missingSince, at: 2)
     check(fullAgain.addedFromWindows.isEmpty && fullTwice.profiles.map(\.id) == [defaultID, secondID, workID], "the next two reads that list Work drop it")
+}
+
+// MARK: - When the docked window counts as one its copy can't see (#57)
+
+do {
+    let start = Date(timeIntervalSince1970: 4_000_000)
+    func at(_ seconds: TimeInterval) -> Date { start.addingTimeInterval(seconds) }
+    let grace: TimeInterval = 6
+    check(ProfileRules.settlesAt(firstSeen: at(0), copyFirstSnapshot: nil, safariLaunchedAt: nil, listenGrace: grace) == nil,
+          "not before its profile's copy has sent a snapshot")
+    check(ProfileRules.settlesAt(firstSeen: at(0), copyFirstSnapshot: at(1), safariLaunchedAt: nil, listenGrace: grace) == at(3),
+          "a window open when Side Tabs started: 2 s after its copy first reports, not 8 s after the start")
+    check(ProfileRules.settlesAt(firstSeen: at(60), copyFirstSnapshot: at(1), safariLaunchedAt: nil, listenGrace: grace) == at(62),
+          "a window opened later: 2 s after it was first seen")
+    check(ProfileRules.settlesAt(firstSeen: at(-600), copyFirstSnapshot: at(-590), safariLaunchedAt: nil, listenGrace: grace) == at(-588),
+          "an old window docked for the first time in a while is settled at once: it was first seen by a read, long ago")
+    check(ProfileRules.settlesAt(firstSeen: at(0), copyFirstSnapshot: at(1), safariLaunchedAt: at(0), listenGrace: grace) == at(8),
+          "after Safari launches, its restored windows get the 6 s grace")
+    check(ProfileRules.settlesAt(firstSeen: at(0), copyFirstSnapshot: at(1), safariLaunchedAt: at(-3), listenGrace: grace) == at(5),
+          "also when Safari launched Side Tabs: from Safari's launch date")
+}
+
+// MARK: - The off rule while a copy is replaced (#57)
+
+do {
+    let work = rememberedThree[2]
+    func off(_ copies: [CopyState]) -> Bool {
+        ProfileRules.isOff(work, profiles: rememberedThree, windowOpenFor: 60, copiesHadTheirChance: true, copies: copies)
+    }
+    let defaultCopy = (key: ProfileKey.defaultProfile, isLive: true, windows: [window(.defaultProfile, "Mail")])
+    let oldWork = (key: keyW, isLive: true, windows: [window(keyW, "Docs")])
+    let before = ProfileRules.copyStates(snapshots: [defaultCopy, oldWork], liveWithoutSnapshot: [], windowTitle: "Work — Docs", profileName: "Work")
+    check(!off(before) && before.contains(CopyState(key: keyW, isLive: true, reportsWindow: true)), "Work's copy lists its window: on")
+    // The extension reloads: the new copy's first message drops the old copy's snapshot, before its own arrives.
+    let replacing = ProfileRules.copyStates(snapshots: [defaultCopy], liveWithoutSnapshot: [keyW], windowTitle: "Work — Docs", profileName: "Work")
+    check(!off(replacing), "the new copy, live with no snapshot yet, keeps Work on: no flash of the turn-on row")
+    check(off(ProfileRules.copyStates(snapshots: [defaultCopy], liveWithoutSnapshot: [], windowTitle: "Work — Docs", profileName: "Work")),
+          "(without it, Work would count as off)")
 }
 
 // MARK: - Which window a switch brings forward

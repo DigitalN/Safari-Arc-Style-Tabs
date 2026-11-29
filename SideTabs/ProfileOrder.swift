@@ -35,6 +35,14 @@ nonisolated enum ProfileOrder {
     /// the ones nearest the start go first.
     static let droppedKept = 16
 
+    /// `saved` without the places of `ids`: second buttons for a profile that took over their copy (#46,
+    /// `ProfileListUpdate.merged`). Without this the profile would take its duplicate's place, by the copy's key, and
+    /// leave its own. Nil while the user hasn't chosen an order.
+    static func forgetting(_ ids: [UUID], in saved: [Place]?) -> [Place]? {
+        guard !ids.isEmpty else { return saved }
+        return saved?.filter { !ids.contains($0.id) }
+    }
+
     /// `saved` kept up to date with Safari's list, `profiles`. Nil while the user hasn't chosen an order.
     static func merged(_ saved: [Place]?, with profiles: [SafariProfile]) -> [Place]? {
         guard var places = saved else { return nil }
