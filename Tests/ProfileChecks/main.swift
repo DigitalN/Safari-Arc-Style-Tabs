@@ -838,6 +838,36 @@ do {
     let behind = ProfileRules.resolve(.profile(name: "Personal", symbol: personalSymbol), windowTitle: "Personal — New page", profiles: sameIcons,
                                       copyWindows: [window(keyB, "Old page")])
     check(behind == .ambiguous && ProfileRules.movedOnReresolve(behind, from: sameIcons[1].id) == nil, "same icon, copy behind: kept")
+
+    // The release review's case: two Work profiles, A (icon X, copy kA) docked in W, and B (icon Y, copy kB) with WB behind.
+    // The titles last read are old: W on "Mail", WB on "News". WB has gone to "Google", which kB reported; now W goes to
+    // "Google" too, and the tracker's title changes before kA reports it.
+    let iconX = "briefcase.fill", iconY = "gearshape.fill"
+    let profileA = SafariProfile(name: "Work", isDefault: false, symbol: iconX, key: keyW)
+    let profileB = SafariProfile(name: "Work", isDefault: false, symbol: iconY, key: keyX)
+    let works = [rememberedThree[0], profileA, profileB]
+    let staleW = ToolbarWindow(number: 10, toolbar: .profile(name: "Work", symbol: iconX), title: "Work — Mail")
+    let staleWB = ToolbarWindow(number: 11, toolbar: .profile(name: "Work", symbol: iconY), title: "Work — News")
+    let beforeA = [window(keyW, "Mail"), window(keyX, "Google")]
+    let early = ProfileRules.resolve(staleW.toolbar, windowTitle: "Work — Google", profiles: works, copyWindows: beforeA,
+                                     windows: [staleW, staleWB], windowNumber: 10)
+    check(early == .profile(profileB.id), "(B's copy lists the only Google window, and the titles last read share none)")
+    check(ProfileRules.movedOnReresolve(early, from: profileA.id, symbol: iconX, profiles: works) == nil,
+          "the window shows A's icon, not B's: it stays A's")
+    check(ProfileRules.movedOnReresolve(early, from: profileA.id, symbol: "star.fill", profiles: works) == profileB.id,
+          "(an icon that isn't A's doesn't hold it)")
+    let learned = ProfileRules.learnedSymbols(from: [staleW, staleWB], profiles: works, copyWindows: beforeA, known: [10: profileB.id])
+    check(learned[safe: 2]?.symbol == iconY && learned[safe: 1]?.symbol == iconX,
+          "even placed in B, the window doesn't give B A's icon: it isn't placed by that icon")
+    let afterA = [window(keyW, "Google"), window(keyX, "Google")]
+    let late = ProfileRules.resolve(staleW.toolbar, windowTitle: "Work — Google", profiles: works, copyWindows: afterA,
+                                    windows: [staleW, staleWB], windowNumber: 10)
+    check(late == .profile(profileA.id), "once A's copy reports it too, the icon tells them apart: A's")
+    // And the first placement of a window, not a reresolve: placed in B by B's copy, while showing A's icon, it teaches
+    // B nothing, but a window that shows B's own icon does.
+    check(ProfileRules.learnedSymbols(from: [ToolbarWindow(number: 12, toolbar: .profile(name: "Work", symbol: iconX))], profiles: works,
+                                      copyWindows: [], known: [12: profileB.id])[safe: 2]?.symbol == iconY,
+          "a known window showing exactly A's icon doesn't make it B's")
     // A guess teaches nothing: neither a symbol nor a copy.
     check(ProfileRules.isGuess(.profile(sameIcons[1].id), .profile(name: "Personal", symbol: personalSymbol), windowTitle: "Personal — New page",
                                profiles: sameIcons, copyWindows: []), "a window placed by ⌘N alone is a guess")

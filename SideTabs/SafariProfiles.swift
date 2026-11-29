@@ -830,7 +830,8 @@ final class SafariProfiles {
                                            windows: knownWindows, windowNumber: dockedNumber)
         if again, let current = dockedProfileID {
             // Only a move to another profile counts: a window placed before isn't un-placed by a read that can't tell.
-            guard ProfileRules.movedOnReresolve(resolution, from: current) != nil else {
+            let symbol: String? = if case .profile(_, let symbol) = dockedToolbar { symbol } else { nil }
+            guard ProfileRules.movedOnReresolve(resolution, from: current, symbol: symbol, profiles: profiles) != nil else {
                 // Learned from only while it's still placed there.
                 if resolution.profileID == current {
                     dockedGuessed = guessed
