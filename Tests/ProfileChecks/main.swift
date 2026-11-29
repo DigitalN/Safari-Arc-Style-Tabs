@@ -704,6 +704,12 @@ do {
     check(ProfileOrder.merged(fromBadPlace.order, with: fromBadPlace.profiles)?.map(\.id).sorted { $0.uuidString < $1.uuidString } == ids.sorted { $0.uuidString < $1.uuidString }
           && ProfileOrder.merged(fromBadPlace.order, with: fromBadPlace.profiles)?.prefix(2).map(\.id) == [ids[2], ids[1]],
           "the others keep their order, and the profile it was for is put back")
+    order = good()["order"] as! [[String: Any]]
+    order[1]["key"] = 5
+    file["order"] = order
+    let fromBadKey = ProfilesFile.read(from: place(file, "profiles"))
+    check(fromBadKey.order?.map(\.id) == [ids[2], ids[0], ids[1]] && fromBadKey.order?[1].key == nil,
+          "a place whose key can't be read keeps its profile where the user put it, without the key")
     file["order"] = [["id": "not an id"]]
     check(ProfilesFile.read(from: place(file, "profiles")).order == nil, "an order with no place that can be read is no order")
 
@@ -738,6 +744,9 @@ do {
                             order: [ProfileOrder.Place(id: UUID(), key: ProfileKey(rawValue: "K"))])
     check(Mirror(reflecting: full).children.count == 2 && filled(full) && roundTrips(full),
           "ProfilesFile: every property is saved and read (update its CodingKeys, init(from:), encode(to:) and this check for a new one)")
+    let place = ProfileOrder.Place(id: UUID(), key: ProfileKey(rawValue: "K"))
+    check(Mirror(reflecting: place).children.count == 2 && filled(place) && roundTrips(place),
+          "ProfileOrder.Place: every property is read (update its init(from:) in SafariProfile.swift and this check for a new one)")
 }
 
 // MARK: - The user's order of the buttons (#88)

@@ -1865,6 +1865,27 @@ do {
     let badChildren = load(place(withDefaultTree(["folder": ["id": folderID.uuidString, "name": "F", "open": true, "children": ["not": "a list"]]])))
     check(badChildren.pinnedTree(in: .pinned(.defaultProfile)).map(\.id) == [pin1, folderID, pin2] && badChildren.folder(folderID)?.children.isEmpty == true,
           "a folder whose children aren't a list keeps itself, and its items come back from the flat list")
+    let emptyFolder = load(place(withDefaultTree(["folder": [:] as [String: Any]])))
+    check(emptyFolder.pinnedTree(in: .pinned(.defaultProfile)).map(\.id) == [pin1, pin2] && emptyFolder.pinnedTree(in: .pinned(.defaultProfile)).allFolders.isEmpty,
+          "a folder with no field that can be read isn't a folder: it's left out, and its items come back from the flat list")
+
+    // An item that's already somewhere, in any profile's Pinned or Favorites, isn't added again from a flat list.
+    state = good()
+    var flat = state["pinned"] as! [String: Any]
+    flat[other] = [item(pinOther, "po"), item(pin1, "p1")]
+    state["pinned"] = flat
+    let fromElsewhere = load(place(state))
+    check(keepsLists(fromElsewhere) && fromElsewhere.bookmarkLists.all.count == 6,
+          "an item in one profile's tree that another profile's flat list also has stays where the tree has it")
+    state = good()
+    var lost = state["favorites"] as! [String: Any]
+    lost["default"] = [item(fav1, "f1"), ["id": fav2.uuidString]]
+    state["favorites"] = lost
+    state["bookmarks"] = [item(fav1, "f1"), item(fav2, "f2"), item(pin1, "p1")]
+    let fromBookmarksElsewhere = load(place(state))
+    check(keepsLists(fromBookmarksElsewhere) && fromBookmarksElsewhere.bookmarkLists.all.count == 6,
+          "nor from bookmarks: a pinned item there isn't made a favorite too")
+
     state = good()
     var someFavorites = state["favorites"] as! [String: Any]
     someFavorites["default"] = [item(fav1, "f1"), ["id": fav2.uuidString, "url": "https://example.com/f2"]]

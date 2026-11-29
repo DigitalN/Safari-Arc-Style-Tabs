@@ -3011,36 +3011,41 @@ final class TabStore {
             cleanup = container.lenient(TabCleanup.Saved.self, forKey: .cleanup, report: report)
             let bookmarks = container.lenientList(Bookmark.self, forKey: .bookmarks, report: report) ?? []
             self.bookmarks = bookmarks
-            // An item the newer key lost (in an entry or a node this build couldn't read) that its older twin still has
-            // goes back, at the end of its list: the items kept, the folders lost. Every save writes both keys in step,
-            // so in a file this build wrote nothing is ever missing from one and not the other. The default profile's
-            // favorites only take from `bookmarks` when their own list lost something, so a `bookmarks` that doesn't
-            // mirror them (a hand edit) isn't read again. A Pinned tree can lose an item deep in a folder, so the flat
-            // list is always looked at.
-            favorites = container.lenient(LenientDictionary<LenientList<Bookmark>>.self, forKey: .favorites, report: report).map { read in
-                var lists = read.values.mapValues(\.elements)
-                let defaultKey = ProfileKey.defaultProfile.rawValue
-                guard read.unreadable.contains(defaultKey) || (read.values[defaultKey]?.dropped ?? 0) > 0 else { return lists }
-                let kept = Set((lists[defaultKey] ?? []).map(\.id))
-                let lost = bookmarks.filter { !kept.contains($0.id) }
-                if !lost.isEmpty {
-                    lists[defaultKey, default: []] += lost
-                }
-                return lists
-            }
+            let favoritesRead = container.lenient(LenientDictionary<LenientList<Bookmark>>.self, forKey: .favorites, report: report)
             let pinned = container.lenient(LenientDictionary<LenientList<Bookmark>>.self, forKey: .pinned, report: report)?.values.mapValues(\.elements)
             self.pinned = pinned
-            pinnedTree = container.lenient(LenientDictionary<LenientList<PinnedNode>>.self, forKey: .pinnedTree, report: report).map { read in
-                var trees = read.values.mapValues(\.elements)
-                for (profile, items) in pinned ?? [:] {
-                    let kept = Set((trees[profile] ?? []).allIds)
-                    let lost = items.filter { !kept.contains($0.id) }
+            let treeRead = container.lenient(LenientDictionary<LenientList<PinnedNode>>.self, forKey: .pinnedTree, report: report)
+            var favoriteLists = favoritesRead?.values.mapValues(\.elements)
+            var trees = treeRead?.values.mapValues(\.elements)
+
+            // An item the newer key lost (in an entry or a node this build couldn't read) that its older twin still has
+            // goes back, at the end of its list: the items kept, only the folders they were in lost. Every save writes
+            // both keys in step, so in a file this build wrote nothing is ever missing from one and not the other. An
+            // item already somewhere else, in any profile's Favorites or Pinned, isn't added again. The default
+            // profile's favorites only take from `bookmarks` when their own list lost something, so a `bookmarks` that
+            // doesn't mirror them (a hand edit) isn't read again. A Pinned tree can lose an item deep in a folder, so
+            // the flat lists are always looked at.
+            var kept = Set((favoriteLists ?? [ProfileKey.defaultProfile.rawValue: bookmarks]).values.flatMap { $0.map(\.id) })
+            kept.formUnion(trees.map { $0.values.flatMap(\.allIds) } ?? (pinned ?? [:]).values.flatMap { $0.map(\.id) })
+            let defaultKey = ProfileKey.defaultProfile.rawValue
+            if let read = favoritesRead, read.unreadable.contains(defaultKey) || (read.values[defaultKey]?.dropped ?? 0) > 0 {
+                let lost = bookmarks.filter { kept.insert($0.id).inserted }
+                if !lost.isEmpty {
+                    favoriteLists?[defaultKey, default: []] += lost
+                }
+            }
+            if trees != nil {
+                // The default profile's first, then by key, so which profile gets an item listed twice doesn't change.
+                let rank = { (key: String) in key == defaultKey ? 0 : 1 }
+                for (profile, items) in (pinned ?? [:]).sorted(by: { (rank($0.key), $0.key) < (rank($1.key), $1.key) }) {
+                    let lost = items.filter { kept.insert($0.id).inserted }
                     if !lost.isEmpty {
-                        trees[profile, default: []] += lost.map(PinnedNode.bookmark)
+                        trees?[profile, default: []] += lost.map(PinnedNode.bookmark)
                     }
                 }
-                return trees
             }
+            favorites = favoriteLists
+            pinnedTree = trees
             names = container.lenientList(SavedName.self, forKey: .names, report: report) ?? []
             orphanNames = container.lenient(LenientDictionary<String>.self, forKey: .orphanNames, report: report)?.values ?? [:]
             bookmarkTabs = container.lenientList(BookmarkTabs.Saved.self, forKey: .bookmarkTabs, report: report)

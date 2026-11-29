@@ -326,6 +326,20 @@ extension ProfileList {
 
 // MARK: - profiles.json
 
+extension ProfileOrder.Place {
+    /// Read field by field (#59): a place needs its profile's id, but a `key` this build can't read is nil, noted in
+    /// the read's report, so the place keeps its profile where the user put it.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: PlaceKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        key = container.lenient(ProfileKey.self, forKey: .key, report: decoder.savedFileReport)
+    }
+
+    private enum PlaceKeys: String, CodingKey {
+        case id, key
+    }
+}
+
 /// What Side Tabs remembers about Safari's profiles, beside state.json, so the bottom bar is right
 /// at launch, and icons show for profiles with no windows open.
 nonisolated struct ProfilesFile: Codable, Equatable {
