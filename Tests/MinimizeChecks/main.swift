@@ -387,6 +387,77 @@ do {
     check(spared.minimize == [2], "a sweep spares the window the Dock icon brought out while its fate is decided")
 }
 
+// MARK: - Sets that don't wait for the animation (#51, #53)
+
+do {
+    let now = Date()
+    let just = now.addingTimeInterval(-0.1)
+    let long = now.addingTimeInterval(-MinimizeRules.animationAllowance - 0.1)
+
+    // The in-flight list: a window counts as it will be once its animation is over, for sweeps and switches alike.
+    let inFlight = [
+        1: WindowInFlight(minimized: true, at: just),     // on its way into the Dock: Safari still says open
+        2: WindowInFlight(minimized: false, at: just),    // on its way out: Safari still says minimized
+        3: WindowInFlight(minimized: true, at: long),     // long landed: what Safari says goes
+    ]
+    check(MinimizeRules.settledMinimized(1, reported: false, inFlight: inFlight, now: now), "a window just minimized counts as minimized while Safari still reports it open")
+    check(!MinimizeRules.settledMinimized(2, reported: true, inFlight: inFlight, now: now), "a window just brought back counts as open while Safari still reports it minimized")
+    check(!MinimizeRules.settledMinimized(3, reported: false, inFlight: inFlight, now: now), "once the allowance is over, Safari's report goes")
+    check(!MinimizeRules.settledMinimized(4, reported: false, inFlight: inFlight, now: now) && MinimizeRules.settledMinimized(4, reported: true, inFlight: inFlight, now: now),
+          "a window not in flight is as Safari reports it")
+    check(MinimizeRules.isMinimizing(1, inFlight: inFlight, now: now) && !MinimizeRules.isMinimizing(2, inFlight: inFlight, now: now)
+          && !MinimizeRules.isMinimizing(3, inFlight: inFlight, now: now), "only a minimize sent within the allowance is still on its way")
+
+    // `settled` with windows in flight: a sweep plans from it, so the window on its way into the Dock isn't
+    // minimized again, and the one on its way out isn't brought back twice.
+    var list = MinimizedList()
+    list.add(1, uuid: nil, profile: home, usedLast: true)
+    list.add(2, uuid: nil, profile: work, usedLast: true)
+    let reported = [window(5, .profile(work)), window(1, .profile(home)), window(2, .profile(work), minimized: true)]
+    let settled = MinimizeRules.settled(reported, inFlight: inFlight, now: now)
+    let plan = MinimizeRules.plan(current: work, left: home, front: 5, windows: settled, list: list)
+    check(plan.minimize.isEmpty, "a window on its way into the Dock isn't minimized a second time")
+    check(plan.restore.isEmpty, "nor is one on its way out brought back a second time")
+
+    // A switch reads Safari's windows the same way: a target on its way into the Dock counts as minimized, so the
+    // switch brings it back rather than taking it for open.
+    let facts = reported.map {
+        WindowFacts(number: $0.number, profile: $0.profile, isMinimized: MinimizeRules.settledMinimized($0.number, reported: $0.isMinimized, inFlight: inFlight, now: now))
+    }
+    check(facts.first { $0.number == 1 }?.isMinimized == true, "a switch sees the window on its way into the Dock as minimized")
+    check(ProfileRules.switchTarget(for: home, among: facts, usedLast: list.usedLast(in: home), listed: list.numbers)?.number == 1,
+          "and brings it forward as the window used last")
+
+    // A late minimize stays on the list: Safari may report it open until its minimize lands (#53).
+    let late = MinimizeRules.reconciled(list, with: reported, inFlight: inFlight, now: now)
+    check(late.list.contains(1), "a window minimized a moment ago that reads as open stays on the list")
+    check(late.lookAgain == [1], "and is looked at again once the allowance is over")
+    let landedLate = MinimizeRules.reconciled(list, with: reported, inFlight: inFlight, now: now.addingTimeInterval(MinimizeRules.animationAllowance))
+    check(!landedLate.list.contains(1) && landedLate.lookAgain.isEmpty,
+          "after the allowance, a window that still reads as open comes off: Safari didn't minimize it, and the next change tries again")
+    check(MinimizeRules.restoreLook(1, minimizedNow: false, inFlight: inFlight, now: now) == .lateMinimize,
+          "a restore's look that finds a window minimized a moment ago open doesn't take it for brought back")
+    check(MinimizeRules.restoreLook(4, minimizedNow: false, inFlight: inFlight, now: now) == .alreadyBack, "one not in flight that reads open was brought back by the user")
+    check(MinimizeRules.restoreLook(4, minimizedNow: true, inFlight: inFlight, now: now) == .send, "a minimized one is brought back")
+    check(MinimizeRules.restoreLook(1, minimizedNow: nil, inFlight: inFlight, now: now) == .send,
+          "when Safari doesn't answer the look in time, the un-minimize goes out anyway")
+
+    // An un-minimize that timed out stays on the list until a read shows the window open.
+    let unanswered = MinimizeRules.reconciled(list, with: reported, inFlight: inFlight, now: now)
+    check(unanswered.list.contains(2), "a window whose un-minimize timed out, still reported minimized, stays on the list")
+    let opened = MinimizeRules.reconciled(list, with: [window(5, .profile(work)), window(1, .profile(home), minimized: true), window(2, .profile(work))],
+                                          inFlight: inFlight, now: now)
+    check(!opened.list.contains(2) && opened.list.contains(1), "it comes off once a read shows it open")
+    check(MinimizeRules.reconciled(list, with: [window(5, .profile(work))], inFlight: inFlight, now: now).list.isEmpty, "a window that closed comes off, in flight or not")
+
+    // No read of every window for the Dock icon rule while the docked window is an open window of the current profile.
+    check(DockIconRule.frontRulesOut(current: work, frontProfile: work, frontShown: true), "the current profile's window docked and shown: no read")
+    check(!DockIconRule.frontRulesOut(current: work, frontProfile: home, frontShown: true), "another profile's window docked: read")
+    check(!DockIconRule.frontRulesOut(current: work, frontProfile: nil, frontShown: true), "a private window, or one whose profile isn't known yet, docked: read")
+    check(!DockIconRule.frontRulesOut(current: work, frontProfile: work, frontShown: false), "the current profile's window on a desktop not shown: read")
+    check(!DockIconRule.frontRulesOut(current: nil, frontProfile: work, frontShown: true), "no current profile: read")
+}
+
 if failures > 0 {
     print("\(failures) minimize check(s) failed")
     exit(1)

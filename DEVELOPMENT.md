@@ -264,7 +264,10 @@ separate window that the app keeps attached to Safari's window:
   - With *Minimize other profiles' windows* on, `MinimizeOtherProfiles` keeps the current profile and
     decides when to sweep, `WindowMinimizer` minimizes the other profiles' windows and brings the
     current one's back, on `ProfileReader`'s queue one window at a time, and `MinimizeRules` holds the
-    rules. The windows Side Tabs minimized are listed in `minimized-windows.json`, beside
+    rules. Each set goes out with a 50 ms timeout, so nothing on the queue waits for an animation, and until a
+    window's animation is over it counts as it will be (the in-flight list). For a live test, `defaults write
+    com.digitaln.sidetabs MinimizeProbe -bool YES` and a restart log, in the `probe` category, whether Safari
+    answered while each set's animation played (`MinimizeProbe`); `defaults delete` it afterwards. The windows Side Tabs minimized are listed in `minimized-windows.json`, beside
     `profiles.json`; a minimized window that isn't on it is the user's. Quitting Side Tabs brings
     nothing back: turning the setting off does.
   - While a switch's window comes back from the Dock, the sidebar doesn't wait for Safari

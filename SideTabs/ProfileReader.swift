@@ -75,7 +75,12 @@ nonisolated final class ProfileReader: @unchecked Sendable {
     /// Safari → Manage Profiles…, once found.
     private var manageProfilesItem: AXUIElement?
     /// Each window's profile, by window number. A window's profile never changes.
-    private var toolbars: [Int: ToolbarProfile] = [:]
+    private var toolbars: [Int: ToolbarProfile] = [:] {
+        didSet { mirror.withLock { $0 = toolbars } }
+    }
+    /// `toolbars`, for the main thread (#51): a window already read resolves there at once, rather than behind
+    /// whatever is on `queue`, such as a sweep's minimizes.
+    private let mirror = OSAllocatedUnfairLock<[Int: ToolbarProfile]>(initialState: [:])
     /// When each window was first seen, so a toolbar read right after it opened, before Safari has
     /// added the profile button (it takes up to 50 ms), isn't kept as "no profile".
     private var firstSeen: [Int: Date] = [:]
@@ -131,6 +136,12 @@ nonisolated final class ProfileReader: @unchecked Sendable {
         var id: CGWindowID = 0
         guard profileReaderWindowNumber(window, &id) == .success, id != 0 else { return nil }
         return Int(id)
+    }
+
+    /// The profile kept for window `number`, if its toolbar has been read for good (#51). Any thread: from the mirror
+    /// of what `queue` keeps.
+    func knownToolbar(_ number: Int) -> ToolbarProfile? {
+        mirror.withLock { $0[number] }
     }
 
     /// A window's profile, from its toolbar, read once per window. Call on `queue`.

@@ -104,6 +104,7 @@ nonisolated enum MinimizeReason: String, Sendable {
     case safariStarted = "Safari started"
     case openedBehind = "another profile's window opened behind"
     case dockIcon = "the Dock icon"
+    case lookAgain = "a window was still on its way into or out of the Dock"
 }
 
 /// A window Side Tabs has just minimized or brought back. Until its animation is over, Safari may still
@@ -146,11 +147,65 @@ nonisolated enum MinimizeRules {
     /// `windows` as they will be once the animations Side Tabs started are over.
     static func settled(_ windows: [ProfileWindow], inFlight: [Int: WindowInFlight], now: Date) -> [ProfileWindow] {
         windows.map { window in
-            guard let flight = inFlight[window.number], now.timeIntervalSince(flight.at) < animationAllowance else { return window }
             var settled = window
-            settled.isMinimized = flight.minimized
+            settled.isMinimized = settledMinimized(window.number, reported: window.isMinimized, inFlight: inFlight, now: now)
             return settled
         }
+    }
+
+    /// Whether window `number`, which Safari reports as `reported`, will be minimized once the animations Side Tabs
+    /// started are over (#51). A switch reads Safari's windows with this too, so a target still on its way into the
+    /// Dock is brought back rather than taken for open.
+    static func settledMinimized(_ number: Int, reported: Bool, inFlight: [Int: WindowInFlight], now: Date) -> Bool {
+        guard let flight = inFlight[number], now.timeIntervalSince(flight.at) < animationAllowance else { return reported }
+        return flight.minimized
+    }
+
+    /// Side Tabs asked Safari to minimize window `number` less than `animationAllowance` ago: if Safari reports it
+    /// open, its minimize may not have landed yet (#53).
+    static func isMinimizing(_ number: Int, inFlight: [Int: WindowInFlight], now: Date) -> Bool {
+        guard let flight = inFlight[number] else { return false }
+        return flight.minimized && now.timeIntervalSince(flight.at) < animationAllowance
+    }
+
+    /// The list after a complete read of Safari's windows, as Safari reports them (not `settled`): a window that
+    /// closed comes off it, and so does one that reads as open (the user brought it back, an un-minimize Side Tabs
+    /// sent has landed, or Safari didn't minimize it after all, in which case the next change minimizes it again).
+    ///
+    /// Two kinds stay on (#51, #53). A window Side Tabs minimized less than `animationAllowance` ago that reads as
+    /// open: its minimize may land late, and dropping it then would lose it in the Dock. It's in `lookAgain`, to be
+    /// looked at once the allowance is over. And a window whose un-minimize timed out and that still reads as
+    /// minimized: it comes off only once a read shows it open.
+    static func reconciled(_ list: MinimizedList, with windows: [ProfileWindow], inFlight: [Int: WindowInFlight], now: Date) -> (list: MinimizedList, lookAgain: Set<Int>) {
+        let byNumber = Dictionary(windows.map { ($0.number, $0) }, uniquingKeysWith: { first, _ in first })
+        var lookAgain = Set<Int>()
+        let kept = list.windows.filter { entry in
+            guard let window = byNumber[entry.number] else { return false }
+            if window.isMinimized { return true }
+            if isMinimizing(entry.number, inFlight: inFlight, now: now) {
+                lookAgain.insert(entry.number)
+                return true
+            }
+            return false
+        }
+        return (MinimizedList(kept), lookAgain)
+    }
+
+    /// What a sweep's step to bring back a window on the list does, after looking at it once more (#53).
+    enum RestoreLook: Equatable, Sendable {
+        /// It's minimized, or Safari didn't answer: send the un-minimize.
+        case send
+        /// It reads as open but Side Tabs minimized it a moment ago: its minimize may still land. It stays on the
+        /// list and is looked at again once the allowance is over.
+        case lateMinimize
+        /// It's open: the user brought it back. It comes off the list.
+        case alreadyBack
+    }
+
+    /// `minimizedNow`: what the look said, nil if Safari didn't answer.
+    static func restoreLook(_ number: Int, minimizedNow: Bool?, inFlight: [Int: WindowInFlight], now: Date) -> RestoreLook {
+        guard let minimizedNow, !minimizedNow else { return .send }
+        return isMinimizing(number, inFlight: inFlight, now: now) ? .lateMinimize : .alreadyBack
     }
 
     /// The list after a complete read of Safari's windows: a window that closed comes off it, and so does one
@@ -265,6 +320,13 @@ nonisolated enum DockIconRule {
     static func applies(isOn: Bool, current: UUID?, windows: [ProfileWindow]) -> Bool {
         guard isOn, let current else { return false }
         return !windows.contains { $0.profile == .profile(current) && $0.isOpenHere }
+    }
+
+    /// Whether the window in front, as the tracker docks to it, settles the rule without a read of every window: it's
+    /// the current profile's, open on a desktop being shown, so the current profile has an open window (#51, #54).
+    static func frontRulesOut(current: UUID?, frontProfile: UUID?, frontShown: Bool) -> Bool {
+        guard let current, frontProfile == current else { return false }
+        return frontShown
     }
 
     /// Whether a window that has come to the front was brought by a click on the icon: it's another

@@ -55,6 +55,9 @@ final class MinimizeOtherProfiles {
     }
     private var switchInFlight: SwitchInFlight?
     private var switchToken = 0
+    /// Until then, Safari's notices of windows minimized, brought back or created are taken for the doing of a sweep
+    /// or switch of Side Tabs' own, whose outcome decides the Dock icon rule: no read of every window for them (#51).
+    private var ownSetsUntil = Date.distantPast
 
     // Safari starting.
     /// Safari launched while Side Tabs was running: no sweep until it stops opening windows and the front
@@ -132,6 +135,11 @@ final class MinimizeOtherProfiles {
         minimizer.onListChanged = { [weak self] list in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { self?.listChanged(list) }
+            }
+        }
+        minimizer.onLookAgain = { [weak self] in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { self?.lookAgain() }
             }
         }
         loadFile()
@@ -367,10 +375,18 @@ final class MinimizeOtherProfiles {
         }
         deferred = nil
         sweptFor = current
+        noteOwnSets()
         let generation = minimizer.supersede()
         let sweep = makeSweep(reason, current: current, left: left, front: lastFront?.number, application: app.element)
         let minimizer = minimizer
         reader.queue.async { minimizer.sweep(sweep, generation: generation) }
+    }
+
+    /// A window on the list was still on its way into or out of the Dock when a sweep looked (#53): a sweep once its
+    /// animation is over decides about it from what Safari says then.
+    private func lookAgain() {
+        guard isOn else { return }
+        wantSweep(.lookAgain, left: nil)
     }
 
     private func runDeferred() {
@@ -392,8 +408,17 @@ final class MinimizeOtherProfiles {
         )
     }
 
+    /// A sweep or switch is about to minimize or bring back windows, or has just done so.
+    private func noteOwnSets() {
+        ownSetsUntil = max(ownSetsUntil, Date().addingTimeInterval(MinimizeRules.animationAllowance))
+    }
+
     private func sweepFinished(_ outcome: WindowMinimizer.Outcome) {
         logOutcome(outcome)
+        if !outcome.minimized.isEmpty || !outcome.restored.isEmpty {
+            // Their animations play on after the sets went out.
+            noteOwnSets()
+        }
         if outcome.reason != .settingOff, let windows = outcome.windows, !outcome.superseded {
             setDockIconRule(applies: DockIconRule.applies(isOn: isOn, current: currentProfileID, windows: windows))
         }
@@ -411,6 +436,8 @@ final class MinimizeOtherProfiles {
         if outcome.broughtBackByUser > 0 { notes.append("\(outcome.broughtBackByUser) on the list the user brought back") }
         if outcome.notMinimized > 0 { notes.append("\(outcome.notMinimized) didn't minimize") }
         if outcome.notRestored > 0 { notes.append("\(outcome.notRestored) didn't come back") }
+        if outcome.unanswered > 0 { notes.append("Safari didn't answer \(outcome.unanswered) set(s) within \(Int(WindowMinimizer.setTimeout * 1000)) ms, which count as sent") }
+        if outcome.lateMinimizes > 0 { notes.append("\(outcome.lateMinimizes) on the list read as open while their minimize may still land: looking again") }
         if outcome.raisedFrontAgain { notes.append("raised the front window again") }
         if outcome.incompleteRead { notes.append("Safari didn't answer for every window") }
         if outcome.superseded { notes.append("stopped by a newer change") }
@@ -444,6 +471,7 @@ final class MinimizeOtherProfiles {
             return (nil, generation, switchToken)
         }
         sweptFor = profile
+        noteOwnSets()
         let sweep = makeSweep(reason, current: profile, left: left, front: nil, application: app.element)
         return (sweep, generation, switchToken)
     }
@@ -497,9 +525,16 @@ final class MinimizeOtherProfiles {
             if safariStarting {
                 scheduleStartCheck(after: Self.startQuiet)
             }
-            scheduleDockIconCheck()
-        case kAXFocusedWindowChangedNotification, kAXWindowMiniaturizedNotification, kAXWindowDeminiaturizedNotification,
-             kAXUIElementDestroyedNotification:
+            // A minimize seems to make Safari post one too (#55): during Side Tabs' own sets, the sweep decides.
+            if Date() >= ownSetsUntil {
+                scheduleDockIconCheck()
+            }
+        case kAXWindowMiniaturizedNotification, kAXWindowDeminiaturizedNotification:
+            // Right after a sweep, its outcome has decided already (#51).
+            if Date() >= ownSetsUntil {
+                scheduleDockIconCheck()
+            }
+        case kAXFocusedWindowChangedNotification, kAXUIElementDestroyedNotification:
             scheduleDockIconCheck()
         default:
             break
@@ -667,9 +702,14 @@ final class MinimizeOtherProfiles {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1, execute: work)
     }
 
-    /// Reads Safari's windows off the main thread, and arms or disarms the watcher.
+    /// Reads Safari's windows off the main thread, and arms or disarms the watcher. No read while the docked window
+    /// is an open window of the current profile on a desktop being shown: the rule can't apply then (#51).
     private func checkDockIconRule() {
         guard isOn, let current = currentProfileID, let app = host.application else {
+            setDockIconRule(applies: false)
+            return
+        }
+        if dockedIsCurrentAndShown(current) {
             setDockIconRule(applies: false)
             return
         }
@@ -684,6 +724,14 @@ final class MinimizeOtherProfiles {
                 }
             }
         }
+    }
+
+    /// Whether the tracker's docked window, not `lastFront`, which lags behind the reader's queue, is a window of
+    /// `current` on a desktop being shown (#51, #54).
+    private func dockedIsCurrentAndShown(_ current: UUID) -> Bool {
+        guard let docked = host.dockedFront, let number = docked.number else { return false }
+        return DockIconRule.frontRulesOut(current: current, frontProfile: docked.profile,
+                                          frontShown: docked.profile == current && tracker.isOnActiveSpace(windowNumber: number))
     }
 
     private func setDockIconRule(applies: Bool) {

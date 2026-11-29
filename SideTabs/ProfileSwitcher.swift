@@ -73,7 +73,13 @@ nonisolated final class ProfileSwitcher: @unchecked Sendable {
     private let minimizer: WindowMinimizer
     private var query: AXQuery { reader.query }
     private let latest = OSAllocatedUnfairLock(initialState: 0)
+    /// Switches asked for whose work hasn't started on the reader's queue yet: background reads queued before them
+    /// step aside meanwhile (#51).
+    private let pending = OSAllocatedUnfairLock(initialState: 0)
     private let log = Logger(subsystem: SideTabsBridge.appBundleIdentifier, category: "profiles")
+
+    /// Whether a switch is waiting for the reader's queue. Any thread.
+    var hasPendingSwitch: Bool { pending.withLock { $0 } > 0 }
 
     /// How long to wait for a window opened from the menu to appear.
     private static let newWindowWait: TimeInterval = 3
@@ -96,32 +102,38 @@ nonisolated final class ProfileSwitcher: @unchecked Sendable {
             value += 1
             return value
         }
+        pending.withLock { $0 += 1 }
         reader.queue.async { [self] in
+            pending.withLock { $0 -= 1 }
             let isStale = { [latest] in latest.withLock { $0 } != generation }
             guard !isStale() else {
                 completion(.superseded)
                 return
             }
             let windows = reader.windows(application: request.application)
+            // A window still on its way into the Dock counts as minimized, and one on its way out as open (#51).
+            let minimized = Dictionary(windows.map { ($0.number, minimizer.settledMinimized($0.number, reported: $0.isMinimized)) },
+                                       uniquingKeysWith: { first, _ in first })
             let facts = windows.map {
-                WindowFacts(number: $0.number, profile: request.resolve($0.toolbar, $0.title), isMinimized: $0.isMinimized, title: $0.title)
+                WindowFacts(number: $0.number, profile: request.resolve($0.toolbar, $0.title), isMinimized: minimized[$0.number] ?? $0.isMinimized, title: $0.title)
             }
             let list = minimizer.list
             let target = ProfileRules.switchTarget(for: request.profile.id, among: facts, pageTitle: request.pageTitle,
                                                    profileName: request.profile.name,
                                                    usedLast: list.usedLast(in: request.profile.id), listed: list.numbers)
             let chosen = target.flatMap { target in windows.first { $0.number == target.number } }
+            let chosenMinimized = chosen.map { minimized[$0.number] ?? $0.isMinimized } ?? false
             request.onTarget?(TargetChoice(
-                window: chosen?.element, title: chosen?.title, isMinimized: chosen?.isMinimized ?? false,
+                window: chosen?.element, title: chosen?.title, isMinimized: chosenMinimized,
                 profileWindowCount: facts.filter { $0.profile == .profile(request.profile.id) }.count
             ))
             let outcome: Outcome
             let front: Int?
             if let window = chosen {
-                outcome = bringForward(window, request: request, clickAt: clickAt, isStale: isStale)
+                outcome = bringForward(window, minimized: chosenMinimized, request: request, clickAt: clickAt, isStale: isStale)
                 front = window.number
             } else {
-                (outcome, front) = openWindow(request, clickAt: clickAt, isStale: isStale)
+                (outcome, front) = openWindow(request, clickAt: clickAt, generation: generation, isStale: isStale)
             }
             completion(outcome)
             sweepAfter(outcome, front: front, request: request)
@@ -142,24 +154,27 @@ nonisolated final class ProfileSwitcher: @unchecked Sendable {
         }
     }
 
-    private func bringForward(_ window: SafariWindowInfo, request: Request, clickAt: Date, isStale: () -> Bool) -> Outcome {
+    /// `minimized`: the window is in the Dock or on its way there (#51), and is brought back.
+    private func bringForward(_ window: SafariWindowInfo, minimized: Bool, request: Request, clickAt: Date, isStale: () -> Bool) -> Outcome {
         // A newer switch was asked for while the windows were read: don't bring this one's window back from the Dock
         // only for the newer sweep to minimize it again, or for it to land in front first (#58).
         guard !isStale() else { return .superseded }
         query.clearTimedOut()
         let frame = window.isFullScreen ? nil : request.frame
-        if window.isMinimized {
+        if minimized {
             // Into place, not where it was before it was minimized: the frame before and after, in
             // case Safari ignores one made while the window is in the Dock.
             if let frame { setFrame(frame, of: window.element) }
-            query.set(window.element, kAXMinimizedAttribute, kCFBooleanFalse)
-            minimizer.broughtBack(window.number)
+            // With the short timeout: the switch doesn't wait for the animation (#51). Also when Safari still
+            // reports the window open, on its way into the Dock: the set brings it back.
+            let error = minimizer.unminimize(window.element, number: window.number, application: request.application)
+            minimizer.broughtBack(window.number, confirmed: error == .success)
         }
         if let frame { setFrame(frame, of: window.element) }
         guard !isStale() else { return .superseded }
         raise(window.element, application: request.application)
         activate(request.processIdentifier)
-        let wait = Self.mainWindowWait + (window.isMinimized ? Self.unminimizeAllowance : 0)
+        let wait = Self.mainWindowWait + (minimized ? Self.unminimizeAllowance : 0)
         if !waitUntilMain(window.number, application: request.application, within: wait, isStale: isStale) {
             guard !isStale() else { return .superseded }
             // Something raised another window after this one (the click itself brings the docked
@@ -169,7 +184,7 @@ nonisolated final class ProfileSwitcher: @unchecked Sendable {
                 return isStale() ? .superseded : .failed(query.timedOut ? "Safari didn't answer in time" : "the window didn't become Safari's main window")
             }
         }
-        return .raised(milliseconds: milliseconds(since: clickAt), minimized: window.isMinimized)
+        return .raised(milliseconds: milliseconds(since: clickAt), minimized: minimized)
     }
 
     /// File → New Window in the request's profile, and nothing more: no window is brought forward in its place and
@@ -209,7 +224,7 @@ nonisolated final class ProfileSwitcher: @unchecked Sendable {
     }
 
     /// Opens a window for the profile; with the outcome, the new window's number.
-    private func openWindow(_ request: Request, clickAt: Date, isStale: () -> Bool) -> (Outcome, Int?) {
+    private func openWindow(_ request: Request, clickAt: Date, generation: Int, isStale: () -> Bool) -> (Outcome, Int?) {
         let before = reader.windowNumbers(application: request.application)
         guard !isStale() else { return (.superseded, nil) }
         if let failure = pressNewWindowItem(request) {
@@ -224,7 +239,7 @@ nonisolated final class ProfileSwitcher: @unchecked Sendable {
                 activate(request.processIdentifier)
                 if let frame = request.frame {
                     setFrame(frame, of: element)
-                    settle(element, at: frame, isStale: isStale)
+                    settle(element, at: frame, generation: generation)
                 }
                 return (.opened(milliseconds: appeared), number)
             }
@@ -247,8 +262,11 @@ nonisolated final class ProfileSwitcher: @unchecked Sendable {
     /// then the profile's row, then its Extensions tab. Never the checkbox: a scripted tick makes
     /// Safari ask for Touch ID (#28). Not for the default profile, which has no Extensions tab there.
     /// `completion` runs on a background queue with what went wrong, if anything.
+    /// A switch asked for meanwhile interrupts it (#51): it looks for Settings for up to 4 s on the reader's queue.
     func showExtensions(of profile: SafariProfile, position: Int, profileCount: Int, application: AXUIElement, processIdentifier: pid_t, then completion: @escaping @Sendable (String?) -> Void) {
+        let started = latest.withLock { $0 }
         reader.queue.async { [self] in
+            let interrupted = { [latest] in latest.withLock { $0 } != started }
             guard pressManageProfiles(application: application, processIdentifier: processIdentifier) else {
                 completion("Manage Profiles… not found")
                 return
@@ -257,6 +275,10 @@ nonisolated final class ProfileSwitcher: @unchecked Sendable {
             var pane: AXProfileNode?
             let deadline = Date().addingTimeInterval(3)
             while pane == nil, Date() < deadline {
+                if interrupted() {
+                    completion("a switch was asked for while Settings opened")
+                    return
+                }
                 query.clearTimedOut()
                 for element in query.elements(application, kAXWindowsAttribute) {
                     if let found = ProfileTree.profilesPane(in: AXProfileNode(element, query: query)) {
@@ -287,6 +309,10 @@ nonisolated final class ProfileSwitcher: @unchecked Sendable {
             let tabsDeadline = Date().addingTimeInterval(1)
             repeat {
                 usleep(30_000)
+                if interrupted() {
+                    completion("a switch was asked for while the profile's tabs appeared")
+                    return
+                }
                 tabs = ProfileTree.profileTabs(in: pane)
             } while tabs.count <= ProfileTree.extensionsTabIndex && Date() < tabsDeadline
             guard tabs.count > ProfileTree.extensionsTabIndex else {
@@ -341,15 +367,17 @@ nonisolated final class ProfileSwitcher: @unchecked Sendable {
 
     /// A new window opens at Safari's default frame, and the sidebar docks to it and may move it out
     /// of its way (DockController.makeRoom) from what it read before the frame above was set. Looks
-    /// twice more, a quarter of a second apart, and puts it back if it was moved.
-    private func settle(_ window: AXUIElement, at frame: CGRect, isStale: () -> Bool) {
-        for _ in 0..<2 {
-            usleep(250_000)
-            guard !isStale(), let current = currentFrame(of: window) else { return }
+    /// twice more, a quarter of a second apart, and puts it back if it was moved. Each look is a work item
+    /// of its own, so nothing waits behind the switch meanwhile (#51); a newer switch stops them.
+    private func settle(_ window: AXUIElement, at frame: CGRect, generation: Int, looks: Int = 2) {
+        guard looks > 0 else { return }
+        reader.queue.asyncAfter(deadline: .now() + 0.25) { [self] in
+            guard latest.withLock({ $0 }) == generation, let current = currentFrame(of: window) else { return }
             if abs(current.minX - frame.minX) > 1 || abs(current.minY - frame.minY) > 1
                 || abs(current.width - frame.width) > 1 || abs(current.height - frame.height) > 1 {
                 setFrame(frame, of: window)
             }
+            settle(window, at: frame, generation: generation, looks: looks - 1)
         }
     }
 
