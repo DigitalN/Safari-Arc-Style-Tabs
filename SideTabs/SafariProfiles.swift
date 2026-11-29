@@ -390,7 +390,11 @@ final class SafariProfiles {
     /// still queued no longer count as duplicates: every read asked for after this, `backgroundRead` or not, runs
     /// after the forget and reads the toolbars afresh. Always forget through this: the reader's own forget is
     /// `carryOutForgetToolbars()`, for this alone.
+    ///
+    /// `knownWindows` no longer counts as a read of every window either (#46, #57): until the next one, a change of
+    /// docked profile isn't counted from windows read before the forget.
     func forgetToolbars() {
+        knownWindowsComplete = false
         let reader = reader
         reader.forgetComing()
         queuedReads.withLock { $0.removeAll() }
@@ -960,8 +964,7 @@ final class SafariProfiles {
         let now = Date()
         if let at = symbolChangeReadAt, now.timeIntervalSince(at) < 2 { return }
         symbolChangeReadAt = now
-        let reader = reader
-        reader.queue.async { reader.forgetToolbars() }
+        forgetToolbars()
         if let window = dockedWindow {
             readDockedToolbar(window)
         }

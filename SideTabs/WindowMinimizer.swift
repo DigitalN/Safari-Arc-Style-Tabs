@@ -403,7 +403,7 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
             return ProfileWindow(
                 number: info.number,
                 uuid: ProfileIdentifiers.windowUUID(info.identifier),
-                profile: resolve(info.toolbar, info.title),
+                profile: resolve(info.toolbar, info.title, number: info.number),
                 isMinimized: info.isMinimized,
                 isFullScreen: info.isFullScreen,
                 // A minimized window is on no desktop; it doesn't matter where it was.
