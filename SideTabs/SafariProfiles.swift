@@ -349,6 +349,18 @@ final class SafariProfiles {
         Self.runAside(key, queued: queuedReads, reader: reader, switcher: switcher, work)
     }
 
+    /// Forgets every window's toolbar, the reader's cache and its mirror, when a profile's name or symbol may have
+    /// changed (#51 review). The mirror says nothing from now until the forget has run on the reader's queue, and reads
+    /// still queued no longer count as duplicates: every read asked for after this, `backgroundRead` or not, runs
+    /// after the forget and reads the toolbars afresh. Always forget through this, never `reader.forgetToolbars()`
+    /// on its own.
+    func forgetToolbars() {
+        let reader = reader
+        reader.forgetComing()
+        queuedReads.withLock { $0.removeAll() }
+        reader.queue.async { reader.forgetToolbars() }
+    }
+
     nonisolated private static func runAside(_ key: String, queued: OSAllocatedUnfairLock<Set<String>>, reader: ProfileReader,
                                              switcher: ProfileSwitcher, _ work: @escaping @Sendable () -> Void) {
         reader.queue.async {
@@ -1224,7 +1236,7 @@ final class SafariProfiles {
         default:
             break
         }
-        minimizing.notified(name)
+        minimizing.notified(name, element: element)
     }
 
     private func windowAppeared(_ window: AXUIElement, createdAt: Date) {
@@ -1263,7 +1275,7 @@ final class SafariProfiles {
                     } else if self.settingsFocused {
                         self.settingsFocused = false
                         // Names and symbols change in Settings, so every window's profile is read again.
-                        reader.queue.async { reader.forgetToolbars() }
+                        self.forgetToolbars()
                         self.readMenu(because: "Settings closed")
                         if let window = self.dockedWindow {
                             self.readDockedToolbar(window)

@@ -108,14 +108,8 @@ nonisolated enum ProfileRules {
         return key
     }
 
-    // MARK: - Which profile a window belongs to
+    // MARK: - A switch waiting for its window (#55)
 
-    /// The profile a window's toolbar names. A name only one profile has decides. Profiles sharing
-    /// a name are told apart, in this order, by:
-    /// 1. the symbol, once known, or by elimination when it's the only one whose symbol isn't known;
-    /// 2. the one copy listing the window, when its key is known to be one of theirs;
-    /// 3. the menu's ⌘N, which Safari gives the front window's profile (`newWindowShortcut` is that
-    ///    item's position, from a menu read made for this window), only as a last resort.
     /// What a switch does when Safari's main window is `main` (#55). `raisedAgain`: it raised the target once more
     /// already, which it does only once.
     static func switchWait(main: Int, target: Int, dockedAtClick: Int?, raisedAgain: Bool) -> SwitchWait {
@@ -124,6 +118,14 @@ nonisolated enum ProfileRules {
         return .lost
     }
 
+    // MARK: - Which profile a window belongs to
+
+    /// The profile a window's toolbar names. A name only one profile has decides. Profiles sharing
+    /// a name are told apart, in this order, by:
+    /// 1. the symbol, once known, or by elimination when it's the only one whose symbol isn't known;
+    /// 2. the one copy listing the window, when its key is known to be one of theirs;
+    /// 3. the menu's ⌘N, which Safari gives the front window's profile (`newWindowShortcut` is that
+    ///    item's position, from a menu read made for this window), only as a last resort.
     static func resolve(_ toolbar: ToolbarProfile, windowTitle: String?, profiles: [SafariProfile], copyWindows: [CopyWindow], newWindowShortcut: Int? = nil) -> ProfileResolution {
         guard case .profile(let name, let symbol) = toolbar else { return .noProfile }
         if name.isEmpty {
