@@ -122,8 +122,9 @@ nonisolated enum MinimizeReason: String, Sendable {
     case lookAgain = "a window was still on its way into or out of the Dock"
 }
 
-/// A window Side Tabs has just minimized or brought back. Until its animation is over, Safari may still
-/// report it the way it was.
+/// A set Side Tabs sent and hasn't seen confirmed: the one a sweep's step waits on, a switch's un-minimize before its
+/// window is main, or a minimize whose step gave up (it may land late). Until it's confirmed, or for
+/// `MinimizeRules.animationAllowance` at most, the window counts as it will be.
 nonisolated struct WindowInFlight: Equatable, Sendable {
     let minimized: Bool
     let at: Date
@@ -182,9 +183,12 @@ nonisolated enum MinimizeRules {
 
     // MARK: - The list
 
-    /// How long after Side Tabs minimizes or brings back a window Safari may still report it the way it was.
-    /// An unknown the live test settles (the animation's length).
-    static let animationAllowance: TimeInterval = 1
+    /// How long a set Side Tabs sent and hasn't seen confirmed counts as in flight: past it, Safari's report goes.
+    /// Since the 1.4.2 live test, sets go out one at a time and each is confirmed by a look (`StepTiming`); a
+    /// confirmed one leaves the in-flight list at once, and an un-minimize Safari never carried out is taken off it
+    /// when its step gives up. So this only bounds a minimize whose step gave up (it may still land late, #53) and a
+    /// switch's un-minimize whose switch didn't finish: longer than the cap a step waits for its confirmation.
+    static let animationAllowance: TimeInterval = StepTiming.confirmCap * 2
 
     /// `windows` as they will be once the animations Side Tabs started are over.
     static func settled(_ windows: [ProfileWindow], inFlight: [Int: WindowInFlight], now: Date) -> [ProfileWindow] {
@@ -208,6 +212,109 @@ nonisolated enum MinimizeRules {
     static func isMinimizing(_ number: Int, inFlight: [Int: WindowInFlight], now: Date) -> Bool {
         guard let flight = inFlight[number] else { return false }
         return flight.minimized && now.timeIntervalSince(flight.at) < animationAllowance
+    }
+
+    // MARK: - One set at a time (#51, after the live test)
+
+    /// What a step's look at its window found, in one round trip. Nil where it's used: Safari didn't answer.
+    struct WindowLook: Equatable, Sendable {
+        var minimized: Bool
+        var fullScreen: Bool
+        /// Safari's main window.
+        var main: Bool
+
+        init(minimized: Bool, fullScreen: Bool = false, main: Bool = false) {
+            self.minimized = minimized
+            self.fullScreen = fullScreen
+            self.main = main
+        }
+    }
+
+    /// What a sweep's step does after looking at its window.
+    enum StepDecision: Equatable, Sendable {
+        /// Send the set. `keepListed`: an un-minimize of a window still on its way into the Dock (#53), which stays on
+        /// the list until a read shows it open.
+        case send(keepListed: Bool)
+        /// Safari didn't answer (it plays one animation at a time and answers nothing meanwhile): look again in
+        /// `StepTiming.lookInterval`. No answer is never a yes.
+        case lookAgain
+        case skip(StepSkip)
+    }
+
+    enum StepSkip: Equatable, Sendable {
+        /// Minimized (or full screen) already, for a minimize.
+        case already
+        /// It's in front or Safari's main window: the user clicked it (#55).
+        case spared
+        /// Open already, for a bring-back: the user brought it back.
+        case alreadyBack
+        /// Safari didn't answer for `StepTiming.unansweredLooks` looks: the next change tries again.
+        case noAnswer
+    }
+
+    /// A sweep's step, after a fresh look at its window. A window is minimized only once a look Safari answered says it
+    /// isn't main, and it isn't the window in front (`isFront`: the window the tracker docked to since the sweep was
+    /// asked for, MinimizeRules.freshFront). `unansweredLooks`: looks so far that Safari didn't answer.
+    static func stepDecision(minimizing: Bool, number: Int, look: WindowLook?, isFront: Bool, unansweredLooks: Int,
+                             inFlight: [Int: WindowInFlight], now: Date) -> StepDecision {
+        if minimizing, isFront { return .skip(.spared) }
+        guard let look else {
+            return unansweredLooks + 1 >= StepTiming.unansweredLooks ? .skip(.noAnswer) : .lookAgain
+        }
+        if minimizing {
+            switch minimizeLook(number, minimizedNow: look.minimized, fullScreen: look.fullScreen, main: look.main, inFlight: inFlight, now: now) {
+            case .send: return .send(keepListed: false)
+            case .already: return .skip(.already)
+            case .spared: return .skip(.spared)
+            }
+        }
+        switch restoreLook(number, minimizedNow: look.minimized, inFlight: inFlight, now: now) {
+        case .send: return .send(keepListed: false)
+        case .sendKeepingListed: return .send(keepListed: true)
+        case .alreadyBack: return .skip(.alreadyBack)
+        }
+    }
+
+    /// What a step does with the set it sent, at each look after it.
+    enum ConfirmDecision: Equatable, Sendable {
+        /// The window reads as asked: on to the next step, after `StepTiming.beat`.
+        case confirmed
+        case lookAgain
+        /// An un-minimize not confirmed within `StepTiming.confirmCap`: sent again (Safari may never carry one out).
+        case resend
+        /// Past the cap (and the resends): a minimize stays on the list in case it lands late (#53); a bring-back
+        /// stays on it for the next change. Also for a window that closed, and, once Safari answers, for a superseded
+        /// sweep, whose successor decides anew.
+        case giveUp
+    }
+
+    /// `look` nil: Safari didn't answer. `sinceSet`: since the set was last sent; `resends`: how often it was sent again.
+    static func confirm(minimizing: Bool, look: WindowLook?, sinceSet: TimeInterval, resends: Int, superseded: Bool) -> ConfirmDecision {
+        guard let look else {
+            return sinceSet < StepTiming.confirmCap ? .lookAgain : .giveUp
+        }
+        if look.minimized == minimizing || (minimizing && look.fullScreen) { return .confirmed }
+        if superseded { return .giveUp }
+        if sinceSet < StepTiming.confirmCap { return .lookAgain }
+        if !minimizing, resends < StepTiming.unminimizeResends { return .resend }
+        return .giveUp
+    }
+
+    /// Whether to raise the sweep's front window again right after a bring-back landed (#51, after the live test):
+    /// Safari makes the window that lands main. Only over a window the sweep itself brought back (`raisesFront`), and
+    /// not once the user has brought another window forward (`freshFront`: one docked to since the sweep was asked
+    /// for, other than its own front).
+    static func raisesAfterLanding(front: Int?, landed: Int, landedIsMain: Bool, restored: Set<Int>, freshFront: PublishedFront?) -> Bool {
+        guard let front, landedIsMain else { return false }
+        if let fresh = freshFront, fresh.number != front { return false }
+        return raisesFront(front, main: landed, restored: restored)
+    }
+
+    /// Whether a window coming to the front is one Side Tabs brought back for another profile than the current one
+    /// (`landingProfile`), a sweep since superseded by the user's click: its landing isn't a change of profile, and
+    /// doesn't take the current profile away from the click (#55). Not a switch's own window (`switchProfile`).
+    static func isCausedLanding(landingProfile: UUID, current: UUID?, switchProfile: UUID?) -> Bool {
+        landingProfile != current && landingProfile != switchProfile
     }
 
     /// The list after a complete read of Safari's windows, as Safari reports them (not `settled`): a window that
@@ -622,6 +729,31 @@ extension DockIconRule {
         gate.decided(with: holds)
         return decision
     }
+}
+
+/// The timings of a sweep's steps (#51, after the 1.4.2 live test): Safari plays one minimize (about 0.53 s) or
+/// un-minimize (about 0.74 s) at a time and answers nothing meanwhile, so a sweep sends one set, confirms it, then
+/// sends the next. Between looks the reader's queue is free: a switch or a toolbar read runs at once, and a click waits
+/// at most the one animation in progress. All of these are guesses for the next live test to check.
+nonisolated enum StepTiming {
+    /// After a confirmed set, before the next step's look: a click Safari held during the animation is handled, and
+    /// the tracker publishes the front window, first.
+    static let beat: TimeInterval = 0.08
+    /// Between looks at a window, for a step's look or its confirmation.
+    static let lookInterval: TimeInterval = 0.1
+    /// How long a set waits for its confirmation before it's sent again (an un-minimize) or given up.
+    static let confirmCap: TimeInterval = 2
+    /// How often an un-minimize not confirmed is sent again before it's left on the list for the next change.
+    static let unminimizeResends = 2
+    /// Looks Safari doesn't answer before a step is left for the next change.
+    static let unansweredLooks = 20
+    /// A sweep whose read is incomplete reads again this often, this long apart, before going on with what it read.
+    static let incompleteReadRetries = 5
+    static let incompleteReadDelay: TimeInterval = 0.3
+    /// How long after its bring-back landed a window still counts as Side Tabs' doing.
+    static let landingGrace: TimeInterval = 1
+    /// While a set's animation plays, a background read or a sweep that would wait on Safari looks again this soon.
+    static let busyRetry: TimeInterval = 0.05
 }
 
 /// How often a window is looked at again after its animation (#53 review): a window whose un-minimize Safari never

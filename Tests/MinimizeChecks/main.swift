@@ -869,9 +869,10 @@ do {
           "a full-screen window is never minimized")
     check(MinimizeRules.minimizeLook(12, minimizedNow: false, fullScreen: false, main: true, inFlight: [:], now: now) == .spared,
           "Safari's main window is spared")
-    check(MinimizeRules.minimizeLook(12, minimizedNow: nil, fullScreen: nil, main: nil, inFlight: [:], now: now) == .send,
-          "when Safari doesn't answer the look, the minimize goes out on the sweep's own read")
-    check(MinimizeRules.isRestoring(12, inFlight: restoring, now: now) && !MinimizeRules.isRestoring(12, inFlight: restoring, now: now.addingTimeInterval(1)),
+    check(MinimizeRules.stepDecision(minimizing: true, number: 12, look: nil, isFront: false, unansweredLooks: 0, inFlight: [:], now: now) == .lookAgain,
+          "when Safari doesn't answer the look, nothing goes out on the sweep's old read: it looks again (the 1.4.2 live test)")
+    check(MinimizeRules.isRestoring(12, inFlight: restoring, now: now)
+          && !MinimizeRules.isRestoring(12, inFlight: restoring, now: now.addingTimeInterval(MinimizeRules.animationAllowance)),
           "only within the allowance")
 }
 
@@ -927,6 +928,85 @@ do {
     check(DockIconRule.apply(.arm, holds: [.screenLocked], token: old, tokens: ruleTokens, gate: &notSeeded) == nil,
           "an older decision isn't applied")
     check(!notSeeded.changed(to: []), "and doesn't seed the gate")
+}
+
+// MARK: - One set at a time (#51, after the 1.4.2 live test)
+
+do {
+    let now = Date()
+    typealias Look = MinimizeRules.WindowLook
+    func step(_ minimizing: Bool, _ look: Look?, front: Bool = false, unanswered: Int = 0, inFlight: [Int: WindowInFlight] = [:]) -> MinimizeRules.StepDecision {
+        MinimizeRules.stepDecision(minimizing: minimizing, number: 5, look: look, isFront: front, unansweredLooks: unanswered, inFlight: inFlight, now: now)
+    }
+    // A step's look: no answer is not a yes.
+    check(step(true, nil) == .lookAgain, "a minimize whose look Safari doesn't answer looks again, and sends nothing")
+    check(step(false, nil) == .lookAgain, "so does a bring-back: a set now would only stack behind the animation playing")
+    check(step(true, nil, unanswered: StepTiming.unansweredLooks - 1) == .skip(.noAnswer), "after enough unanswered looks the step is left for the next change")
+    check(step(true, Look(minimized: false)) == .send(keepListed: false), "an open window, not main and not in front, is minimized")
+    check(step(true, Look(minimized: false, main: true)) == .skip(.spared), "Safari's main window is spared: the user clicked it")
+    check(step(true, Look(minimized: false), front: true) == .skip(.spared) && step(true, nil, front: true) == .skip(.spared),
+          "and so is the window in front, with no look needed")
+    check(step(true, Look(minimized: true)) == .skip(.already) && step(true, Look(minimized: false, fullScreen: true)) == .skip(.already),
+          "a minimized or full-screen window isn't minimized")
+    check(step(false, Look(minimized: true)) == .send(keepListed: false), "a minimized window on the list is brought back")
+    check(step(false, Look(minimized: false)) == .skip(.alreadyBack), "an open one was brought back by the user")
+    check(step(false, Look(minimized: false), inFlight: [5: WindowInFlight(minimized: true, at: now.addingTimeInterval(-0.5))]) == .send(keepListed: true),
+          "one Side Tabs minimized and hasn't seen land is brought back all the same, and stays listed (#53)")
+
+    // Confirming the set: looks until Safari answers and the window reads as asked.
+    func confirm(_ minimizing: Bool, _ look: Look?, since: TimeInterval, resends: Int = 0, superseded: Bool = false) -> MinimizeRules.ConfirmDecision {
+        MinimizeRules.confirm(minimizing: minimizing, look: look, sinceSet: since, resends: resends, superseded: superseded)
+    }
+    check(confirm(true, nil, since: 0.3) == .lookAgain, "while the animation plays, Safari answers nothing: look again")
+    check(confirm(true, Look(minimized: true), since: 0.55) == .confirmed, "a minimize is confirmed when the window reads minimized")
+    check(confirm(false, Look(minimized: false), since: 0.75) == .confirmed, "a bring-back when it reads open")
+    check(confirm(false, Look(minimized: true), since: 0.5) == .lookAgain, "a bring-back that hasn't landed yet waits")
+    check(confirm(false, Look(minimized: true), since: StepTiming.confirmCap) == .resend,
+          "one not confirmed within the cap is sent again (Safari may never carry one out)")
+    check(confirm(false, Look(minimized: true), since: StepTiming.confirmCap, resends: StepTiming.unminimizeResends) == .giveUp,
+          "a bounded number of times, then it stays listed for the next change")
+    check(confirm(true, Look(minimized: false), since: StepTiming.confirmCap) == .giveUp,
+          "a minimize isn't sent again: it stays listed in case it lands late (#53)")
+    check(confirm(false, Look(minimized: true), since: 0.2, superseded: true) == .giveUp,
+          "a superseded sweep's set is given up once Safari answers, so the newer sweep doesn't wait on it")
+    check(confirm(false, nil, since: 0.2, superseded: true) == .lookAgain, "but not before: Safari is still busy with it")
+    check(confirm(true, nil, since: StepTiming.confirmCap) == .giveUp, "no answer for the whole cap: given up")
+
+    // The live test's 14:14:54: three bring-backs that Safari never carried out. Given up, they're no longer in flight,
+    // so the next sweep brings all three back, not one.
+    var list = MinimizedList()
+    for number in [21367, 21369, 21370] { list.add(number, uuid: nil, profile: home, usedLast: number == 21370) }
+    let stuck = [window(1, .profile(home)), window(21367, .profile(home), minimized: true), window(21369, .profile(home), minimized: true),
+                 window(21370, .profile(home), minimized: true)]
+    let next = MinimizeRules.plan(current: home, left: work, front: 1, windows: MinimizeRules.settled(stuck, inFlight: [:], now: now), list: list)
+    check(Set(next.restore) == [21367, 21369, 21370], "bring-backs given up are brought back by the next change, all of them")
+    let oldStyle = MinimizeRules.settled(stuck, inFlight: [21367: WindowInFlight(minimized: false, at: now.addingTimeInterval(-0.5))], now: now)
+    check(!MinimizeRules.plan(current: home, left: work, front: 1, windows: oldStyle, list: list).restore.contains(21367),
+          "only the one set in flight counts as on its way out")
+    check(MinimizeRules.animationAllowance > StepTiming.confirmCap, "a set gives up its confirmation before it stops counting as in flight")
+
+    // The raise comes after the landing: Safari makes the window that lands main.
+    check(MinimizeRules.raisesAfterLanding(front: 1, landed: 7, landedIsMain: true, restored: [7], freshFront: nil),
+          "a bring-back that landed and took main from the sweep's front window: the front window is raised again at once")
+    check(!MinimizeRules.raisesAfterLanding(front: 1, landed: 7, landedIsMain: false, restored: [7], freshFront: nil), "not when it didn't take main")
+    check(!MinimizeRules.raisesAfterLanding(front: 1, landed: 7, landedIsMain: true, restored: [], freshFront: nil),
+          "never over a window the sweep didn't bring back")
+    check(!MinimizeRules.raisesAfterLanding(front: 1, landed: 7, landedIsMain: true, restored: [7],
+                                            freshFront: PublishedFront(number: 9, profile: home, resolved: true)),
+          "nor once the user has brought another window forward")
+    check(MinimizeRules.raisesAfterLanding(front: 1, landed: 7, landedIsMain: true, restored: [7],
+                                           freshFront: PublishedFront(number: 1, profile: home, resolved: true)),
+          "the tracker following the sweep's own front window is no click of the user's")
+
+    // A window Side Tabs brought back for a sweep the user's click superseded doesn't take the current profile away.
+    check(MinimizeRules.isCausedLanding(landingProfile: work, current: home, switchProfile: nil),
+          "profile 2's bring-back landing after the click moved to profile 1: not a change of profile")
+    check(!MinimizeRules.isCausedLanding(landingProfile: home, current: home, switchProfile: nil), "the current profile's own bring-back is no change anyway")
+    check(!MinimizeRules.isCausedLanding(landingProfile: work, current: home, switchProfile: work), "a switch's own window landing is its switch")
+
+    // Timings the next live test checks: a minimize takes about 0.53 s and an un-minimize about 0.74 s.
+    check(StepTiming.confirmCap > 0.74 * 2, "the cap leaves an un-minimize twice its measured length")
+    check(StepTiming.beat < 0.2 && StepTiming.lookInterval <= 0.1, "the beat and the looks are short next to an animation")
 }
 
 if failures > 0 {

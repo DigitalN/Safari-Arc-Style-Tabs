@@ -382,7 +382,7 @@ final class SafariProfiles {
     /// So a click never waits behind it.
     func backgroundRead(_ key: String, _ work: @escaping @Sendable () -> Void) {
         guard queuedReads.withLock({ $0.insert(key).inserted }) else { return }
-        Self.runAside(key, queued: queuedReads, reader: reader, switcher: switcher, work)
+        Self.runAside(key, queued: queuedReads, reader: reader, switcher: switcher, minimizer: minimizer, work)
     }
 
     /// Forgets every window's toolbar, the reader's cache and its mirror, when a profile's name or symbol may have
@@ -401,16 +401,29 @@ final class SafariProfiles {
         reader.queue.async { reader.carryOutForgetToolbars() }
     }
 
+    /// Also waits while a sweep's set is playing its animation (#51, after the 1.4.2 live test): Safari answers nothing
+    /// then, and a read would hold the queue for its whole timeout. It runs between the sweep's steps, or once it's done.
     nonisolated private static func runAside(_ key: String, queued: OSAllocatedUnfairLock<Set<String>>, reader: ProfileReader,
-                                             switcher: ProfileSwitcher, _ work: @escaping @Sendable () -> Void) {
-        reader.queue.async {
+                                             switcher: ProfileSwitcher, minimizer: WindowMinimizer, after delay: TimeInterval = 0,
+                                             _ work: @escaping @Sendable () -> Void) {
+        let attempt: @Sendable () -> Void = {
             if switcher.hasPendingSwitch {
                 // The switch was queued after this: let it go first.
-                runAside(key, queued: queued, reader: reader, switcher: switcher, work)
+                runAside(key, queued: queued, reader: reader, switcher: switcher, minimizer: minimizer, work)
+                return
+            }
+            if minimizer.isSetInProgress {
+                runAside(key, queued: queued, reader: reader, switcher: switcher, minimizer: minimizer, after: StepTiming.busyRetry, work)
                 return
             }
             queued.withLock { _ = $0.remove(key) }
             work()
+        }
+        // In order with the work queued after it (a forget, a switch), unless it's waiting out an animation.
+        if delay > 0 {
+            reader.queue.asyncAfter(deadline: .now() + delay, execute: attempt)
+        } else {
+            reader.queue.async(execute: attempt)
         }
     }
 

@@ -38,6 +38,9 @@ final class MinimizeOtherProfiles {
         let profile: UUID?
     }
     private var lastFront: Front?
+    /// The last window in front whose profile was the current one: the window the user clicked, raised again when a
+    /// window an earlier sweep brought back lands over it (#55).
+    private var currentFront: Int?
 
     /// The profile the last sweep was asked for.
     private var sweptFor: UUID?
@@ -348,6 +351,9 @@ final class MinimizeOtherProfiles {
         let front = Front(number: number, profile: id)
         guard front != lastFront else { return }
         lastFront = front
+        if let id, id == currentProfileID {
+            currentFront = number
+        }
         cancelLateClick()
         let onShownSpace = number.map { tracker.isOnActiveSpace(windowNumber: $0) } ?? true
         if dockIconArmed, let id, id == currentProfileID, onShownSpace {
@@ -370,6 +376,16 @@ final class MinimizeOtherProfiles {
         }
         if let inFlight = switchInFlight, inFlight.reason == .dockIcon {
             // The window macOS brought out, while the new one is on its way: not a change of profile.
+            return
+        }
+        if isOn, let number, let landing = minimizer.landing(number),
+           MinimizeRules.isCausedLanding(landingProfile: landing, current: currentProfileID, switchProfile: switchInFlight?.profile),
+           let clicked = currentFront, clicked != number {
+            // A window Side Tabs brought back for a sweep the user's click superseded landed, and Safari made it main:
+            // the click still wins. The current profile stays; a sweep raises the clicked window again and minimizes
+            // this one (#55, after the live test).
+            log.notice("window \(number), which Side Tabs brought back for profile \(self.position(landing), privacy: .public) before the user's click, came to the front: not a change of profile; the clicked window comes back on top")
+            wantSweep(.change, left: nil, front: clicked, raiseFirst: true)
             return
         }
         if isOn, dockIconArmed {
@@ -404,6 +420,7 @@ final class MinimizeOtherProfiles {
     private func changeCurrent(to id: UUID, front: Int?) {
         let left = currentProfileID
         currentProfileID = id
+        currentFront = front
         if isOn {
             log.notice("the current profile is now \(self.position(id), privacy: .public) (was \(left.map(self.position) ?? "none", privacy: .public))")
             scheduleSave()
@@ -417,7 +434,8 @@ final class MinimizeOtherProfiles {
 
     /// A sweep for the current profile, now or once it can run.
     /// `front`: the window in front, when it's known better than the tracker knows it (a switch's that has just worked).
-    private func wantSweep(_ reason: MinimizeReason, left: UUID?, front: Int? = nil) {
+    /// `raiseFirst`: raise `front` before the steps: the user's click, which a superseded sweep's bring-back covered.
+    private func wantSweep(_ reason: MinimizeReason, left: UUID?, front: Int? = nil, raiseFirst: Bool = false) {
         guard isOn else {
             deferred = nil
             return
@@ -434,7 +452,8 @@ final class MinimizeOtherProfiles {
         noteOwnSets()
         let generation = minimizer.supersede()
         // The window the tracker docks to now, not `lastFront`, which lags behind the reader's queue (#55).
-        let sweep = makeSweep(reason, current: current, left: left, front: front ?? trackerFront, application: app.element)
+        var sweep = makeSweep(reason, current: current, left: left, front: front ?? trackerFront, application: app.element)
+        sweep.raiseFirst = raiseFirst && front != nil
         let minimizer = minimizer
         reader.queue.async { minimizer.sweep(sweep, generation: generation) }
     }
@@ -501,7 +520,7 @@ final class MinimizeOtherProfiles {
         if outcome.notMinimized > 0 { notes.append("\(outcome.notMinimized) didn't minimize") }
         if outcome.notRestored > 0 { notes.append("\(outcome.notRestored) didn't come back") }
         if outcome.spared > 0 { notes.append("\(outcome.spared) left open: in front when their turn came") }
-        if outcome.unanswered > 0 { notes.append("Safari didn't answer \(outcome.unanswered) set(s) within \(Int(WindowMinimizer.setTimeout * 1000)) ms, which count as sent") }
+        if outcome.unanswered > 0 { notes.append("\(outcome.unanswered) set(s) not confirmed within \(Int(StepTiming.confirmCap * 1000)) ms (sent again, or left on the list)") }
         if outcome.lateMinimizes > 0 { notes.append("\(outcome.lateMinimizes) on the list read as open while their minimize may still land: looking again") }
         if outcome.raisedFrontAgain { notes.append("raised the front window again") }
         if outcome.incompleteRead { notes.append("Safari didn't answer for every window") }
@@ -586,6 +605,7 @@ final class MinimizeOtherProfiles {
             deferred = nil
         }
         if succeeded {
+            currentFront = front ?? currentFront
             if currentProfileID != profile {
                 let left = currentProfileID
                 currentProfileID = profile

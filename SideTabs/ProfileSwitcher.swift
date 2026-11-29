@@ -180,15 +180,26 @@ nonisolated final class ProfileSwitcher: @unchecked Sendable {
             // With the short timeout: the switch doesn't wait for the animation (#51). Also when Safari still
             // reports the window open, on its way into the Dock: the set brings it back.
             let error = minimizer.unminimize(window.element, number: window.number, application: request.application)
-            minimizer.broughtBack(window.number, element: window.element, confirmed: error == .success)
+            minimizer.broughtBack(window.number, element: window.element, profile: request.profile.id, confirmed: error == .success)
         }
         if let frame { setFrame(frame, of: window.element) }
         guard !isStale() else { return .superseded }
         raise(window.element, application: request.application)
         activate(request.processIdentifier)
         let wait = Self.mainWindowWait * 2 + (minimized ? Self.unminimizeAllowance : 0)
-        switch waitUntilMain(window, request: request, within: wait, isStale: isStale) {
+        var result = waitUntilMain(window, request: request, within: wait, isStale: isStale)
+        if case .timedOut = result, minimized, minimizer.isMinimizedNow(window.element) == true {
+            // Safari may never carry an un-minimize out (the 1.4.2 live test): once more, and wait again.
+            log.notice("the switch's window \(window.number) is still in the Dock: bringing it back once more")
+            _ = minimizer.unminimize(window.element, number: window.number, application: request.application)
+            raise(window.element, application: request.application)
+            result = waitUntilMain(window, request: request, within: wait, isStale: isStale)
+        }
+        switch result {
         case .main(let raisedAgain):
+            if minimized {
+                minimizer.switchLanded(window.number)
+            }
             return .raised(milliseconds: milliseconds(since: clickAt), minimized: minimized, window: window.number,
                            bounceUntil: MinimizeRules.bounceUntil(raisedAgain: raisedAgain, landedAt: Date()))
         case .stale:

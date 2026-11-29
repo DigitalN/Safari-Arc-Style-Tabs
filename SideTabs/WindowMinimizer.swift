@@ -10,10 +10,14 @@ import os
 /// doesn't wait for the whole sweep, and a newer change stops a sweep before its next window, as the
 /// generation counter does for switches.
 ///
-/// Each set goes out with a short messaging timeout (`setTimeout`), so the queue never waits for Safari's
-/// animation and a sweep's windows shrink all at once (#51). A set that timed out counts as sent: the window
-/// goes on the in-flight list when it's sent, and until its animation is over (`MinimizeRules.animationAllowance`)
-/// it counts as it will be, for sweeps and switches alike.
+/// One set at a time (#51, after the 1.4.2 live test): Safari plays one minimize or un-minimize animation at a time
+/// and answers nothing meanwhile, so sets sent together only stack up in its queue, where a click waits behind all
+/// of them. A step looks at its window first (no answer is never a yes: it looks again), sends one set with a short
+/// messaging timeout (`setTimeout`), then confirms it with short looks every `StepTiming.lookInterval`, via
+/// `asyncAfter`, until the window reads as asked. Between looks the queue is free: a switch or a toolbar read runs at
+/// once, and a click waits at most the one animation in progress. A bring-back not confirmed within
+/// `StepTiming.confirmCap` is sent again, a few times, then left on the list for the next change. Until it's
+/// confirmed, the window is in flight and counts as it will be, for sweeps and switches alike.
 ///
 /// It owns the list of windows Side Tabs minimized, and reports each change to it (`onListChanged`), so
 /// SafariProfiles can save it. Only used on `reader.queue`, apart from `supersede` and `isLatest`.
@@ -46,6 +50,11 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
         /// Takes the Dock icon rule's token when the sweep reads Safari's windows, so tokens follow the order reads ran
         /// in (#54 review). Nil for a sweep whose read doesn't decide the rule.
         var readToken: (@Sendable () -> Int)?
+        /// Raise `front` first: it's the window the user clicked, and a window an earlier sweep brought back took
+        /// main from it (#55).
+        var raiseFirst = false
+        /// Reads made again after one Safari didn't answer for every window.
+        var readAttempts = 0
     }
 
     /// What a sweep did, for the log and the Dock icon rule.
@@ -71,7 +80,7 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
         var incompleteRead = false
         /// Windows on the list that read as open while their minimize may still land: kept, and looked at again (#53).
         var lateMinimizes = 0
-        /// Sets Safari didn't answer within `setTimeout`, which count as sent (#51).
+        /// Sets not confirmed within `StepTiming.confirmCap`: a bring-back sent again, or a set left on the list.
         var unanswered = 0
         /// How the saved list was matched, when this sweep matched it.
         var matched: String?
@@ -82,15 +91,13 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
         var windows: [ProfileWindow]?
     }
 
-    /// How long Safari is given to answer a minimize or an un-minimize, and the look just before it (#51). Safari
-    /// may answer a set only once its animation is over, so this is short: the set has been delivered, and Safari
-    /// carries it out when it gets to it. A window it doesn't answer for in time still goes on the list and in
-    /// flight; if Safari didn't minimize it after all, the next change minimizes it again. A minimize that lands
-    /// late stays on the list (#53), and an un-minimize that timed out keeps its window on the list until a read
-    /// shows it open.
+    /// How long Safari is given to answer a set of AXMinimized, a step's look before it, and each look confirming it
+    /// (#51). Safari answers a set only once its animation is over, and nothing while one plays, so this is short: a
+    /// set that times out has been delivered, and the step's looks confirm it. A look that times out is no answer,
+    /// and is made again.
     static let setTimeout: TimeInterval = 0.05
-    /// Raise the front window again after the last window comes back, if one came up in front of it: an
-    /// unknown the live test settles (whether the animation draws over the front window).
+    /// Raise the sweep's front window again when a window it brought back lands over it: Safari makes the window that
+    /// lands main (the 1.4.2 live test). Right after each landing, and once more at the end.
     static let raisesFrontAfterRestoring = true
 
     private let reader: ProfileReader
@@ -132,6 +139,39 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
     /// Whether any window waits to be read open, for the main thread: Safari's deminiaturized notices are looked at
     /// only then (#53 review). Any thread.
     var awaitsWindowsOut: Bool { awaitingOpenCount.withLock { $0 } > 0 }
+
+    /// A set has gone out and Safari hasn't answered a look since: its animation plays, and anything that asks
+    /// Safari now waits for it. Sweeps wait meanwhile, and so do background reads (`isSetInProgress`).
+    private var setInProgress = false {
+        didSet { setInProgressMirror.withLock { $0 = setInProgress } }
+    }
+    private let setInProgressMirror = OSAllocatedUnfairLock(initialState: false)
+
+    /// Whether a set's animation is playing, as far as Side Tabs can tell: background reads wait while it is, rather
+    /// than wait on Safari on the queue (#51, after the live test). Any thread.
+    var isSetInProgress: Bool { setInProgressMirror.withLock { $0 } }
+
+    /// The windows Side Tabs is bringing back, or brought back a moment ago (`StepTiming.landingGrace`), with the
+    /// profile of the sweep or switch that did: one landing in front isn't the user's change of profile (#55).
+    private let landings = OSAllocatedUnfairLock(initialState: [Int: (profile: UUID, until: Date)]())
+
+    /// The profile of the sweep or switch bringing back window `number`, while it lands and for a moment after. Any
+    /// thread.
+    func landing(_ number: Int) -> UUID? {
+        let now = Date()
+        return landings.withLock { all in
+            all = all.filter { $0.value.until > now }
+            return all[number]?.profile
+        }
+    }
+
+    /// Notes a bring-back: `profile` when it's sent (nil keeps the one noted), `until` when it lands or is given up.
+    private func noteLanding(_ number: Int, profile: UUID?, until: Date) {
+        landings.withLock { all in
+            guard let profile = profile ?? all[number]?.profile else { return }
+            all[number] = (profile, until)
+        }
+    }
     /// Set once, before the first sweep.
     var onListChanged: (@Sendable (MinimizedList) -> Void)?
     /// A window on the list read as open while its minimize may still land, or an un-minimize timed out: once the
@@ -218,6 +258,7 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
         inFlight = [:]
         awaitingOpen = [:]
         lookAgainBudget = LookAgainBudget()
+        setInProgress = false
     }
 
     /// Turning the setting on: windows already minimized count as the user's. Call on `reader.queue`.
@@ -226,6 +267,7 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
         inFlight = [:]
         awaitingOpen = [:]
         lookAgainBudget = LookAgainBudget()
+        setInProgress = false
         setList(MinimizedList())
     }
 
@@ -306,23 +348,37 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
     /// Whether Side Tabs brought this window back a moment ago (a switch's target, or a sweep's), so its coming
     /// back isn't a change the user made (#44). Call on `reader.queue`.
     func restoredJustNow(_ number: Int) -> Bool {
+        if landing(number) != nil { return true }
         guard let flight = inFlight[number], !flight.minimized else { return false }
         return Date().timeIntervalSince(flight.at) < MinimizeRules.animationAllowance
     }
 
-    /// A switch has just un-minimized its target: it counts as open while its animation plays, and it comes off
-    /// the list once Safari has said it's done (`confirmed`). An un-minimize that timed out keeps it on the list
-    /// until a read shows it open (#53). Call on `reader.queue`.
-    func broughtBack(_ number: Int, element: AXUIElement, confirmed: Bool) {
+    /// A switch has just un-minimized its target, for `profile`: it counts as open while its animation plays, and it
+    /// comes off the list once Safari has said it's done (`confirmed`) or the switch sees it main (`switchLanded`).
+    /// Until then it stays on the list (#53). Call on `reader.queue`.
+    func broughtBack(_ number: Int, element: AXUIElement, profile: UUID, confirmed: Bool) {
         inFlight[number] = WindowInFlight(minimized: false, at: Date())
+        noteLanding(number, profile: profile, until: confirmed ? Date().addingTimeInterval(StepTiming.landingGrace) : .distantFuture)
         guard confirmed else {
             if list.contains(number) {
                 awaitingOpen[number] = element
             }
-            scheduleLookAgain(number)
             return
         }
         settledOff(number)
+    }
+
+    /// The switch's target, brought back from the Dock, is Safari's main window: it has landed. Call on `reader.queue`.
+    func switchLanded(_ number: Int) {
+        inFlight[number] = nil
+        noteLanding(number, profile: nil, until: Date().addingTimeInterval(StepTiming.landingGrace))
+        settledOff(number)
+    }
+
+    /// Whether window `number` reads as minimized now, with `setTimeout`; nil if Safari didn't answer. For a switch
+    /// whose target hasn't come to the front. Call on `reader.queue`.
+    func isMinimizedNow(_ window: AXUIElement) -> Bool? {
+        lookAt(window).answer?.minimized
     }
 
     /// Safari says `window` came out of the Dock (#53 review): if it's on the list waiting to be read open after an
@@ -346,8 +402,8 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
         setList(updated)
     }
 
-    /// Un-minimizes a window with `setTimeout`, for a switch (#51): the switch's work item doesn't wait for the
-    /// animation. Call on `reader.queue`.
+    /// Un-minimizes a window with `setTimeout`, for a switch (#51). The switch then waits, polling, for the window to be
+    /// Safari's main window: its own animation is the one a click waits for. Call on `reader.queue`.
     func unminimize(_ window: AXUIElement, number: Int, application: AXUIElement) -> AXError {
         setQuery.clearTimedOut()
         return MinimizeProbe.shared.around("a switch's un-minimize of window \(number)", application: application, number: number) {
@@ -361,7 +417,6 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
         MinimizeRules.settledMinimized(number, reported: reported, inFlight: inFlight, now: Date())
     }
 
-    /// Asks for a sweep once the animations in flight are over, once however often it's asked meanwhile.
     /// Asks for a sweep once the animations in flight are over, for window `number`, at most `LookAgainBudget.looks`
     /// times per window.
     private func scheduleLookAgain(_ number: Int) {
@@ -439,8 +494,31 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
     private enum Step {
         case minimize(Int, usedLast: Bool)
         case restore(Int)
-        /// Raise this window again if another came up in front of it.
+        /// At the end: raise this window again if a window the sweep brought back came up in front of it.
         case raiseFront(Int)
+        /// First: raise the window the user clicked, which a superseded sweep's bring-back took main from (#55).
+        case raiseClicked(Int)
+    }
+
+    /// The one set a step sent and hasn't seen confirmed.
+    private struct Pending {
+        let number: Int
+        let element: AXUIElement
+        let minimizing: Bool
+        var sentAt: Date
+        var resends = 0
+        /// A bring-back of a window still on its way into the Dock (#53).
+        let keepListed: Bool
+    }
+
+    /// What a step asks of the run next.
+    private enum Next {
+        /// The step is done: on to the next one.
+        case advance
+        /// Look again at this step shortly.
+        case retry(after: TimeInterval)
+        /// It sent a set: confirm it before anything else.
+        case sent
     }
 
     /// A sweep's steps, carried from one work item to the next.
@@ -456,21 +534,26 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
         /// Turning the setting off: the list is cleared once it's done.
         let clearsList: Bool
         let completion: @Sendable (Outcome) -> Void
-        /// When the last un-minimize was sent: the front window is raised again only once they've landed (#51).
-        var lastRestoreAt: Date?
-        var waitedForLanding = false
         /// The windows this sweep brought back: the front window is raised again only over one of these (#55).
         var restoredNumbers: Set<Int> = []
         /// The profile the sweep is for: it stops when the window in front turns out to be another's (#55). Nil when
         /// turning the setting off.
         let current: UUID?
         let dockedAtRequest: Int?
-
         /// `WindowMinimizer.frontSerial()` when the sweep was asked for.
         let frontSerialAtRequest: Int
         /// The sweep's own front window: a switch's target.
         let sweepFront: Int?
         let ignoresReturnsUntil: Date?
+        /// The window kept on top: raised again when one the sweep brought back lands over it. The sweep's front, or
+        /// Safari's main window when the setting is turned off.
+        let keepOnTop: Int?
+        /// The set sent and not yet confirmed.
+        var pending: Pending?
+        /// Looks at the current step that Safari didn't answer.
+        var unansweredLooks = 0
+        /// When the last set was confirmed or given up: the next step waits `StepTiming.beat` after it.
+        var lastSettledAt: Date?
 
         /// The window docked to since the sweep was asked for, if any (MinimizeRules.freshFront).
         func freshFront(_ state: (front: PublishedFront?, dockedSince: [DockedWindow])) -> PublishedFront? {
@@ -485,59 +568,85 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
     }
 
     /// A change of profile: reads Safari's windows, takes off the list the ones that closed or that the user
-    /// brought back, then minimizes and brings back what MinimizeRules.plan says. The first window is done
-    /// right away, so a switch's sweep starts with no delay once its window is main. Call on `reader.queue`.
+    /// brought back, then minimizes and brings back what MinimizeRules.plan says, one window at a time. Waits first
+    /// while a set sent before is still playing its animation (Safari answers nothing then), and reads again a little
+    /// later when Safari didn't answer for every window. Call on `reader.queue`.
     func sweep(_ sweep: Sweep, generation: Int) {
-        let started = Date()
         var outcome = Outcome(reason: sweep.reason, current: sweep.current)
         guard isLatest(generation) else {
             outcome.superseded = true
             sweep.completion(outcome)
             return
         }
+        if setInProgress {
+            // A set of an earlier sweep is still unanswered: its animation plays, and a read now would only wait on it.
+            reader.queue.asyncAfter(deadline: .now() + StepTiming.busyRetry) { [self] in self.sweep(sweep, generation: generation) }
+            return
+        }
+        let started = Date()
         outcome.readToken = sweep.readToken?()
         let read = readWindows(application: sweep.application, resolve: sweep.resolve)
+        if !read.complete, sweep.readAttempts < StepTiming.incompleteReadRetries {
+            // Safari didn't answer for every window: look again shortly rather than do nothing (#55, after the live test).
+            var again = sweep
+            again.readAttempts += 1
+            log.info("a sweep's read of Safari's windows was incomplete: reading again (\(again.readAttempts) of \(StepTiming.incompleteReadRetries))")
+            reader.queue.asyncAfter(deadline: .now() + StepTiming.incompleteReadDelay) { [self] in self.sweep(again, generation: generation) }
+            return
+        }
         matchIfNeeded(read.windows, complete: read.complete, current: sweep.current, outcome: &outcome)
         let windows = settledWindows(read.windows, now: started)
         reconcile(read.windows, complete: read.complete, now: started, outcome: &outcome)
         let plan = MinimizeRules.plan(current: sweep.current, left: sweep.left, front: sweep.front, windows: windows, list: list, spare: sweep.spare)
         var steps = plan.minimize.map { Step.minimize($0, usedLast: plan.usedLast.contains($0)) } + plan.restore.map(Step.restore)
+        if sweep.raiseFirst, let front = sweep.front {
+            steps.insert(.raiseClicked(front), at: 0)
+        }
         if !plan.restore.isEmpty, Self.raisesFrontAfterRestoring, let front = sweep.front {
             steps.append(.raiseFront(front))
         }
         run(Run(steps: steps, application: sweep.application, elements: read.elements, windows: windows, generation: generation,
                 started: started, outcome: outcome, clearsList: false, completion: sweep.completion, current: sweep.current,
                 dockedAtRequest: sweep.dockedAtRequest, frontSerialAtRequest: sweep.frontSerialAtRequest, sweepFront: sweep.front,
-                ignoresReturnsUntil: sweep.ignoresReturnsUntil))
+                ignoresReturnsUntil: sweep.ignoresReturnsUntil, keepOnTop: sweep.front))
     }
 
     /// Turning the setting off: every window on the list comes back at its own spot, behind Safari's front
-    /// window, and the list is cleared. Windows the user minimized stay minimized. Call on `reader.queue`.
+    /// window, one at a time, and the list is cleared. Windows the user minimized stay minimized. Call on
+    /// `reader.queue`.
     func restoreAll(application: AXUIElement, current: UUID?, resolve: ProfileResolver,
                     generation: Int, completion: @escaping @Sendable (Outcome) -> Void) {
-        let started = Date()
         var outcome = Outcome(reason: .settingOff, current: current)
         guard isLatest(generation) else {
             outcome.superseded = true
             completion(outcome)
             return
         }
+        if setInProgress {
+            reader.queue.asyncAfter(deadline: .now() + StepTiming.busyRetry) { [self] in
+                self.restoreAll(application: application, current: current, resolve: resolve, generation: generation, completion: completion)
+            }
+            return
+        }
+        let started = Date()
         let read = readWindows(application: application, resolve: resolve)
         matchIfNeeded(read.windows, complete: read.complete, current: current, outcome: &outcome)
         let windows = settledWindows(read.windows, now: started)
         reconcile(read.windows, complete: read.complete, now: started, outcome: &outcome)
         var steps = MinimizeRules.restoreAll(list, windows: windows).map(Step.restore)
         query.clearTimedOut()
+        var keepOnTop: Int?
         if !steps.isEmpty, Self.raisesFrontAfterRestoring,
            let main = query.element(application, kAXMainWindowAttribute), let front = reader.number(of: main) {
+            keepOnTop = front
             steps.append(.raiseFront(front))
         }
         run(Run(steps: steps, application: application, elements: read.elements, windows: windows, generation: generation,
                 started: started, outcome: outcome, clearsList: true, completion: completion, current: nil, dockedAtRequest: nil,
-                frontSerialAtRequest: 0, sweepFront: nil, ignoresReturnsUntil: nil))
+                frontSerialAtRequest: 0, sweepFront: nil, ignoresReturnsUntil: nil, keepOnTop: keepOnTop))
     }
 
-    /// Safari's windows as they will be once the animations Side Tabs started are over.
+    /// Safari's windows as they will be once the sets Side Tabs sent and hasn't seen confirmed have landed.
     private func settledWindows(_ windows: [ProfileWindow], now: Date) -> [ProfileWindow] {
         inFlight = inFlight.filter { now.timeIntervalSince($0.value.at) < MinimizeRules.animationAllowance }
         return MinimizeRules.settled(windows, inFlight: inFlight, now: now)
@@ -578,8 +687,14 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
         setList(reconciled.list)
     }
 
+    /// Runs the sweep's next piece of work: confirming the set in flight, or the next step. Each piece is a work
+    /// item of its own, and the looks between them are `asyncAfter`, so the queue is free between them.
     private func run(_ run: Run) {
         var run = run
+        if run.pending != nil {
+            confirmPending(run)
+            return
+        }
         guard run.next < run.steps.count else {
             finish(run)
             return
@@ -597,18 +712,28 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
             finish(run)
             return
         }
-        if case .raiseFront = run.steps[run.next], !run.waitedForLanding, let sent = run.lastRestoreAt {
-            // The un-minimizes went out without waiting for their animations: raise once they've landed (#51).
-            run.waitedForLanding = true
-            let wait = MinimizeRules.animationAllowance - Date().timeIntervalSince(sent)
+        if let settled = run.lastSettledAt {
+            // A beat after the last set: a click Safari held during the animation goes first, and the tracker
+            // publishes the front window (#55).
+            let wait = StepTiming.beat - Date().timeIntervalSince(settled)
             if wait > 0 {
                 reader.queue.asyncAfter(deadline: .now() + wait) { [self, run] in self.run(run) }
                 return
             }
         }
-        perform(run.steps[run.next], in: &run)
-        run.next += 1
-        reader.queue.async { [self, run] in self.run(run) }
+        switch perform(run.steps[run.next], in: &run) {
+        case .advance:
+            run.next += 1
+            run.unansweredLooks = 0
+            reader.queue.async { [self, run] in self.run(run) }
+        case .retry(let delay):
+            run.unansweredLooks += 1
+            reader.queue.asyncAfter(deadline: .now() + delay) { [self, run] in self.run(run) }
+        case .sent:
+            run.next += 1
+            run.unansweredLooks = 0
+            reader.queue.asyncAfter(deadline: .now() + StepTiming.lookInterval) { [self, run] in self.run(run) }
+        }
     }
 
     private func finish(_ run: Run) {
@@ -624,25 +749,40 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
         run.completion(outcome)
     }
 
-    private func perform(_ step: Step, in run: inout Run) {
+    private func perform(_ step: Step, in run: inout Run) -> Next {
         switch step {
         case .minimize(let number, let usedLast):
             guard let element = run.elements[number],
                   let window = run.windows.first(where: { $0.number == number }),
-                  let profile = window.profile.profileID else { return }
-            if MinimizeRules.isSpared(number, front: run.freshFront(frontSince(run.frontSerialAtRequest))) {
-                // The tracker docks to it: it's in front now (#55).
-                log.info("window \(number) is the front window at its step: left open")
-                run.outcome.spared += 1
-                return
+                  let profile = window.profile.profileID else { return .advance }
+            let isFront = MinimizeRules.isSpared(number, front: run.freshFront(frontSince(run.frontSerialAtRequest)))
+            let look = lookAt(element)
+            if case .gone = look {
+                run.outcome.notMinimized += 1
+                return .advance
             }
-            switch setMinimized(true, element, number: number, application: run.application) {
-            case .spared:
-                log.info("window \(number) is Safari's main window at its step: left open")
+            let decision = MinimizeRules.stepDecision(minimizing: true, number: number, look: look.answer, isFront: isFront,
+                                                      unansweredLooks: run.unansweredLooks, inFlight: inFlight, now: Date())
+            noteStep("minimize", number, look: look, decision: decision)
+            switch decision {
+            case .lookAgain:
+                return .retry(after: StepTiming.lookInterval)
+            case .skip(.spared):
+                log.info("window \(number) is in front or Safari's main window at its step: left open")
                 run.outcome.spared += 1
-            case .sent(let answered, _):
-                if !answered { run.outcome.unanswered += 1 }
-                // Minimized again: a word from Safari about an earlier un-minimize mustn't take it off the list.
+                return .advance
+            case .skip(.noAnswer):
+                log.notice("window \(number): Safari didn't answer \(StepTiming.unansweredLooks) looks; not minimized, and the next change tries again")
+                run.outcome.notMinimized += 1
+                return .advance
+            case .skip:
+                return .advance
+            case .send:
+                guard send(true, to: element, number: number, application: run.application) else {
+                    run.outcome.notMinimized += 1
+                    return .advance
+                }
+                // On the list as soon as it's sent: a minimize that lands late is still Side Tabs' (#53).
                 awaitingOpen[number] = nil
                 lookAgainBudget.reset(number)
                 inFlight[number] = WindowInFlight(minimized: true, at: Date())
@@ -651,109 +791,222 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
                 setList(updated)
                 run.setMinimized(number, true)
                 run.outcome.minimized.append(profile)
-            case .already:
-                break
-            case .failed:
-                run.outcome.notMinimized += 1
+                run.pending = Pending(number: number, element: element, minimizing: true, sentAt: Date(), keepListed: false)
+                return .sent
             }
         case .restore(let number):
-            guard let element = run.elements[number], let entry = list.windows.first(where: { $0.number == number }) else { return }
-            switch setMinimized(false, element, number: number, application: run.application) {
-            case .sent(let answered, let lateMinimize):
-                inFlight[number] = WindowInFlight(minimized: false, at: Date())
-                run.lastRestoreAt = Date()
-                run.restoredNumbers.insert(number)
-                if !answered { run.outcome.unanswered += 1 }
-                if lateMinimize { run.outcome.lateMinimizes += 1 }
-                if answered && !lateMinimize {
-                    settledOff(number)
-                } else {
-                    // It stays on the list until a read shows it open, or Safari says it came out of the Dock (#53):
-                    // Safari didn't confirm it, or it was still on its way into the Dock.
-                    awaitingOpen[number] = element
-                    scheduleLookAgain(number)
-                }
-                run.setMinimized(number, false)
-                run.outcome.restored.append(entry.profile)
-            case .already:
+            guard let element = run.elements[number], let entry = list.windows.first(where: { $0.number == number }) else { return .advance }
+            let look = lookAt(element)
+            if case .gone = look {
+                run.outcome.notRestored += 1
+                return .advance
+            }
+            let decision = MinimizeRules.stepDecision(minimizing: false, number: number, look: look.answer, isFront: false,
+                                                      unansweredLooks: run.unansweredLooks, inFlight: inFlight, now: Date())
+            noteStep("bring-back", number, look: look, decision: decision)
+            switch decision {
+            case .lookAgain:
+                return .retry(after: StepTiming.lookInterval)
+            case .skip(.alreadyBack):
                 // Back already: the user brought it back.
                 settledOff(number)
                 run.setMinimized(number, false)
-            case .spared:
-                break
-            case .failed:
+                return .advance
+            case .skip(.noAnswer):
+                log.notice("window \(number): Safari didn't answer \(StepTiming.unansweredLooks) looks; not brought back, and the next change tries again")
                 run.outcome.notRestored += 1
+                return .advance
+            case .skip:
+                return .advance
+            case .send(let keepListed):
+                guard send(false, to: element, number: number, application: run.application) else {
+                    run.outcome.notRestored += 1
+                    return .advance
+                }
+                if keepListed { run.outcome.lateMinimizes += 1 }
+                inFlight[number] = WindowInFlight(minimized: false, at: Date())
+                noteLanding(number, profile: entry.profile, until: .distantFuture)
+                run.restoredNumbers.insert(number)
+                run.setMinimized(number, false)
+                run.outcome.restored.append(entry.profile)
+                run.pending = Pending(number: number, element: element, minimizing: false, sentAt: Date(), keepListed: keepListed)
+                return .sent
             }
         case .raiseFront(let number):
-            guard let element = run.elements[number] else { return }
-            query.clearTimedOut()
+            guard let element = run.elements[number] else { return .advance }
+            setQuery.clearTimedOut()
+            let main = setQuery.element(run.application, kAXMainWindowAttribute)
+            if main == nil, setQuery.timedOut {
+                return run.unansweredLooks + 1 >= StepTiming.unansweredLooks ? .advance : .retry(after: StepTiming.lookInterval)
+            }
             // Only over a window this sweep brought back: never over one the user clicked meanwhile (#55).
-            let main = query.element(run.application, kAXMainWindowAttribute).flatMap { reader.number(of: $0) }
-            guard MinimizeRules.raisesFront(number, main: main, restored: run.restoredNumbers) else { return }
-            // Within Safari only: Safari isn't brought forward, since the user may be elsewhere (in Side
-            // Tabs' Settings, turning the setting off).
-            query.perform(element, kAXRaiseAction)
-            query.set(element, kAXMainAttribute, kCFBooleanTrue)
+            let mainNumber = main.flatMap { reader.number(of: $0) }
+            guard MinimizeRules.raisesFront(number, main: mainNumber, restored: run.restoredNumbers),
+                  MinimizeRules.raisesAfterLanding(front: number, landed: mainNumber ?? -1, landedIsMain: true, restored: run.restoredNumbers,
+                                                   freshFront: run.freshFront(frontSince(run.frontSerialAtRequest))) else { return .advance }
+            raise(element)
             run.outcome.raisedFrontAgain = true
+            return .advance
+        case .raiseClicked(let number):
+            guard let element = run.elements[number] else { return .advance }
+            setQuery.clearTimedOut()
+            let main = setQuery.element(run.application, kAXMainWindowAttribute)
+            if main == nil, setQuery.timedOut {
+                return run.unansweredLooks + 1 >= StepTiming.unansweredLooks ? .advance : .retry(after: StepTiming.lookInterval)
+            }
+            if main.flatMap({ reader.number(of: $0) }) != number {
+                log.notice("raising window \(number) again: the user clicked it, and a window an earlier sweep brought back came up over it")
+                raise(element)
+                run.outcome.raisedFrontAgain = true
+            }
+            return .advance
         }
     }
 
-    private enum StepResult {
-        /// The set went out; `answered` is false when Safari didn't answer within `setTimeout`, which still counts.
-        /// `lateMinimize`: an un-minimize of a window that read as open while its minimize may still land (#53).
-        case sent(answered: Bool, lateMinimize: Bool)
-        /// It already was so, or it's full screen now.
-        case already
-        /// A minimize of Safari's main window: the user clicked it since the plan was made (#55). Left open, and not
-        /// put on the list.
-        case spared
-        case failed
-    }
-
-    /// Minimizes or un-minimizes a window, after looking at it once more: the plan may be a few windows old. Both
-    /// with `setTimeout` (#51). When Safari doesn't answer the look in time (it may be busy with the animation of a
-    /// set sent a moment ago), the set goes out anyway, on the sweep's own read.
-    private func setMinimized(_ minimized: Bool, _ window: AXUIElement, number: Int, application: AXUIElement) -> StepResult {
-        let label = "a sweep's \(minimized ? "minimize" : "un-minimize") of window \(number)"
-        setQuery.clearTimedOut()
-        // Whether it's main in the same round trip: the user may have clicked it since the plan was made (#55).
-        let state = setQuery.copyMultiple(window, [kAXMinimizedAttribute, "AXFullScreen", kAXMainAttribute])
-        if state == nil, !setQuery.timedOut {
-            // Closed: the next change tries again.
-            return .failed
+    /// Looks at the set in flight: once Safari answers and the window reads as asked, the step is done; otherwise it
+    /// looks again, sends an un-minimize again, or gives up (MinimizeRules.confirm).
+    private func confirmPending(_ run: Run) {
+        var run = run
+        guard var pending = run.pending else { return }
+        let look = lookAt(pending.element)
+        let now = Date()
+        let superseded = !isLatest(run.generation)
+        let decision: MinimizeRules.ConfirmDecision
+        if case .gone = look {
+            decision = .giveUp
+        } else {
+            decision = MinimizeRules.confirm(minimizing: pending.minimizing, look: look.answer, sinceSet: now.timeIntervalSince(pending.sentAt),
+                                             resends: pending.resends, superseded: superseded)
         }
-        var lateMinimize = false
-        MinimizeProbe.shared.note({
-            guard let state, state.count == 3 else { return "\(label)'s look: Safari didn't answer within \(Int(Self.setTimeout * 1000)) ms" }
-            func yes(_ value: CFTypeRef?) -> String { (value as? Bool).map { $0 ? "yes" : "no" } ?? "?" }
-            return "\(label)'s look: minimized \(yes(state[0])), full screen \(yes(state[1])), main \(yes(state[2]))"
-        }())
-        if let state, state.count == 3 {
-            let isMinimized = state[0] as? Bool ?? false
-            if minimized {
-                // One brought back a moment ago that still reads minimized is on its way out: minimized all the same.
-                switch MinimizeRules.minimizeLook(number, minimizedNow: isMinimized, fullScreen: state[1] as? Bool, main: state[2] as? Bool,
-                                                  inFlight: inFlight, now: Date()) {
-                case .send: break
-                case .already: return .already
-                case .spared: return .spared
-                }
+        setInProgress = look.answer == nil && decision == .lookAgain
+        let what = pending.minimizing ? "minimize" : "bring-back"
+        switch decision {
+        case .lookAgain:
+            run.pending = pending
+            reader.queue.asyncAfter(deadline: .now() + StepTiming.lookInterval) { [self, run] in self.run(run) }
+            return
+        case .resend:
+            pending.resends += 1
+            log.notice("window \(pending.number)'s bring-back wasn't confirmed within \(Int(StepTiming.confirmCap * 1000)) ms: sending it again (\(pending.resends) of \(StepTiming.unminimizeResends))")
+            _ = send(false, to: pending.element, number: pending.number, application: run.application)
+            pending.sentAt = Date()
+            inFlight[pending.number] = WindowInFlight(minimized: false, at: pending.sentAt)
+            run.pending = pending
+            run.outcome.unanswered += 1
+            reader.queue.asyncAfter(deadline: .now() + StepTiming.lookInterval) { [self, run] in self.run(run) }
+            return
+        case .confirmed:
+            MinimizeProbe.shared.note("window \(pending.number)'s \(what) confirmed \(Int(now.timeIntervalSince(pending.sentAt) * 1000)) ms after its set\(pending.resends > 0 ? " (sent \(pending.resends + 1) times)" : "")")
+            inFlight[pending.number] = nil
+            if pending.minimizing {
+                lookAgainBudget.reset(pending.number)
             } else {
-                switch MinimizeRules.restoreLook(number, minimizedNow: isMinimized, inFlight: inFlight, now: Date()) {
-                case .send: break
-                case .sendKeepingListed: lateMinimize = true
-                case .alreadyBack: return .already
+                // Back: off the list, and its landing counts as Side Tabs' for a moment (#55).
+                settledOff(pending.number)
+                noteLanding(pending.number, profile: nil, until: now.addingTimeInterval(StepTiming.landingGrace))
+                // Safari makes the window that lands main: raise the sweep's front window again over it, at once.
+                if let front = run.keepOnTop, let element = run.elements[front],
+                   MinimizeRules.raisesAfterLanding(front: front, landed: pending.number, landedIsMain: look.answer?.main ?? false,
+                                                    restored: run.restoredNumbers, freshFront: run.freshFront(frontSince(run.frontSerialAtRequest))) {
+                    raise(element)
+                    run.outcome.raisedFrontAgain = true
                 }
             }
+        case .giveUp:
+            if case .gone = look {
+                inFlight[pending.number] = nil
+                if !pending.minimizing {
+                    noteLanding(pending.number, profile: nil, until: now)
+                }
+            } else if pending.minimizing, look.answer != nil, !superseded {
+                // Safari answered for the whole cap that it's open: it didn't minimize it. Off the list, as Safari says;
+                // the next change minimizes it again.
+                log.notice("window \(pending.number) still reads open \(Int(StepTiming.confirmCap * 1000)) ms after its minimize: Safari didn't carry it out; the next change tries again")
+                inFlight[pending.number] = nil
+                settledOff(pending.number)
+                run.setMinimized(pending.number, false)
+                run.outcome.notMinimized += 1
+            } else if pending.minimizing {
+                // It stays on the list and in flight: it may land late (#53), and is looked at again then.
+                if !superseded {
+                    log.notice("window \(pending.number)'s minimize wasn't confirmed within \(Int(StepTiming.confirmCap * 1000)) ms: it stays on the list in case it lands late")
+                }
+                run.outcome.unanswered += 1
+                scheduleLookAgain(pending.number)
+            } else {
+                // Left on the list for the next change, and no longer in flight: a later sweep reads it as Safari says.
+                if !superseded {
+                    log.notice("window \(pending.number)'s bring-back wasn't confirmed after \(pending.resends + 1) sets: it stays on the list for the next change")
+                    run.outcome.notRestored += 1
+                }
+                inFlight[pending.number] = nil
+                awaitingOpen[pending.number] = pending.element
+                noteLanding(pending.number, profile: nil, until: now.addingTimeInterval(StepTiming.landingGrace))
+            }
         }
+        setInProgress = false
+        run.pending = nil
+        run.lastSettledAt = now
+        reader.queue.async { [self, run] in self.run(run) }
+    }
+
+    /// What a look at a window found.
+    private enum Look {
+        case answer(MinimizeRules.WindowLook)
+        case noAnswer
+        /// It closed, or isn't a window any more.
+        case gone
+
+        var answer: MinimizeRules.WindowLook? {
+            if case .answer(let look) = self { return look }
+            return nil
+        }
+    }
+
+    /// Whether the window is minimized, full screen and main, in one round trip, with `setTimeout`: while Safari plays
+    /// an animation it answers nothing, and the queue mustn't wait for it.
+    private func lookAt(_ window: AXUIElement) -> Look {
         setQuery.clearTimedOut()
+        guard let state = setQuery.copyMultiple(window, [kAXMinimizedAttribute, "AXFullScreen", kAXMainAttribute]), state.count == 3 else {
+            return setQuery.timedOut ? .noAnswer : .gone
+        }
+        return .answer(MinimizeRules.WindowLook(minimized: state[0] as? Bool ?? false, fullScreen: state[1] as? Bool ?? false,
+                                                main: state[2] as? Bool ?? false))
+    }
+
+    /// Sends one set of AXMinimized, with `setTimeout`. A timeout counts as sent: Safari carries it out once its
+    /// animation before is over, and the step confirms it with looks. Says whether it went out.
+    private func send(_ minimized: Bool, to window: AXUIElement, number: Int, application: AXUIElement) -> Bool {
+        setInProgress = true
+        setQuery.clearTimedOut()
+        let label = "a sweep's \(minimized ? "minimize" : "bring-back") of window \(number)"
         let error = MinimizeProbe.shared.around(label, application: application, number: number) {
             setQuery.set(window, kAXMinimizedAttribute, minimized ? kCFBooleanTrue : kCFBooleanFalse)
         }
-        switch error {
-        case .success: return .sent(answered: true, lateMinimize: lateMinimize)
-        case .cannotComplete: return .sent(answered: false, lateMinimize: lateMinimize)
-        default: return .failed
+        guard error == .success || error == .cannotComplete else {
+            setInProgress = false
+            return false
         }
+        return true
+    }
+
+    /// Raises a window within Safari, which isn't brought forward: the user may be elsewhere (in Side Tabs' Settings,
+    /// turning the setting off).
+    private func raise(_ window: AXUIElement) {
+        setQuery.clearTimedOut()
+        setQuery.perform(window, kAXRaiseAction)
+        setQuery.set(window, kAXMainAttribute, kCFBooleanTrue)
+    }
+
+    private func noteStep(_ what: String, _ number: Int, look: Look, decision: MinimizeRules.StepDecision) {
+        MinimizeProbe.shared.note({
+            let seen: String
+            switch look {
+            case .answer(let state): seen = "minimized \(state.minimized ? "yes" : "no"), full screen \(state.fullScreen ? "yes" : "no"), main \(state.main ? "yes" : "no")"
+            case .noAnswer: seen = "no answer within \(Int(Self.setTimeout * 1000)) ms"
+            case .gone: seen = "gone"
+            }
+            return "window \(number)'s \(what) step: \(seen); \(String(describing: decision))"
+        }())
     }
 }
