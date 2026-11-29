@@ -75,7 +75,17 @@ nonisolated final class ProfileReader: @unchecked Sendable {
     /// Safari → Manage Profiles…, once found.
     private var manageProfilesItem: AXUIElement?
     /// Each window's profile, by window number. A window's profile never changes.
-    private var toolbars: [Int: ToolbarProfile] = [:]
+    private var toolbars: [Int: ToolbarProfile] = [:] {
+        didSet { mirror.withLock { $0.toolbars = toolbars } }
+    }
+    /// `toolbars`, for the main thread (#51): a window already read resolves there at once, rather than behind
+    /// whatever is on `queue`, such as a sweep's minimizes. While a forget is on its way (`forgetComing`), it says
+    /// nothing, so a toolbar from before a change of name or symbol isn't taken for kept.
+    private struct Mirror {
+        var toolbars: [Int: ToolbarProfile] = [:]
+        var forgetsComing = 0
+    }
+    private let mirror = OSAllocatedUnfairLock(initialState: Mirror())
     /// When each window was first seen, so a toolbar read right after it opened, before Safari has
     /// added the profile button (it takes up to 50 ms), isn't kept as "no profile".
     private var firstSeen: [Int: Date] = [:]
@@ -131,6 +141,18 @@ nonisolated final class ProfileReader: @unchecked Sendable {
         var id: CGWindowID = 0
         guard profileReaderWindowNumber(window, &id) == .success, id != 0 else { return nil }
         return Int(id)
+    }
+
+    /// The profile kept for window `number`, if its toolbar has been read for good (#51). Any thread: from the mirror
+    /// of what `queue` keeps.
+    func knownToolbar(_ number: Int) -> ToolbarProfile? {
+        mirror.withLock { $0.forgetsComing > 0 ? nil : $0.toolbars[number] }
+    }
+
+    /// A `carryOutForgetToolbars()` has been queued: until it runs, the mirror says nothing (#51 review). Any thread; call it
+    /// right before queueing the forget (SafariProfiles.forgetToolbars does both).
+    func forgetComing() {
+        mirror.withLock { $0.forgetsComing += 1 }
     }
 
     /// A window's profile, from its toolbar, read once per window. Call on `queue`.
@@ -213,8 +235,12 @@ nonisolated final class ProfileReader: @unchecked Sendable {
 
     /// Forgets each window's profile, which changes when a profile is renamed or given another symbol
     /// in Settings. Call on `queue`.
-    func forgetToolbars() {
+    ///
+    /// Named apart from `SafariProfiles.forgetToolbars()`, which is the only caller: a forget queued on its own would
+    /// leave the mirror and the reads asked for after it unaware (#51 review).
+    func carryOutForgetToolbars() {
         toolbars = [:]
+        mirror.withLock { $0.forgetsComing = max(0, $0.forgetsComing - 1) }
     }
 
     /// Forgets everything that belongs to one Safari launch. Call on `queue`.

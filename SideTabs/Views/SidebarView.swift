@@ -222,8 +222,9 @@ private struct SidebarSections: View {
             }
             UnseenWindowTabsSection(isPrivate: profile == nil)
         case .placeholder(let profile):
-            // A switch's profile whose window isn't known yet (#44): its lists, and no other window's tabs. None for
-            // a profile whose copy isn't known yet (#72).
+            // A switch's profile whose window isn't known yet (#44), or the docked window before its copy has reported
+            // it (#57): its lists, and no other window's tabs. None for a profile whose copy isn't known yet (#72), a
+            // private window, or a profile with no live copy.
             if let profile {
                 ProfileLists(profile: profile)
             }

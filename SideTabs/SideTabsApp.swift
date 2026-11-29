@@ -99,6 +99,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         holdWatcher.onChange = { [store, weak self] in
             store.holdsMayHaveChanged()
             self?.dock?.holdsMayHaveChanged()
+            self?.safariProfiles.holdsMayHaveChanged()
         }
         holdWatcher.start()
         store.holdsMayHaveChanged()
@@ -164,6 +165,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         dock.start()
         // Notices clicks on Safari's Dock icon while the minimize setting needs it (#42).
         safariProfiles.dockIconWatcher = SafariDockIconWatcher()
+        safariProfiles.currentHolds = { [holdWatcher] in holdWatcher.holds }
         safariProfiles.start()
         store.requestSnapshot()
         tabCleanup.start()
@@ -225,6 +227,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         store.save()
         safariProfiles.saveIfNeeded()
+        // A quit right after launch would otherwise leave state.json.bak's temporary file half written (#59).
+        SavedFile.waitForBackups()
     }
 
     /// Side Tabs only becomes the active app to show its own windows, or when the sidebar

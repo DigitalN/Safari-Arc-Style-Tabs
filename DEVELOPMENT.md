@@ -53,8 +53,9 @@ brings it out and puts it away, which pointer movements it needs to look at, and
 again (only while it's out, right after it comes out, and as the pointer nears the edge); which tabs cleanup closes, the clocks it keeps, its list of closed tabs
 and where they reopen; with *Minimize other profiles' windows* on, which windows a change of profile
 minimizes and brings back, which window a switch brings forward, the list of windows Side Tabs minimized
-and how it's matched after a restart, and when a click on Safari's Dock icon opens a window and which presses
-the Dock is asked about at all; what the
+and how it's matched after a restart, windows still on their way into or out of the Dock, when a sweep gives way to
+a window the user clicked, when a click on Safari's Dock icon opens a window and which presses the Dock is asked about
+at all, and what the window Safari opened on that click must look like right before it's closed; what the
 sidebar shows while a switch's window comes back from the Dock, and when Safari's report ends it, or another window
 coming to the front does, and what clicks act on meanwhile; the user's order of the profile buttons
 and how it follows Safari's profiles as they're added, deleted and renamed; swiping between profiles (which way a gesture goes, the
@@ -65,7 +66,9 @@ what a command that doesn't reach the extension puts back, and when the extensio
 copy's and the app registers its own), a check that no log line carries a window or tab title or a page's
 URL, that commands only go to the extension one way, and a compile check of the app's sources. The store checks also
 cover the speakers of pinned rows, favorites' tiles and collapsed folders and what a click on each mutes, and which of
-Safari's launches close Pinned's folders, by the launch date Side Tabs last saw. It doesn't touch the
+Safari's launches close Pinned's folders, by the launch date Side Tabs last saw. And what's kept of a state.json,
+profiles.json or minimized-windows.json that a build can't read whole, against made-up files: what each loses, the
+older keys it falls back to, and the copy set aside before it's saved over (#59). It doesn't touch the
 installed app, Safari, or your saved bookmarks and names. Anything that needs the real
 Safari (clicks, windows, timing) still has to be tried by hand.
 
@@ -259,12 +262,19 @@ separate window that the app keeps attached to Safari's window:
     puts it elsewhere: `profile 2 (bar 0)`. Never by name.
     When the docked window is one its profile's extension copy can't see (Safari keeps windows that were
     open when the extension reloaded from it), `UnseenWindowTabs` lists its tabs from its tab bar instead.
+    Until then, while that copy hasn't listed the window, the sidebar shows the profile's lists and a placeholder for
+    Tabs, never another profile's window, and New Tab, pinning and opening a bookmark wait for the window (#57).
     What it learns (names, symbols, Safari's order, each profile's extension copy) and the user's order
     are kept in `profiles.json`, beside `state.json`.
   - With *Minimize other profiles' windows* on, `MinimizeOtherProfiles` keeps the current profile and
     decides when to sweep, `WindowMinimizer` minimizes the other profiles' windows and brings the
     current one's back, on `ProfileReader`'s queue one window at a time, and `MinimizeRules` holds the
-    rules. The windows Side Tabs minimized are listed in `minimized-windows.json`, beside
+    rules. Safari plays one minimize or un-minimize at a time and answers nothing meanwhile, so a sweep sends
+    one set, confirms it with short looks (every 100 ms, via `asyncAfter`, so the queue is free between them), then
+    sends the next (`StepTiming`); an un-minimize that isn't confirmed is sent again. Until it's confirmed, a window
+    counts as it will be (the in-flight list), and background reads wait. For a live test, `defaults write
+    com.digitaln.sidetabs MinimizeProbe -bool YES` and a restart log, in the `probe` category, whether Safari
+    answered while each set's animation played (`MinimizeProbe`); `defaults delete` it afterwards. The windows Side Tabs minimized are listed in `minimized-windows.json`, beside
     `profiles.json`; a minimized window that isn't on it is the user's. Quitting Side Tabs brings
     nothing back: turning the setting off does.
   - While a switch's window comes back from the Dock, the sidebar doesn't wait for Safari
@@ -297,12 +307,27 @@ The list holds titles and URLs, so it stays out of the log. Pinned's folders are
 key; the flat `pinned` key is still written, with every pinned item in display order, so a version
 without folders can still read the file, and a file without `pinnedTree` loads from it.
 
+state.json, profiles.json and minimized-windows.json are read key by key and entry by entry (`SavedFile`, #59), so
+something a build can't read, like a node of a kind it doesn't know, costs only itself. A folder with a field it
+can't read keeps its place and its items. What the newer key loses its older twin gives back: a pinned item missing
+from `pinnedTree` that the flat `pinned` list has goes back at the end of its list, out of the folder it was in, unless
+it's already in some profile's Favorites or Pinned. The default profile's favorites take from `bookmarks` the same way,
+but only when their own list lost something. So a hand edit to Pinned has to change both `pinnedTree` and `pinned`:
+an item left in the flat list comes back. Every save writes every key, empty (or null) rather than left out. A file that's there but can't be read,
+or was read with anything left out, is copied aside before the first save over it, as
+`state unreadable <yyyy-MM-dd at HH.mm.ss>.json` (likewise `profiles unreadable …` and `minimized-windows unreadable …`),
+beside it. Side Tabs never reads those copies: they're there to put back by hand. If the copy fails, that file isn't
+saved again until Side Tabs restarts. A state.json read with nothing left out is also copied to `state.json.bak` at
+launch, over the last one. The log's `saved` category says, for each file, the keys read and how many entries each had,
+and anything left out, by key name: never what's in them. Nothing shows in the app.
+
 To try cleanup without waiting 12 hours, leave Safari open (tab ids are only good until it
 restarts), quit Side Tabs, move times in `cleanup.lastViewed` back by a day or more (they're
 seconds since 2001), and start Side Tabs again within five minutes, or set `cleanup.savedAt` to
 the present too: after longer away, Side Tabs starts every clock over, because tabs may have been
 looked at meanwhile. The next run, within five minutes or a few seconds after Safari comes
-forward, closes those tabs.
+forward, closes those tabs. A typo in `cleanup` costs only cleanup's clocks or the entry it's in, and the file is
+copied aside first, as above.
 
 To watch live logs from the app and the extension, run the command below. In zsh, plain
 `log` is a shell built-in, so use the full path:

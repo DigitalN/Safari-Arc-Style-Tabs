@@ -20,6 +20,26 @@ struct PinnedFolder: Codable, Equatable, Identifiable {
     }
 }
 
+extension PinnedFolder {
+    /// Read field by field (#59), so a folder never loses what's inside it to one field or child this build can't
+    /// read: a missing or unreadable id is a new one, a name is "", `open` is closed, and each child is read on its
+    /// own. Each is noted in the read's report. Only when none of its id, name and children can be read is it not a
+    /// folder at all (`{"folder": {}}`, or a shape under that key this build doesn't know), and it throws, so a lenient
+    /// list leaves it out as a node it can't read.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        guard (try? container.decode(UUID.self, forKey: .id)) != nil || (try? container.decode(String.self, forKey: .name)) != nil
+                || (try? container.nestedUnkeyedContainer(forKey: .children)) != nil else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "not a folder this build can read"))
+        }
+        let report = decoder.savedFileReport
+        id = container.lenient(UUID.self, forKey: .id, report: report, expected: true) ?? UUID()
+        name = container.lenient(String.self, forKey: .name, report: report, expected: true) ?? ""
+        isOpen = container.lenient(Bool.self, forKey: .isOpen, report: report, expected: true) ?? false
+        children = container.lenient(LenientList<PinnedNode>.self, forKey: .children, report: report, expected: true)?.elements ?? []
+    }
+}
+
 /// An entry in a Pinned list: a pinned item or a folder.
 enum PinnedNode: Equatable, Identifiable {
     case bookmark(Bookmark)
@@ -39,6 +59,7 @@ extension PinnedNode: Codable {
         case bookmark, folder
     }
 
+    /// A node of a kind this build doesn't know (neither key) throws, and a lenient list leaves it out (#59).
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         if let folder = try container.decodeIfPresent(PinnedFolder.self, forKey: .folder) {

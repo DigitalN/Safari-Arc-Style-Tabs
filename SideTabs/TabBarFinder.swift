@@ -99,6 +99,41 @@ nonisolated enum TabBarFinder {
         return bySubrole
     }
 
+    // MARK: - The address field
+
+    /// Safari's address field, `WEB_BROWSER_ADDRESS_AND_SEARCH_FIELD`, which isn't translated.
+    static let addressFieldIdentifier = "WEB_BROWSER_ADDRESS_AND_SEARCH_FIELD"
+    /// Safari 26 puts it five levels down in the compact layout: window → toolbar → group → tab bar → the selected
+    /// tab's button → field.
+    static let addressFieldDepth = 6
+
+    /// The window's address field, for the Dock icon's blank window (#56), or nil if it isn't found. Looks level by
+    /// level through the same containers as the tab bar search, the tab bar, and the selected tab's button (where the
+    /// compact layout keeps the field), never the page or the other tabs' buttons.
+    static func addressField<Node: TabBarNode>(in window: Node) -> Node? {
+        var level = [window]
+        for _ in 0..<addressFieldDepth {
+            var next: [Node] = []
+            for container in level {
+                for child in container.children() {
+                    if child.identifier == addressFieldIdentifier {
+                        return child
+                    }
+                    if let role = child.role, containerRoles.contains(role) {
+                        next.append(child)
+                    } else if isTabBar(identifier: child.identifier, subrole: child.subrole) {
+                        next.append(child)
+                    } else if child.role == "AXRadioButton", child.value == 1 {
+                        next.append(child)
+                    }
+                }
+            }
+            level = next
+            if level.isEmpty { break }
+        }
+        return nil
+    }
+
     // MARK: - Choosing the button
 
     /// The tab bar's tab buttons with their titles, where they are, and which is selected. Safari

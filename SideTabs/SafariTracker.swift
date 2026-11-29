@@ -52,14 +52,22 @@ final class SafariTracker {
             case let (old?, new?) where CFEqual(old, new): break
             case (nil, nil): break
             default:
-                // `reading` is still the old window's here: it's replaced after `window`.
+                // `reading` is still the old window's here: it's replaced after `window`, and `onWindowChange` is
+                // called then, so what it reads (the new window's number, say) is the new window's (#55).
                 previousReading = reading
-                onWindowChange?()
+                windowChangePending = true
             }
         }
     }
-    /// What was last read from `window`: its frame, title and so on.
-    private(set) var reading = WindowReading()
+    /// What was last read from `window`: its frame, title and so on. Always set right after `window`.
+    private(set) var reading = WindowReading() {
+        didSet {
+            guard windowChangePending else { return }
+            windowChangePending = false
+            onWindowChange?()
+        }
+    }
+    private var windowChangePending = false
     /// What was last read from the window docked to before `window`, kept when the docked window changes:
     /// where the current profile's last window was when it closed (#42).
     private(set) var previousReading = WindowReading()

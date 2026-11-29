@@ -86,11 +86,22 @@ final class TabStore {
         // Any change to which tab is active (a snapshot, a report of a switch, a click) starts or
         // stops a tab's cleanup clock.
         didSet {
+            if snapshots.count != firstSnapshotAt.count || snapshots.keys.contains(where: { firstSnapshotAt[$0] == nil }) {
+                let now = clock()
+                var times = firstSnapshotAt.filter { snapshots[$0.key] != nil }
+                for instance in snapshots.keys where times[instance] == nil {
+                    times[instance] = now
+                }
+                firstSnapshotAt = times
+            }
             refreshShown()
             cleanup.snapshotsChanged(from: oldValue, to: snapshots)
             settleSwitchPreview()
         }
     }
+    /// When each copy's first snapshot came, by instance (#57): the docked window counts as one its copy can't see
+    /// only a while after its copy has listed what it can.
+    @ObservationIgnored private var firstSnapshotAt: [String: Date] = [:]
     /// The number of the newest snapshot (or changes) applied for each copy, which reports and heartbeats are
     /// compared with.
     @ObservationIgnored private var appliedSeq: [String: Int] = [:]
@@ -147,6 +158,22 @@ final class TabStore {
     var dockedWindowProfile: String? {
         didSet {
             if dockedWindowProfile != oldValue { refreshShown() }
+        }
+    }
+    /// The docked window's profile is known, but not its copy (#57): a new or renamed profile, or one where Side Tabs
+    /// was never on. The copies known to be other profiles' (`ProfileKey.rawValue`s), whose windows can't be the
+    /// docked one. Nil otherwise.
+    var copiesOfOtherProfiles: Set<String>? {
+        didSet {
+            if copiesOfOtherProfiles != oldValue { refreshShown() }
+        }
+    }
+    /// With `copiesOfOtherProfiles`: every other profile's copy is known, so a live copy that isn't one of theirs can
+    /// only be the docked profile's. Otherwise it may be another profile's not learned yet, and only a window that
+    /// fits the docked one's title is taken from it.
+    var everyOtherProfilesCopyKnown = false {
+        didSet {
+            if everyOtherProfilesCopyKnown != oldValue { refreshShown() }
         }
     }
     /// The docked window is a private window: in a Safari with profiles, the one kind of window without a
@@ -808,6 +835,9 @@ final class TabStore {
 
     /// Another window is docked, or none (SafariProfiles): its copy may be asked about it afresh.
     func dockedWindowChanged() {
+        if heldForPlaceholder {
+            dropHeldCommands(because: "another window came to the front")
+        }
         dockedAsks.removeAll()
         dockedUnknownSince = nil
         scheduleDockedWindowCheck(restart: true)
@@ -969,6 +999,23 @@ final class TabStore {
     /// `Snapshot.profile` has it, or nil for the default profile.
     func hasLiveCopy(profile: String?) -> Bool {
         liveInstances.contains { copies[$0]?.profile == profile }
+    }
+
+    /// The live copies' profiles, by instance, including a copy that hasn't sent a snapshot yet: one that has just
+    /// replaced another is on, though the old copy's snapshot went at its first message (#57). Changes along with
+    /// `liveInstances`.
+    var liveCopyProfiles: [String: ProfileKey] {
+        Dictionary(uniqueKeysWithValues: liveInstances.compactMap { instance in
+            copies[instance].map { (instance, ProfileKey(snapshotProfile: $0.profile)) }
+        })
+    }
+
+    /// When the live copy of `profile` sent its first snapshot: the newest such copy's, if several. Nil while it
+    /// has sent none, or none is live (#57).
+    func firstSnapshot(of profile: ProfileKey) -> Date? {
+        liveInstances.filter { instance in
+            snapshots[instance] != nil && copies[instance].map { ProfileKey(snapshotProfile: $0.profile) == profile } == true
+        }.compactMap { firstSnapshotAt[$0] }.max()
     }
 
     /// Whether a copy for `profile` (as `hasLiveCopy(profile:)` takes it) went quiet while Safari was in the background,
@@ -1478,6 +1525,7 @@ final class TabStore {
         if lacks != lacksWebsiteAccess {
             lacksWebsiteAccess = lacks
         }
+        settleHeldForPlaceholder()
     }
 
     /// The Safari window the sidebar shows: the one most recently focused, cross-checked
@@ -1488,6 +1536,10 @@ final class TabStore {
     private func computeCurrentWindow() -> WindowSelection? {
         // Another profile's window is never shown for one its own copy can't see (#41).
         if unseenDockedWindow != nil { return nil }
+        if let own = dockedWindowCopies {
+            return Self.dockedWindow(among: own.copies, isPrivate: dockedWindowIsPrivate, title: dockedWindowTitle,
+                                     likeWindows: dockedLikeWindowCount, countable: own.countable) { self.dockedWindows(title: $0) }
+        }
         let ordered = liveSnapshots.values.sorted { $0.focusChangedAt > $1.focusChangedAt }
         var best: WindowSelection?
         // Not simply the newest focus change: a copy that lost focus reports that too (#36).
@@ -1512,6 +1564,47 @@ final class TabStore {
             }
         }
         return best
+    }
+
+    /// The live copies the docked window can be listed by, once its profile is known (#57): its profile's copy (the
+    /// default profile's for a private window), or while that copy isn't known, the copies not known to be other
+    /// profiles'. `countable`: they're one profile's copy, so the windows they list can be counted against Safari's.
+    /// Nil while the docked window's profile isn't known: then the copies' focus reports decide (`ranked`).
+    private var dockedWindowCopies: (copies: [Snapshot], countable: Bool)? {
+        let live = liveSnapshots.values.sorted { $0.focusChangedAt > $1.focusChangedAt }
+        if let profile = dockedWindowIsPrivate ? "default" : dockedWindowProfile {
+            return (live.filter { Self.isCopy($0, of: profile) }, true)
+        }
+        if let others = copiesOfOtherProfiles {
+            let candidates = live.filter { !others.contains($0.profile ?? "default") }
+            return (candidates, everyOtherProfilesCopyKnown && candidates.count == 1)
+        }
+        return nil
+    }
+
+    /// The docked window among `copies`' windows (private ones for a private window), never another copy's (#57):
+    /// 1. the one whose page fits `title`, the docked window's;
+    /// 2. else the newest focus change's focused or last focused window, but only while the copies list as many
+    ///    windows as Safari has like the docked one (`likeWindows`), so a copy that can see another of the profile's
+    ///    windows but not this one doesn't show that one. Not while that count isn't known;
+    /// 3. else none: the sidebar shows the profile's lists with a placeholder for Tabs.
+    static func dockedWindow(among copies: [Snapshot], isPrivate: Bool, title: String?, likeWindows: Int?, countable: Bool,
+                             fitting: (String) -> [WindowSelection]) -> WindowSelection? {
+        let windows = copies.flatMap { snapshot in
+            snapshot.windows.filter { $0.incognito == isPrivate }.map { WindowSelection(instance: snapshot.instance, window: $0) }
+        }
+        if let title, !title.isEmpty {
+            let matches = fitting(title).filter { windows.contains($0) }
+            if matches.count == 1 { return matches[0] }
+        }
+        guard countable, !windows.isEmpty, let likeWindows, windows.count >= max(likeWindows, 1) else { return nil }
+        for snapshot in copies {
+            let focused = (snapshot.focusedWindowId ?? -1) >= 0 ? snapshot.focusedWindowId : snapshot.lastFocusedWindowId
+            if let focused, let window = windows.first(where: { $0.instance == snapshot.instance && $0.window.id == focused }) {
+                return window
+            }
+        }
+        return windows.first
     }
 
     /// The docked window, when the extension copy it belongs to can't see it (#41).
@@ -2026,7 +2119,8 @@ final class TabStore {
 
     /// Opens a new tab in the window the sidebar shows (#48). `ifFailed` runs if the command can't reach the extension.
     func newTab(url: String? = nil, ifFailed: (() -> Void)? = nil) {
-        if heldForSwitch("a new tab", { [weak self] in self?.newTab(url: url, ifFailed: ifFailed) }) { return }
+        // Only Tabs' + counts as the same click again: a link dropped on the sidebar opens a page of its own.
+        if heldForSwitch(url == nil ? Self.newTabCommand : "a new tab for a link", { [weak self] in self?.newTab(url: url, ifFailed: ifFailed) }) { return }
         guard let selection = shownWindow else {
             openInSafari(url ?? "")
             return
@@ -2132,6 +2226,12 @@ final class TabStore {
     }
 
     private func openInSafari(_ url: String) {
+        openSafari(url)
+    }
+
+    /// Asks macOS to open `url` (or just Safari, for "") in Safari. Only the checks in Tests/ pass anything else, so
+    /// they never reach Safari.
+    @ObservationIgnored var openSafari: (String) -> Void = { url in
         guard let safari = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Safari") else { return }
         let urls = URL(string: url).map { [$0] } ?? []
         NSWorkspace.shared.open(urls, withApplicationAt: safari, configuration: NSWorkspace.OpenConfiguration())
@@ -2151,7 +2251,23 @@ final class TabStore {
     /// shows. Nil while that's a private window, and while no window is shown.
     var currentWindowProfile: ProfileKey? {
         // A window its copy can't see shows its own profile's lists too (#41).
-        currentWindow.flatMap { profile(of: $0.window, instance: $0.instance) } ?? unseenDockedWindow?.profile
+        currentWindow.flatMap { profile(of: $0.window, instance: $0.instance) } ?? unseenDockedWindow?.profile ?? dockedPlaceholder?.profile
+    }
+
+    /// What the sidebar shows for the docked window while its profile is known but no window of its copy can be
+    /// shown for it yet, and it isn't one its copy can't see (#57): the profile's lists with a placeholder for Tabs,
+    /// never another profile's tabs. Without lists for a private window, for a profile whose copy isn't known, and
+    /// for one with no live copy (until the turn-on row shows, if Side Tabs is off there). Nil otherwise.
+    private var dockedPlaceholder: DockedPlaceholder? {
+        guard currentWindow == nil, unseenDockedWindow == nil else { return nil }
+        if dockedWindowIsPrivate || copiesOfOtherProfiles != nil { return DockedPlaceholder(profile: nil) }
+        guard let profile = dockedWindowProfile else { return nil }
+        return DockedPlaceholder(profile: hasLiveCopy(profile: profile == "default" ? nil : profile) ? ProfileKey(rawValue: profile) : nil)
+    }
+
+    private struct DockedPlaceholder {
+        /// The profile whose lists show; nil for none.
+        let profile: ProfileKey?
     }
 
     /// The Favorites the sidebar shows: those of the current window's profile (#38), or of the profile a
@@ -2240,7 +2356,10 @@ final class TabStore {
         if let window = currentWindow {
             return .window(window)
         }
-        return unseenDockedWindow.map { .unseen(profile: $0.profile) }
+        if let unseen = unseenDockedWindow {
+            return .unseen(profile: unseen.profile)
+        }
+        return dockedPlaceholder.map { .placeholder($0.profile) }
     }
 
     /// What the sections have on screen: while the old contents fade out, those; then `shownContent`. Kept (see
@@ -2261,7 +2380,8 @@ final class TabStore {
         if let window = currentWindow {
             return .window(instance: window.instance, windowId: window.window.id)
         }
-        return unseenDockedWindow != nil ? .unseen : nil
+        if unseenDockedWindow != nil { return .unseen }
+        return dockedPlaceholder != nil ? .placeholder : nil
     }
 
     /// A switch's window is coming back from the Dock, and should land at `arrivesAt`: the sidebar fades over to
@@ -2392,7 +2512,10 @@ final class TabStore {
         switch own {
         case .turnOn(let id):
             guard id == preview.profileID else { return }
-        case .window, .unseen, .placeholder:
+        case .placeholder:
+            // Its own placeholder shows no window either (#57): the preview stays, and so do commands held for it.
+            return
+        case .window, .unseen:
             guard let profile = preview.profile, currentWindowProfile == profile else { return }
         }
         let onScreen = displayedContent
@@ -2431,25 +2554,82 @@ final class TabStore {
     /// a window its copy can't see, or the row to turn Side Tabs on), for the profile the preview shows. They run
     /// once Safari has reported that profile's window and the sidebar shows it; if the preview ends any other way,
     /// or a newer switch begins, they're dropped: they were meant for a page no longer shown.
+    ///
+    /// The same while the sidebar shows the docked window's placeholder without a switch (#57): its copy hasn't
+    /// reported it yet. They run once the window, or its tabs from the tab bar, show, and are dropped if another
+    /// window comes to the front (`heldForPlaceholder`).
     @ObservationIgnored private var heldCommands: [(what: String, run: () -> Void)] = []
+    /// The held commands wait for the docked window's placeholder to give way, not for a switch (#57).
+    @ObservationIgnored private var heldForPlaceholder = false
+    /// When the first command held for the placeholder was held: after `SwitchPreviewRules.lifetime` they're dropped,
+    /// as a switch's are when its preview ends, so clicks made long ago don't act on a window that shows much later.
+    @ObservationIgnored private var heldForPlaceholderSince: Date?
 
     /// While a switch's preview is up and shows no window to act on, holds `command` (the same call again) until
-    /// Safari reports the switch's window, and says it did; the caller then does nothing now.
+    /// Safari reports the switch's window, and says it did; the caller then does nothing now. Likewise while the
+    /// sidebar shows the docked window's placeholder (#57): `newTab`'s way out, opening Safari, would open a
+    /// window in another profile.
     private func heldForSwitch(_ what: String, _ command: @escaping () -> Void) -> Bool {
-        guard switchPreview != nil, shownWindow == nil else { return false }
+        let forPlaceholder: Bool
+        if switchPreview != nil {
+            guard shownWindow == nil else { return false }
+            forPlaceholder = false
+        } else if case .placeholder? = ownContent {
+            forPlaceholder = true
+        } else {
+            return false
+        }
+        if heldForPlaceholder != forPlaceholder {
+            dropHeldCommands(because: "they waited for something else")
+            heldForPlaceholder = forPlaceholder
+        }
+        if forPlaceholder {
+            dropStaleHeldForPlaceholder()
+            // Dropping them waits for nothing any more; this one waits for the placeholder (#57).
+            heldForPlaceholder = true
+            if heldForPlaceholderSince == nil {
+                heldForPlaceholderSince = clock()
+                DispatchQueue.main.asyncAfter(deadline: .now() + SwitchPreviewRules.lifetime + 0.05) { [weak self] in
+                    self?.dropStaleHeldForPlaceholder()
+                }
+            }
+            // Clicked again while nothing happened: one new tab, not one for each click.
+            if what == Self.newTabCommand {
+                heldCommands.removeAll { $0.what == Self.newTabCommand }
+            }
+        }
         heldCommands.append((what, command))
         if heldCommands.count > 8 {
             heldCommands.removeFirst(heldCommands.count - 8)
         }
-        log.notice("holding \(what, privacy: .public) until Safari reports the switch's window: the sidebar shows no window to act on yet")
+        if forPlaceholder {
+            log.notice("holding \(what, privacy: .public) until the docked window's copy reports it: the sidebar shows no window to act on yet")
+        } else {
+            log.notice("holding \(what, privacy: .public) until Safari reports the switch's window: the sidebar shows no window to act on yet")
+        }
         return true
+    }
+
+    private static let newTabCommand = "a new tab"
+
+    /// Drops the commands held for the placeholder once they've waited `SwitchPreviewRules.lifetime` (#57).
+    private func dropStaleHeldForPlaceholder() {
+        guard heldForPlaceholder, let since = heldForPlaceholderSince,
+              clock().timeIntervalSince(since) >= SwitchPreviewRules.lifetime else { return }
+        dropHeldCommands(because: "the docked window didn't show in time")
     }
 
     private func runHeldCommands() {
         guard !heldCommands.isEmpty else { return }
         let held = heldCommands
         heldCommands = []
-        log.notice("Safari reported the switch's window: running \(held.count) command(s) held for it")
+        heldForPlaceholderSince = nil
+        if heldForPlaceholder {
+            log.notice("the docked window shows: running \(held.count) command(s) held for it")
+        } else {
+            log.notice("Safari reported the switch's window: running \(held.count) command(s) held for it")
+        }
+        heldForPlaceholder = false
         for command in held {
             command.run()
         }
@@ -2457,8 +2637,26 @@ final class TabStore {
 
     private func dropHeldCommands(because reason: String) {
         guard !heldCommands.isEmpty else { return }
-        log.notice("dropping \(self.heldCommands.count) command(s) held for a switch: \(reason, privacy: .public)")
+        log.notice("dropping \(self.heldCommands.count) command(s) held for \(self.heldForPlaceholder ? "the docked window" : "a switch", privacy: .public): \(reason, privacy: .public)")
         heldCommands = []
+        heldForPlaceholder = false
+        heldForPlaceholderSince = nil
+    }
+
+    /// Commands held for the docked window's placeholder (#57) run once a window, or a window's tabs from its tab bar,
+    /// show in its place, and are dropped if the row to turn Side Tabs on does.
+    private func settleHeldForPlaceholder() {
+        guard heldForPlaceholder, !heldCommands.isEmpty, switchPreview == nil else { return }
+        dropStaleHeldForPlaceholder()
+        guard !heldCommands.isEmpty else { return }
+        switch ownContent {
+        case .window?, .unseen?:
+            runHeldCommands()
+        case .turnOn?:
+            dropHeldCommands(because: "Side Tabs counts as off in the docked window's profile")
+        case .placeholder?, nil:
+            break
+        }
     }
 
     /// The profile last named in the log by `logShownSpace`.
@@ -2950,13 +3148,15 @@ final class TabStore {
 
     // MARK: - Persistence
 
-    private struct SavedName: Codable {
+    /// Internal rather than private only so Tests/StoreChecks can check `SavedState` round-trips.
+    struct SavedName: Codable {
         let instance: String
         let tabId: Int
         let name: CustomName
     }
 
-    private struct SavedState: Codable {
+    /// How state.json is kept. Internal rather than private only so Tests/StoreChecks can check it round-trips.
+    struct SavedState: Codable {
         /// Cleanup's clocks and its list of closed tabs. Missing from files saved before it existed.
         var cleanup: TabCleanup.Saved?
         /// The default profile's favorites. Before there were profiles' lists this held every bookmark,
@@ -2979,6 +3179,102 @@ final class TabStore {
         /// (#25). Optional, so a file saved before there were any still loads.
         var bookmarkTabs: [BookmarkTabs.Saved]?
         var instances: [String]?
+
+        private enum CodingKeys: String, CodingKey {
+            case cleanup, bookmarks, favorites, pinned, pinnedTree, names, orphanNames, bookmarkTabs, instances
+        }
+
+        init(cleanup: TabCleanup.Saved?, bookmarks: [Bookmark], favorites: [String: [Bookmark]]?, pinned: [String: [Bookmark]]?,
+             pinnedTree: [String: [PinnedNode]]?, names: [SavedName], orphanNames: [String: String],
+             bookmarkTabs: [BookmarkTabs.Saved]?, instances: [String]?) {
+            self.cleanup = cleanup
+            self.bookmarks = bookmarks
+            self.favorites = favorites
+            self.pinned = pinned
+            self.pinnedTree = pinnedTree
+            self.names = names
+            self.orphanNames = orphanNames
+            self.bookmarkTabs = bookmarkTabs
+            self.instances = instances
+        }
+
+        /// Read key by key and entry by entry (#59), down to each node of the Pinned trees: what can't be read is
+        /// left out and noted in the read's report (`SavedFile`), never the whole file. A missing key loads as empty.
+        /// A newer key that can't be read falls back to its older twin, which every save still writes: `pinnedTree`
+        /// to the flat `pinned` (the items kept, the folders lost), and `favorites` to `bookmarks`, for the whole key,
+        /// one profile's list, or the items in one entry.
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            let report = decoder.savedFileReport
+            cleanup = container.lenient(TabCleanup.Saved.self, forKey: .cleanup, report: report)
+            let bookmarks = container.lenientList(Bookmark.self, forKey: .bookmarks, report: report) ?? []
+            self.bookmarks = bookmarks
+            let favoritesRead = container.lenient(LenientDictionary<LenientList<Bookmark>>.self, forKey: .favorites, report: report)
+            let pinned = container.lenient(LenientDictionary<LenientList<Bookmark>>.self, forKey: .pinned, report: report)?.values.mapValues(\.elements)
+            self.pinned = pinned
+            let treeRead = container.lenient(LenientDictionary<LenientList<PinnedNode>>.self, forKey: .pinnedTree, report: report)
+            var favoriteLists = favoritesRead?.values.mapValues(\.elements)
+            var trees = treeRead?.values.mapValues(\.elements)
+
+            // An item the newer key lost (in an entry or a node this build couldn't read) that its older twin still has
+            // goes back, at the end of its list: the items kept, only the folders they were in lost. Every save writes
+            // both keys in step, so in a file this build wrote nothing is ever missing from one and not the other. An
+            // item already somewhere else, in any profile's Favorites or Pinned, isn't added again. The default
+            // profile's favorites only take from `bookmarks` when their own list lost something, so a `bookmarks` that
+            // doesn't mirror them (a hand edit) isn't read again. A Pinned tree can lose an item deep in a folder, so
+            // the flat lists are always looked at.
+            var kept = Set((favoriteLists ?? [ProfileKey.defaultProfile.rawValue: bookmarks]).values.flatMap { $0.map(\.id) })
+            kept.formUnion(trees.map { $0.values.flatMap(\.allIds) } ?? (pinned ?? [:]).values.flatMap { $0.map(\.id) })
+            let defaultKey = ProfileKey.defaultProfile.rawValue
+            if let read = favoritesRead, read.unreadable.contains(defaultKey) || (read.values[defaultKey]?.dropped ?? 0) > 0 {
+                let lost = bookmarks.filter { kept.insert($0.id).inserted }
+                if !lost.isEmpty {
+                    favoriteLists?[defaultKey, default: []] += lost
+                }
+            }
+            if trees != nil {
+                // The default profile's first, then by key, so which profile gets an item listed twice doesn't change.
+                let rank = { (key: String) in key == defaultKey ? 0 : 1 }
+                for (profile, items) in (pinned ?? [:]).sorted(by: { (rank($0.key), $0.key) < (rank($1.key), $1.key) }) {
+                    let lost = items.filter { kept.insert($0.id).inserted }
+                    if !lost.isEmpty {
+                        trees?[profile, default: []] += lost.map(PinnedNode.bookmark)
+                    }
+                }
+            }
+            favorites = favoriteLists
+            pinnedTree = trees
+            names = container.lenientList(SavedName.self, forKey: .names, report: report) ?? []
+            orphanNames = container.lenient(LenientDictionary<String>.self, forKey: .orphanNames, report: report)?.values ?? [:]
+            bookmarkTabs = container.lenientList(BookmarkTabs.Saved.self, forKey: .bookmarkTabs, report: report)
+            instances = container.lenientList(String.self, forKey: .instances, report: report)
+
+            guard let report else { return }
+            report.noteCount("bookmarks", bookmarks.count)
+            report.noteCount("favorites", favorites?.values.map(\.count).reduce(0, +) ?? 0)
+            report.noteCount("pinned", pinned?.values.map(\.count).reduce(0, +) ?? 0)
+            report.noteCount("pinnedTree", pinnedTree?.values.map { $0.allIds.count }.reduce(0, +) ?? 0)
+            report.noteCount("names", names.count)
+            report.noteCount("orphanNames", orphanNames.count)
+            report.noteCount("bookmarkTabs", bookmarkTabs?.count ?? 0)
+            report.noteCount("instances", instances?.count ?? 0)
+            report.noteCount("cleanup.lastViewed", cleanup?.lastViewed.count ?? 0)
+            report.noteCount("cleanup.closedTabs", cleanup?.closedTabs.count ?? 0)
+        }
+
+        /// Every key, every time, empty rather than left out (#59), so a version that needs one still reads the file.
+        func encode(to encoder: Encoder) throws {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(cleanup ?? TabCleanup.Saved(lastViewed: [], closedTabs: [], savedAt: nil), forKey: .cleanup)
+            try container.encode(bookmarks, forKey: .bookmarks)
+            try container.encode(favorites ?? [:], forKey: .favorites)
+            try container.encode(pinned ?? [:], forKey: .pinned)
+            try container.encode(pinnedTree ?? [:], forKey: .pinnedTree)
+            try container.encode(names, forKey: .names)
+            try container.encode(orphanNames, forKey: .orphanNames)
+            try container.encode(bookmarkTabs ?? [], forKey: .bookmarkTabs)
+            try container.encode(instances ?? [], forKey: .instances)
+        }
     }
 
     // MARK: - Importing from Arc (#87)
@@ -3004,9 +3300,10 @@ final class TabStore {
         return base.appending(path: "Side Tabs", directoryHint: .isDirectory).appending(path: "state.json")
     }
 
+    /// Reads state.json leniently, and copies it to state.json.bak when nothing was dropped; a file that couldn't be
+    /// read whole is copied aside before the first save over it (`SavedFile`, #59).
     private func load() {
-        guard let data = try? Data(contentsOf: stateURL),
-              let state = try? JSONDecoder().decode(SavedState.self, from: data) else { return }
+        guard let state = SavedFile.load(SavedState.self, from: stateURL, rollingBackup: true).value else { return }
         cleanup.restore(state.cleanup)
         bookmarkLists = BookmarkLists(favorites: state.favorites, bookmarks: state.bookmarks, pinned: state.pinned ?? [:], pinnedTree: state.pinnedTree)
         orphanNames = state.orphanNames
@@ -3039,11 +3336,10 @@ final class TabStore {
             instances: bookmarkTabs.savedInstances
         )
         do {
-            let url = stateURL
-            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            try encoder.encode(state).write(to: url, options: .atomic)
+            // Through SavedFile, which first copies aside a file this launch couldn't read whole, the quit's save too.
+            try SavedFile.write(encoder.encode(state), to: stateURL)
         } catch {
             NSLog("Side Tabs: could not save state: \(error)")
         }

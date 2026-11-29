@@ -56,10 +56,13 @@ func highlighted(_ store: TabStore) -> Int? {
 /// Every store here keeps its bookmarks and names in a folder of its own, never the Mac's real one.
 let stateFolder = FileManager.default.temporaryDirectory.appending(path: "side-tabs-store-checks-\(UUID().uuidString)")
 var storeCount = 0
+/// How many times a store here would have asked macOS to open Safari: never for real (`TabStore.openSafari`).
+nonisolated(unsafe) var safariOpens = 0
 
 func makeStore(active: Int = 1) -> (TabStore, sent: () -> [[String: Any]]) {
     storeCount += 1
     let store = TabStore(stateURL: stateFolder.appending(path: "state-\(storeCount).json"))
+    store.openSafari = { _ in safariOpens += 1 }
     var commands: [[String: Any]] = []
     store.sendCommand = { command, _ in commands.append(command) }
     send(store, snapshotObject(seq: 1, active: active))
@@ -983,7 +986,9 @@ let workProfile = "WWWWWWWW-0000-0000-0000-000000000000"
 /// A store with no extension copy yet (makeStore's has one, whose window has focus).
 func storeWithoutCopies() -> TabStore {
     storeCount += 1
-    return TabStore(stateURL: stateFolder.appending(path: "state-\(storeCount).json"))
+    let store = TabStore(stateURL: stateFolder.appending(path: "state-\(storeCount).json"))
+    store.openSafari = { _ in safariOpens += 1 }
+    return store
 }
 
 do {
@@ -1024,6 +1029,8 @@ do {
     send(store, copySnapshot("A", profile: nil, seq: 1, window: 1, title: "Mail", focused: false, at: 201))
     send(store, copySnapshot("B", profile: workProfile, seq: 1, window: 7, title: "Docs", focused: false, at: 50))
     store.dockedWindowTitle = nil
+    // SafariProfiles counts the docked profile's windows as soon as it knows the profile (#57): one each here.
+    store.dockedLikeWindowCount = 1
     check(store.currentWindow?.instance == "A", "without the docked window's profile, A (the newest report) is shown")
     store.dockedWindowProfile = workProfile
     check(store.currentWindow?.instance == "B", "with it, Work's copy is shown")
@@ -1032,7 +1039,9 @@ do {
     store.dockedWindowProfile = "default"
     check(store.currentWindow?.instance == "A", "the default profile's copy is the one that sends no profile")
     store.dockedWindowProfile = "XXXXXXXX-0000-0000-0000-000000000000"
-    check(store.currentWindow?.instance == "A", "a profile with no copy (Side Tabs off there): the focus reports decide")
+    // #57 changed this on purpose: the focus reports used to decide, showing another profile's window.
+    check(store.currentWindow == nil && store.shownContent == .placeholder(nil),
+          "a profile with no live copy (Side Tabs off there): no other profile's window, and the placeholder with no lists")
     store.dockedWindowProfile = nil
     check(store.currentWindow?.instance == "A", "and in a private window, too")
 }
@@ -1044,6 +1053,7 @@ do {
     send(store, copySnapshot("A", profile: nil, seq: 1, window: 1, title: "Google", focused: true, at: 300))
     send(store, copySnapshot("B", profile: workProfile, seq: 1, window: 7, title: "Mail", focused: false, at: 200))
     store.dockedWindowTitle = "Work — Google"
+    store.dockedLikeWindowCount = 1
     check(store.currentWindow?.instance == "A", "without the profile, the title picks A's Google window")
     store.dockedWindowProfile = workProfile
     check(store.currentWindow?.instance == "B", "with it, A's window on the same page isn't taken")
@@ -1120,10 +1130,14 @@ do {
     store.dockedLikeWindowCount = nil
     check(store.unseenDockedWindow != nil, "without a count, a title that fits none of its windows is unseen")
 
-    // A tab switch in a window the copy can see, before its report: another of its tabs has the title.
+    // A tab switch in a window the copy can see, before its report: another of its tabs has the title. Two Work windows, so
+    // the count alone wouldn't clear it.
+    store.dockedLikeWindowCount = 2
     send(store, windowsOf("B", profile: workProfile, seq: 2, focused: 7, at: 500, [(7, ["Docs", "Mail"], false)]))
     store.dockedWindowTitle = "Work — Mail"
-    check(store.unseenDockedWindow == nil && store.currentWindow?.instance == "B", "any tab's title fits, not only the active one's")
+    check(store.unseenDockedWindow == nil, "any tab's title fits, not only the active one's: not unseen")
+    store.dockedLikeWindowCount = 1
+    check(store.currentWindow?.instance == "B", "and with every Work window listed, its focused one shows")
 }
 
 do {
@@ -1176,6 +1190,234 @@ do {
     let muted = store.tab(for: TabKey(instance: instance, tabId: 2))!
     store.setMuted(false, tab: muted, instance: instance)
     check(store.tab(for: TabKey(instance: instance, tabId: 2))?.muted == false, "unmuting shows it at once too")
+}
+
+// MARK: - A docked window its copy hasn't reported yet (#57)
+
+/// A store docked to Work's window titled `title`, not settled yet (just after Side Tabs starts, say), with the default
+/// profile's copy (A) showing its own focused window 1, and Work's lists.
+func dockedToUnreportedWork(_ title: String = "Work — Docs", likeWindows: Int? = 1) -> (TabStore, sent: () -> [[String: Any]]) {
+    let store = storeWithoutCopies()
+    var commands: [[String: Any]] = []
+    store.sendCommand = { command, _ in commands.append(command) }
+    send(store, windowsOf("A", profile: nil, seq: 1, focused: 1, at: 300, [(1, ["Mail"], false)]))
+    store.dockedWindowProfile = workProfile
+    store.dockedWindowTitle = title
+    store.dockedLikeWindowCount = likeWindows
+    return (store, { commands })
+}
+
+do {
+    // Work's copy (B) is live and lists no window yet; the docked window hasn't settled.
+    let (store, _) = dockedToUnreportedWork()
+    let work = ProfileKey(rawValue: workProfile)
+    send(store, windowsOf("B", profile: workProfile, seq: 1, at: 200, []))
+    check(store.unseenDockedWindow == nil, "(not settled: not yet a window its copy can't see)")
+    check(store.currentWindow == nil, "no window of another copy, though A reports a focused one")
+    check(store.shownContent == .placeholder(work) && store.currentPinnedList == .pinned(work) && store.currentFavoritesList == .favorites(work),
+          "Work's lists, with the placeholder for Tabs")
+    // The copy reports the window: shown at once, without waiting for it to settle.
+    send(store, windowsOf("B", profile: workProfile, seq: 2, focused: 7, at: 400, [(7, ["Docs"], false)]))
+    check(store.currentWindow?.instance == "B" && store.currentWindow?.window.id == 7, "once its copy reports it, its tabs show")
+    // A title that's behind: the copy lists every Work window, so its focused one is it.
+    store.dockedWindowTitle = "Work — Loading"
+    check(store.currentWindow?.window.id == 7, "a title its copy is behind on, with every Work window listed: still its window")
+}
+
+do {
+    // Work's copy can see a newer Work window (8) but not the docked one, which was open before an update.
+    let (store, _) = dockedToUnreportedWork(likeWindows: 2)
+    send(store, windowsOf("B", profile: workProfile, seq: 1, focused: 8, at: 400, [(8, ["New"], false)]))
+    check(store.currentWindow == nil && store.shownContent == .placeholder(ProfileKey(rawValue: workProfile)),
+          "the copy lists fewer Work windows than Safari has: the placeholder, not the newer window's tabs")
+    store.dockedWindowSettled = true
+    check(store.unseenDockedWindow?.instance == "B" && store.shownContent == .unseen(profile: ProfileKey(rawValue: workProfile)),
+          "settled: its tabs from the tab bar")
+    store.dockedWindowSettled = false
+    store.dockedLikeWindowCount = 1
+    check(store.currentWindow?.window.id == 8, "one Work window, and the copy lists one: that's it")
+}
+
+do {
+    // Side Tabs is off in Work: no live copy. Until the turn-on row, the placeholder with no lists.
+    let (store, _) = dockedToUnreportedWork()
+    check(store.currentWindow == nil && store.shownContent == .placeholder(nil) && store.currentPinnedList == nil,
+          "a profile with no live copy: no other profile's tabs, and no lists")
+    let id = UUID()
+    store.profileToTurnOn = id
+    check(store.shownContent == .turnOn(id), "then the row to turn it on")
+}
+
+do {
+    // A private window the default copy doesn't list (Side Tabs not allowed in private browsing): Work's window was shown.
+    let store = storeWithoutCopies()
+    send(store, windowsOf("A", profile: nil, seq: 1, focused: 1, at: 300, [(1, ["Mail"], false)]))
+    send(store, windowsOf("B", profile: workProfile, seq: 1, focused: 7, at: 400, [(7, ["Docs"], false)]))
+    store.dockedWindowIsPrivate = true
+    store.dockedWindowTitle = "Apple, Private Browsing"
+    store.dockedLikeWindowCount = 1
+    check(store.currentWindow == nil && store.shownContent == .placeholder(nil), "a private window not listed: the placeholder")
+    check(store.currentPinnedList == nil && store.currentFavoritesList == nil, "and no profile's lists")
+    send(store, windowsOf("A", profile: nil, seq: 2, focused: 2, at: 500, [(1, ["Mail"], false), (2, ["Apple"], true)]))
+    check(store.currentWindow?.window.id == 2 && store.currentWindow?.instance == "A", "once the default copy lists it, it shows")
+}
+
+do {
+    // Work's copy isn't known yet (a new or renamed profile): the store gets the copies known to be other profiles'.
+    let store = storeWithoutCopies()
+    send(store, windowsOf("A", profile: nil, seq: 1, focused: 1, at: 300, [(1, ["Docs"], false)]))
+    send(store, windowsOf("B", profile: workProfile, seq: 1, focused: 7, at: 400, [(7, ["Docs"], false)]))
+    store.dockedWindowTitle = "Travel — Docs"
+    store.copiesOfOtherProfiles = ["default", workProfile]
+    check(store.currentWindow == nil && store.shownContent == .placeholder(nil),
+          "only other profiles' copies: never their windows, even on the same page; the placeholder with no lists")
+    let travel = "TTTTTTTT-0000-0000-0000-000000000000"
+    send(store, windowsOf("C", profile: travel, seq: 1, focused: 9, at: 500, [(9, ["Docs"], false)]))
+    check(store.currentWindow?.instance == "C" && store.currentWindowProfile == ProfileKey(rawValue: travel),
+          "a copy no profile is known to have, listing a window on its page: that one, with its lists")
+    store.dockedWindowTitle = "Travel — Elsewhere"
+    store.dockedLikeWindowCount = 1
+    check(store.currentWindow == nil && store.shownContent == .placeholder(nil),
+          "a title it doesn't fit, while another profile's copy isn't known either: C may be that one's, so the placeholder")
+    store.everyOtherProfilesCopyKnown = true
+    check(store.currentWindow?.instance == "C", "with every other profile's copy known, the one such copy is this one's: its focused window")
+    store.dockedLikeWindowCount = nil
+    check(store.currentWindow == nil, "not while Safari's windows like it haven't been counted")
+    store.dockedLikeWindowCount = 1
+    send(store, windowsOf("D", profile: "DDDDDDDD-0000-0000-0000-000000000000", seq: 1, focused: 10, at: 600, [(10, ["Other"], false)]))
+    check(store.currentWindow == nil, "two such copies and a title neither fits: can't tell which, the placeholder")
+}
+
+do {
+    // Commands made while the placeholder shows act on the docked window once it shows, or are dropped.
+    let (store, sent) = dockedToUnreportedWork()
+    let work = ProfileKey(rawValue: workProfile)
+    send(store, windowsOf("B", profile: workProfile, seq: 1, at: 200, []))
+    let docs = bookmark(store, "https://example.com/docs", to: .pinned(work))
+    let opens = safariOpens
+    store.newTab()
+    store.open(docs)
+    check(creates(sent()).isEmpty && safariOpens == opens, "New Tab and a pinned item wait: nothing goes to A's window, and no window opens in Safari")
+    store.addBookmarkForCurrentTab()
+    check(store.bookmarks(in: .pinned(work)).count == 1 && store.bookmarks(in: .pinned(.defaultProfile)).isEmpty, "and pinning the current tab pins nothing yet")
+    send(store, windowsOf("B", profile: workProfile, seq: 2, focused: 7, at: 400, [(7, ["Docs"], false)]))
+    check(creates(sent()).count == 2 && creates(sent()).allSatisfy { sentTo($0) == ("B", 7) }, "once Work's window shows, both open in it, through its copy")
+    check(store.bookmarks(in: .pinned(work)).count == 2 && store.bookmarks(in: .pinned(.defaultProfile)).isEmpty,
+          "and its current tab is pinned in Work's list")
+
+    // Another window comes to the front first: they're dropped.
+    let (other, sentOther) = dockedToUnreportedWork()
+    send(other, windowsOf("B", profile: workProfile, seq: 1, at: 200, []))
+    other.newTab()
+    other.dockedWindowChanged()
+    other.dockedWindowProfile = "default"
+    other.dockedWindowTitle = "Mail"
+    check(other.currentWindow?.instance == "A" && creates(sentOther()).isEmpty && safariOpens == opens,
+          "a command held for a window that's no longer in front is dropped")
+
+    // The window turns out to be one its copy can't see: they run then, as they do for such a window.
+    let (unseen, sentUnseen) = dockedToUnreportedWork(likeWindows: 2)
+    send(unseen, windowsOf("B", profile: workProfile, seq: 1, at: 400, [(8, ["New"], false)]))
+    let pinnedDocs = bookmark(unseen, "https://example.com/docs", to: .pinned(work))
+    unseen.open(pinnedDocs)
+    check(sentUnseen().isEmpty, "(held)")
+    unseen.dockedWindowSettled = true
+    check(sentTo(creates(sentUnseen()).last) == ("B", 8), "once its tabs show from the tab bar, it opens through its copy")
+}
+
+do {
+    // The review's case (#57): Work's copy isn't known (Side Tabs off there, or Work just renamed), and Travel's copy is live
+    // but not learned yet either. Travel's focused window mustn't show for Work's, nor get its commands.
+    let store = storeWithoutCopies()
+    var commands: [[String: Any]] = []
+    store.sendCommand = { command, _ in commands.append(command) }
+    send(store, windowsOf("A", profile: nil, seq: 1, focused: 1, at: 300, [(1, ["Mail"], false)]))
+    send(store, windowsOf("T", profile: "TTTTTTTT-0000-0000-0000-000000000000", seq: 1, focused: 5, at: 400, [(5, ["Elsewhere"], false)]))
+    store.dockedWindowTitle = "Work — Docs"
+    store.dockedLikeWindowCount = 1
+    store.everyOtherProfilesCopyKnown = false
+    store.copiesOfOtherProfiles = ["default"]
+    check(store.currentWindow == nil && store.shownContent == .placeholder(nil), "Travel's window isn't shown for Work's: the placeholder, no lists")
+    let opens = safariOpens
+    store.newTab()
+    check(creates(commands).isEmpty && safariOpens == opens, "and New Tab waits, rather than opening in Travel's window")
+}
+
+do {
+    // Safari's windows like the docked one not counted yet (#57): a copy's focused window isn't taken unconfirmed. After an
+    // update, Work's old window W1 is docked; its copy can't see it, and lists a newer W2.
+    let (store, sent) = dockedToUnreportedWork("Work — Old page", likeWindows: nil)
+    send(store, windowsOf("B", profile: workProfile, seq: 1, focused: 8, at: 400, [(8, ["New page"], false)]))
+    check(store.currentWindow == nil && store.shownContent == .placeholder(ProfileKey(rawValue: workProfile)),
+          "without the count, the placeholder, not W2's tabs")
+    store.newTab()
+    check(creates(sent()).isEmpty, "and New Tab doesn't go to W2")
+    store.dockedWindowTitle = "Work — New page"
+    check(store.currentWindow?.window.id == 8, "a title that fits W2 is W2, count or not")
+}
+
+do {
+    // Commands held for the placeholder (#57): one New Tab however many clicks, and none after the preview's lifetime.
+    var now = Date(timeIntervalSince1970: 5_000_000)
+    let (store, sent) = dockedToUnreportedWork()
+    store.clock = { now }
+    send(store, windowsOf("B", profile: workProfile, seq: 1, at: 200, []))
+    store.newTab()
+    store.newTab()
+    store.newTab()
+    send(store, windowsOf("B", profile: workProfile, seq: 2, focused: 7, at: 400, [(7, ["Docs"], false)]))
+    check(creates(sent()).count == 1 && sentTo(creates(sent()).first) == ("B", 7), "three clicks on New Tab meanwhile open one tab")
+
+    let (late, sentLate) = dockedToUnreportedWork()
+    late.clock = { now }
+    send(late, windowsOf("B", profile: workProfile, seq: 1, at: 200, []))
+    late.newTab()
+    now = now.addingTimeInterval(SwitchPreviewRules.lifetime + 1)
+    send(late, windowsOf("B", profile: workProfile, seq: 2, focused: 7, at: 400, [(7, ["Docs"], false)]))
+    check(creates(sentLate()).isEmpty, "a click held longer than a switch's preview lasts is dropped, not run when the window finally shows")
+}
+
+do {
+    // A click just after the held ones have waited too long, before their timer has dropped them, is held for the
+    // placeholder too, and runs (#57).
+    var now = Date(timeIntervalSince1970: 6_000_000)
+    let (store, sent) = dockedToUnreportedWork()
+    store.clock = { now }
+    send(store, windowsOf("B", profile: workProfile, seq: 1, at: 200, []))
+    store.newTab()
+    now = now.addingTimeInterval(SwitchPreviewRules.lifetime + 0.5)
+    store.newTab()
+    send(store, windowsOf("B", profile: workProfile, seq: 2, focused: 7, at: 400, [(7, ["Docs"], false)]))
+    check(creates(sent()).count == 1 && sentTo(creates(sent()).first) == ("B", 7), "the old click is dropped, the new one opens its tab")
+}
+
+do {
+    // A switch's preview isn't ended by the store's own placeholder: it shows no window either (#44).
+    let store = storeWithoutCopies()
+    send(store, copySnapshot("A", profile: nil, seq: 1, window: 1, title: "Mail", focused: true, at: 100))
+    send(store, copyWindows("B", profile: workProfile, seq: 1, [(7, "Docs")], lastFocused: 7, at: 50))
+    store.dockedWindowProfile = "default"
+    store.beginSwitchPreview(id: 1, profile: ProfileKey(rawValue: workProfile), guess: .window(instance: "B", windowId: 7), arrivesAt: Date())
+    store.dockedWindowProfile = workProfile
+    store.dockedWindowTitle = "Work — Elsewhere"
+    store.dockedLikeWindowCount = 2
+    store.confirmSwitchPreview(profile: ProfileKey(rawValue: workProfile))
+    check(store.switchPreview != nil && store.shownWindow?.window.id == 7, "the preview's window stays while the store's own choice is its placeholder")
+    send(store, copyWindows("B", profile: workProfile, seq: 2, [(7, "Docs"), (9, "Elsewhere")], lastFocused: 9, at: 300))
+    check(store.switchPreview == nil && store.shownWindow?.window.id == 9, "and ends once Work's copy reports the window")
+}
+
+do {
+    // A copy replaced while Side Tabs runs: the new copy counts as live before its first snapshot, so Side Tabs doesn't
+    // count as off in its profile for a moment (SafariProfiles.evaluateOff, liveKeys).
+    let store = storeWithoutCopies()
+    send(store, windowsOf("B", profile: workProfile, seq: 1, focused: 7, at: 100, [(7, ["Docs"], false)]))
+    let time = store.firstSnapshot(of: ProfileKey(rawValue: workProfile))
+    check(time != nil, "the time a copy's first snapshot came is kept")
+    send(store, message("heartbeat", from: "B2", in: workProfile))
+    check(store.snapshots["B"] == nil && store.snapshots["B2"] == nil, "(the old copy's snapshot goes at the new copy's first message)")
+    check(store.liveCopyProfiles["B2"] == ProfileKey(rawValue: workProfile), "the new copy is live, with its profile, before it sends a snapshot")
+    check(store.firstSnapshot(of: ProfileKey(rawValue: workProfile)) == nil, "and the docked window waits for its first snapshot to settle")
 }
 
 // MARK: - Asking about the docked window (#82, #47)
@@ -1685,6 +1927,369 @@ do {
     try! old.write(to: url, atomically: true, encoding: .utf8)
     let store = TabStore(stateURL: url)
     check(store.bookmarks(in: .favorites(.defaultProfile)).map(\.title) == ["Old"], "an older state.json without bookmarks' tabs still loads its bookmarks")
+}
+
+// MARK: - A state.json this build can't read whole (#59)
+
+// Before #59 one entry this build couldn't read made the whole file load as empty, and the next save, the quit's at the
+// latest, wrote the empty lists over it. Now each key and entry is read on its own, and a file read with anything left
+// out, or not at all, is copied aside before the first save over it. Every file here is made up, in a folder of its own.
+do {
+    let folder = stateFolder.appending(path: "saved-data-\(UUID().uuidString)")
+    try! FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    let other = "11111111-2222-3333-4444-555555555555"
+    let otherKey = ProfileKey(rawValue: other)
+    let fav1 = UUID(), fav2 = UUID(), favOther = UUID(), pin1 = UUID(), pin2 = UUID(), pinOther = UUID(), folderID = UUID()
+    let now = Date().timeIntervalSinceReferenceDate
+
+    func item(_ id: UUID, _ name: String) -> [String: Any] {
+        ["id": id.uuidString, "title": name, "url": "https://example.com/\(name)"]
+    }
+    func closed(_ name: String) -> [String: Any] {
+        ["id": UUID().uuidString, "title": name, "url": "https://example.com/\(name)", "closedAt": now - 100]
+    }
+    /// A file as 1.4.1 writes it, every key filled in.
+    func good() -> [String: Any] {
+        [
+            "bookmarks": [item(fav1, "f1"), item(fav2, "f2")],
+            "favorites": ["default": [item(fav1, "f1"), item(fav2, "f2")], other: [item(favOther, "fo")]],
+            "pinned": ["default": [item(pin1, "p1"), item(pin2, "p2")], other: [item(pinOther, "po")]],
+            "pinnedTree": [
+                "default": [["bookmark": item(pin1, "p1")],
+                            ["folder": ["id": folderID.uuidString, "name": "F", "open": true, "children": [["bookmark": item(pin2, "p2")]]]]],
+                other: [["bookmark": item(pinOther, "po")]],
+            ],
+            "names": [["instance": instance, "tabId": 1, "name": ["name": "Renamed", "url": "https://example.com/1"]]],
+            "orphanNames": ["https://example.com/z": "Orphan"],
+            "bookmarkTabs": [["instance": instance, "tabId": 1, "bookmark": pin1.uuidString]],
+            "instances": [instance],
+            "cleanup": [
+                "lastViewed": [["instance": instance, "tabId": 1, "at": now - 60]],
+                "closedTabs": [closed("c1")],
+                "savedAt": now - 30,
+            ],
+        ]
+    }
+    var files = 0
+    func place(_ data: Data, in where: URL = folder) -> URL {
+        files += 1
+        let url = `where`.appending(path: "state-\(files).json")
+        try! data.write(to: url)
+        return url
+    }
+    func place(_ object: [String: Any]) -> URL {
+        place(try! JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys]))
+    }
+    /// The copies set aside for the file at `url`.
+    func asides(of url: URL) -> [URL] {
+        let stem = String(url.lastPathComponent.dropLast(5))
+        let all = (try? FileManager.default.contentsOfDirectory(at: url.deletingLastPathComponent(), includingPropertiesForKeys: nil)) ?? []
+        return all.filter { $0.lastPathComponent.hasPrefix("\(stem) unreadable ") && $0.pathExtension == "json" }
+    }
+    func saved(_ url: URL) -> [String: Any] {
+        (try? JSONSerialization.jsonObject(with: Data(contentsOf: url))) as? [String: Any] ?? [:]
+    }
+    func count(_ object: [String: Any], _ key: String) -> Int {
+        if let list = object[key] as? [Any] { return list.count }
+        if let lists = object[key] as? [String: [Any]] { return lists.values.map(\.count).reduce(0, +) }
+        return -1
+    }
+    func load(_ url: URL) -> TabStore {
+        let store = TabStore(stateURL: url)
+        store.sendCommand = { _, _ in }
+        return store
+    }
+    func titles(_ store: TabStore, _ list: BookmarkList) -> [String] {
+        store.bookmarks(in: list).map(\.title)
+    }
+    /// Every list in good() but cleanup's, as the store has them.
+    func keepsLists(_ store: TabStore) -> Bool {
+        let tree = store.pinnedTree(in: .pinned(.defaultProfile))
+        return titles(store, .favorites(.defaultProfile)) == ["f1", "f2"] && titles(store, .favorites(otherKey)) == ["fo"]
+            && tree.map(\.id) == [pin1, folderID] && tree.allFolders.first?.children.map(\.id) == [pin2]
+            && titles(store, .pinned(otherKey)) == ["po"] && store.customNames.count == 1 && store.bookmarkTabs.owners.count == 1
+    }
+    let everyKey: Set<String> = ["cleanup", "bookmarks", "favorites", "pinned", "pinnedTree", "names", "orphanNames", "bookmarkTabs", "instances"]
+
+    // A good file loads whole, is copied to state.json.bak, and is never copied aside.
+    let goodURL = place(good())
+    let goodBytes = try! Data(contentsOf: goodURL)
+    let fromGood = load(goodURL)
+    SavedFile.waitForBackups()
+    check(keepsLists(fromGood) && fromGood.cleanup.closedTabs.count == 1 && fromGood.cleanup.lastViewed.count == 1, "a good file loads whole")
+    check((try? Data(contentsOf: SavedFile.backupURL(of: goodURL))) == goodBytes, "a file read with nothing dropped is copied to state.json.bak at launch")
+    check(SavedFile.backupURL(of: goodURL).lastPathComponent == "\(goodURL.lastPathComponent).bak", "named <file>.bak, one for the file")
+    fromGood.save()
+    check(asides(of: goodURL).isEmpty, "and is never copied aside")
+    let goodSaved = saved(goodURL)
+    check(Set(goodSaved.keys) == everyKey && count(goodSaved, "pinned") == 3 && count(goodSaved, "bookmarks") == 2,
+          "every key is saved, the flat pinned list and bookmarks too")
+
+    // One bad closed tab keeps every list, and the other closed tabs.
+    var state = good()
+    var cleanup = state["cleanup"] as! [String: Any]
+    var noClosedAt = closed("c2")
+    noClosedAt["closedAt"] = nil
+    cleanup["closedTabs"] = [closed("c1"), noClosedAt]
+    state["cleanup"] = cleanup
+    let badTabURL = place(state)
+    let badTabBytes = try! Data(contentsOf: badTabURL)
+    let fromBadTab = load(badTabURL)
+    check(keepsLists(fromBadTab), "one bad closed tab keeps every list")
+    check(fromBadTab.cleanup.closedTabs.map(\.title) == ["c1"] && fromBadTab.cleanup.lastViewed.count == 1, "and the other closed tabs and the clocks")
+    SavedFile.waitForBackups()
+    check(asides(of: badTabURL).isEmpty && !FileManager.default.fileExists(atPath: SavedFile.backupURL(of: badTabURL).path(percentEncoded: false)),
+          "nothing is copied before a save, and a file read with something dropped doesn't become state.json.bak")
+    fromBadTab.save()
+    check(asides(of: badTabURL).count == 1 && asides(of: badTabURL).first.flatMap { try? Data(contentsOf: $0) } == badTabBytes,
+          "the first save copies the file aside as it was")
+    check(asides(of: badTabURL).first?.lastPathComponent.range(of: #"^state-\d+ unreadable \d{4}-\d\d-\d\d at \d\d\.\d\d\.\d\d\.json$"#, options: .regularExpression) != nil,
+          "named <name> unreadable <yyyy-MM-dd at HH.mm.ss>.json")
+    let badTabSaved = saved(badTabURL)
+    check(count(badTabSaved, "favorites") == 3 && count(badTabSaved, "pinned") == 3 && count(badTabSaved, "names") == 1,
+          "then saves the lists it read")
+    fromBadTab.save()
+    check(asides(of: badTabURL).count == 1, "later saves don't copy it again")
+
+    // A bad savedAt (a hand edit) loses only cleanup's clocks.
+    state = good()
+    cleanup = state["cleanup"] as! [String: Any]
+    cleanup["savedAt"] = "2026-11-29"
+    state["cleanup"] = cleanup
+    let fromBadSavedAt = load(place(state))
+    check(keepsLists(fromBadSavedAt) && fromBadSavedAt.cleanup.closedTabs.count == 1, "a bad savedAt keeps every list and the closed tabs")
+    check(fromBadSavedAt.cleanup.lastViewed.isEmpty, "and loses only cleanup's clocks, which start over")
+
+    // A node of a kind this build doesn't know loses only itself.
+    state = good()
+    var trees = state["pinnedTree"] as! [String: Any]
+    trees["default"] = (trees["default"] as! [Any]) + [["separator": ["id": UUID().uuidString]]]
+    state["pinnedTree"] = trees
+    let unknownNodeURL = place(state)
+    let fromUnknownNode = load(unknownNodeURL)
+    check(keepsLists(fromUnknownNode), "an unknown node loses only itself")
+    fromUnknownNode.save()
+    check(asides(of: unknownNodeURL).count == 1, "and the file is copied aside before it's saved over")
+
+    // A folder without `open` keeps what's inside it, closed; a bad child in a folder loses only itself.
+    state = good()
+    trees = state["pinnedTree"] as! [String: Any]
+    trees["default"] = [["bookmark": item(pin1, "p1")],
+                        ["folder": ["id": folderID.uuidString, "name": "F",
+                                    "children": [["bookmark": item(pin2, "p2")], ["bookmark": ["id": "not an id"]]]]]]
+    state["pinnedTree"] = trees
+    let fromFolder = load(place(state))
+    check(keepsLists(fromFolder) && fromFolder.folder(folderID)?.isOpen == false, "a folder without open keeps its children, closed")
+
+    // Items inside a node this build can't read come back from the flat pinned list, at the end, and stay in both keys.
+    func withDefaultTree(_ second: [String: Any]) -> [String: Any] {
+        var state = good()
+        var trees = state["pinnedTree"] as! [String: Any]
+        trees["default"] = [["bookmark": item(pin1, "p1")], second]
+        state["pinnedTree"] = trees
+        return state
+    }
+    let containerURL = place(withDefaultTree(["group": ["id": UUID().uuidString, "children": [["bookmark": item(pin2, "p2")]]]]))
+    let fromContainer = load(containerURL)
+    check(fromContainer.pinnedTree(in: .pinned(.defaultProfile)).map(\.id) == [pin1, pin2] && titles(fromContainer, .pinned(otherKey)) == ["po"],
+          "an unknown container node loses itself, not the items in it: they come back from the flat list, at the end")
+    fromContainer.save()
+    let containerSaved = saved(containerURL)
+    check(count(containerSaved, "pinned") == 3 && (containerSaved["pinnedTree"] as? [String: [Any]])?["default"]?.count == 2,
+          "and the next save keeps them, in both keys")
+    let badName = load(place(withDefaultTree(["folder": ["id": folderID.uuidString, "name": 42, "open": true, "children": [["bookmark": item(pin2, "p2")]]]])))
+    check(keepsLists(badName) && badName.folder(folderID)?.name == "" && badName.folder(folderID)?.isOpen == true,
+          "a folder whose name can't be read keeps its place and its items, named \"\"")
+    let badID = load(place(withDefaultTree(["folder": ["id": "not an id", "name": "F", "open": true, "children": [["bookmark": item(pin2, "p2")]]]])))
+    let badIDTree = badID.pinnedTree(in: .pinned(.defaultProfile))
+    check(badIDTree.count == 2 && badIDTree.allFolders.first?.name == "F" && badIDTree.allFolders.first?.children.map(\.id) == [pin2],
+          "a folder whose id can't be read gets a new one, and keeps its items")
+    let badChildren = load(place(withDefaultTree(["folder": ["id": folderID.uuidString, "name": "F", "open": true, "children": ["not": "a list"]]])))
+    check(badChildren.pinnedTree(in: .pinned(.defaultProfile)).map(\.id) == [pin1, folderID, pin2] && badChildren.folder(folderID)?.children.isEmpty == true,
+          "a folder whose children aren't a list keeps itself, and its items come back from the flat list")
+    let emptyFolder = load(place(withDefaultTree(["folder": [:] as [String: Any]])))
+    check(emptyFolder.pinnedTree(in: .pinned(.defaultProfile)).map(\.id) == [pin1, pin2] && emptyFolder.pinnedTree(in: .pinned(.defaultProfile)).allFolders.isEmpty,
+          "a folder with no field that can be read isn't a folder: it's left out, and its items come back from the flat list")
+
+    // An item that's already somewhere, in any profile's Pinned or Favorites, isn't added again from a flat list.
+    state = good()
+    var flat = state["pinned"] as! [String: Any]
+    flat[other] = [item(pinOther, "po"), item(pin1, "p1")]
+    state["pinned"] = flat
+    let fromElsewhere = load(place(state))
+    check(keepsLists(fromElsewhere) && fromElsewhere.bookmarkLists.all.count == 6,
+          "an item in one profile's tree that another profile's flat list also has stays where the tree has it")
+    state = good()
+    var lost = state["favorites"] as! [String: Any]
+    lost["default"] = [item(fav1, "f1"), ["id": fav2.uuidString]]
+    state["favorites"] = lost
+    state["bookmarks"] = [item(fav1, "f1"), item(fav2, "f2"), item(pin1, "p1")]
+    let fromBookmarksElsewhere = load(place(state))
+    check(keepsLists(fromBookmarksElsewhere) && fromBookmarksElsewhere.bookmarkLists.all.count == 6,
+          "nor from bookmarks: a pinned item there isn't made a favorite too")
+
+    state = good()
+    var someFavorites = state["favorites"] as! [String: Any]
+    someFavorites["default"] = [item(fav1, "f1"), ["id": fav2.uuidString, "url": "https://example.com/f2"]]
+    state["favorites"] = someFavorites
+    let fromBadFavorite = load(place(state))
+    check(keepsLists(fromBadFavorite), "a favorite that can't be read comes back from bookmarks")
+
+    // A newer key that can't be read falls back to its older twin.
+    state = good()
+    state["pinnedTree"] = "not a tree"
+    let fromFlat = load(place(state))
+    check(titles(fromFlat, .pinned(.defaultProfile)) == ["p1", "p2"] && fromFlat.pinnedTree(in: .pinned(.defaultProfile)).allFolders.isEmpty
+          && titles(fromFlat, .pinned(otherKey)) == ["po"], "pinnedTree falls back to the flat pinned list: the items kept, the folders lost")
+    state = good()
+    trees = state["pinnedTree"] as! [String: Any]
+    trees[other] = 5
+    state["pinnedTree"] = trees
+    let fromOneFlat = load(place(state))
+    check(keepsLists(fromOneFlat), "one profile's unreadable tree falls back to that profile's flat list")
+    state = good()
+    state["favorites"] = 7
+    let fromBookmarks = load(place(state))
+    check(titles(fromBookmarks, .favorites(.defaultProfile)) == ["f1", "f2"] && titles(fromBookmarks, .favorites(otherKey)).isEmpty
+          && fromBookmarks.pinnedTree(in: .pinned(.defaultProfile)).map(\.id) == [pin1, folderID],
+          "favorites falls back to bookmarks, the default profile's favorites")
+    state = good()
+    var favorites = state["favorites"] as! [String: Any]
+    favorites["default"] = "not a list"
+    state["favorites"] = favorites
+    let fromDefaultBookmarks = load(place(state))
+    check(keepsLists(fromDefaultBookmarks), "so does the default profile's list alone")
+
+    // Missing keys load as empty, and are saved: every key, every time.
+    let olderURL = place(Data(#"{"bookmarks":[{"id":"6F9619FF-8B86-D011-B42D-00C04FC964FF","title":"Old","url":"https://old.example/"}]}"#.utf8))
+    let fromOlder = load(olderURL)
+    check(titles(fromOlder, .favorites(.defaultProfile)) == ["Old"], "a file missing required keys loads what it has")
+    fromOlder.save()
+    check(asides(of: olderURL).isEmpty, "a missing key isn't something dropped")
+    let olderSaved = saved(olderURL)
+    check(Set(olderSaved.keys) == everyKey && count(olderSaved, "names") == 0 && (olderSaved["orphanNames"] as? [String: Any])?.isEmpty == true
+          && count(olderSaved, "pinnedTree") == 0 && (olderSaved["cleanup"] as? [String: Any])?["closedTabs"] != nil,
+          "and every key is saved, empty rather than left out")
+
+    // An unparseable file is set aside and not lost: not by a snapshot's save, and not by the quit's.
+    let text = String(data: goodBytes, encoding: .utf8)!
+    for (label, broken) in [("a deleted comma", text.replacingCharacters(in: text.range(of: ",\n")!, with: "\n")),
+                            ("a file cut in half", String(text.prefix(text.count / 2)))] {
+        let url = place(Data(broken.utf8))
+        let store = load(url)
+        check(store.bookmarkLists.all.isEmpty, "\(label): nothing loads")
+        SavedFile.waitForBackups()
+        check(asides(of: url).isEmpty && !FileManager.default.fileExists(atPath: SavedFile.backupURL(of: url).path(percentEncoded: false)),
+              "\(label): nothing is copied before a save, and no state.json.bak")
+        send(store, snapshotObject(seq: 1, active: 1))
+        wait(1.0)
+        store.save()
+        check(asides(of: url).count == 1 && asides(of: url).first.flatMap { try? Data(contentsOf: $0) } == Data(broken.utf8),
+              "\(label): copied aside as it was before the first save, and only once, the quit's save too")
+        check(Set(saved(url).keys) == everyKey, "\(label): then saved")
+    }
+
+    // The quit's save alone (no snapshot, no change) copies the file aside first too.
+    let quitURL = place(Data("{ not json".utf8))
+    load(quitURL).save()
+    check(asides(of: quitURL).count == 1 && asides(of: quitURL).first.flatMap { try? Data(contentsOf: $0) } == Data("{ not json".utf8),
+          "the quit's save copies an unparseable file aside before saving over it")
+    // A file that is JSON but not an object is unreadable too.
+    let listURL = place(Data("[1, 2]".utf8))
+    load(listURL).save()
+    check(asides(of: listURL).count == 1, "a file that isn't a JSON object is copied aside too")
+
+    // If the copy fails, the file isn't saved for the rest of the run, the quit's save included.
+    let locked = folder.appending(path: "locked")
+    try! FileManager.default.createDirectory(at: locked, withIntermediateDirectories: true)
+    let lockedURL = place(Data("{ not json".utf8), in: locked)
+    let lockedStore = load(lockedURL)
+    try! FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: locked.path(percentEncoded: false))
+    send(lockedStore, snapshotObject(seq: 1, active: 1))
+    wait(1.0)
+    lockedStore.save()
+    try! FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: locked.path(percentEncoded: false))
+    lockedStore.save()
+    check((try? Data(contentsOf: lockedURL)) == Data("{ not json".utf8) && asides(of: lockedURL).isEmpty,
+          "a file that couldn't be copied aside isn't saved over this run, even once copying would work")
+
+    // A missing file makes no copy aside, and no backup.
+    let missingURL = folder.appending(path: "missing.json")
+    let fromMissing = load(missingURL)
+    fromMissing.save()
+    SavedFile.waitForBackups()
+    check(asides(of: missingURL).isEmpty && !FileManager.default.fileExists(atPath: SavedFile.backupURL(of: missingURL).path(percentEncoded: false)),
+          "a missing file makes no copy aside and no state.json.bak")
+    check(Set(saved(missingURL).keys) == everyKey, "and the first save makes the file")
+
+    // The read's report: key names and counts, for the log, and where something was dropped.
+    struct CleanupOnly: Decodable {
+        enum Key: String, CodingKey { case cleanup }
+        init(from decoder: Decoder) throws {
+            _ = try decoder.container(keyedBy: Key.self).lenient(TabCleanup.Saved.self, forKey: .cleanup, report: decoder.savedFileReport)
+        }
+    }
+    struct PathKey: CodingKey {
+        var stringValue: String
+        var intValue: Int?
+        init(_ string: String) { stringValue = string }
+        init(_ int: Int) { stringValue = "Index \(int)"; intValue = int }
+        init?(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { self.init(intValue) }
+    }
+    let badTabReport = SavedFile.load(CleanupOnly.self, from: asides(of: badTabURL).first ?? badTabURL).report
+    check(badTabReport.outcome == .read && badTabReport.lostAnything && badTabReport.droppedCount("cleanup.closedTabs") == 1,
+          "the report names where the bad entry was: cleanup.closedTabs")
+    check(SavedFileReport.label([PathKey("pinnedTree"), PathKey(other), PathKey(0), PathKey("folder"), PathKey("children")]) == "pinnedTree.folder.children"
+          && SavedFileReport.label([PathKey("orphanNames"), PathKey("https://example.com/z")]) == "orphanNames"
+          && SavedFileReport.label([PathKey("favorites"), PathKey("default")]) == "favorites",
+          "the log names keys, never a profile's UUID or a page's address")
+    try! Data("{ not json".utf8).write(to: folder.appending(path: "unreadable.json"))
+    check(SavedFile.load(CleanupOnly.self, from: folder.appending(path: "nothing.json")).report.outcome == .noFile
+          && SavedFile.load(CleanupOnly.self, from: folder.appending(path: "unreadable.json")).report.outcome == .unreadable,
+          "no file and an unreadable one are told apart")
+
+    try? FileManager.default.removeItem(at: folder)
+}
+
+// Hand-written coding (#59) has to name every property: one added later with a default is otherwise neither saved nor
+// read, and nothing fails. Each type here is filled in completely, its properties counted, and round-tripped.
+do {
+    /// Whether every stored property of `value` is filled in: no nil, no empty list. A property added later with a
+    /// default would be left out here, and fail this until the check fills it in.
+    func filled(_ value: Any) -> Bool {
+        Mirror(reflecting: value).children.allSatisfy { child in
+            let inner = Mirror(reflecting: child.value)
+            switch inner.displayStyle {
+            case .optional?, .collection?, .dictionary?, .set?: return !inner.children.isEmpty
+            default: return true
+            }
+        }
+    }
+    /// Whether `value` comes back the same through its own encoder and decoder. Compared as text, so every stored
+    /// property counts, those Equatable doesn't cover too.
+    func roundTrips<T: Codable>(_ value: T) -> Bool {
+        guard let data = try? JSONEncoder().encode(value), let back = try? JSONDecoder().decode(T.self, from: data) else { return false }
+        return String(describing: back) == String(describing: value)
+    }
+    let now = Date(timeIntervalSinceReferenceDate: 800_000_000)
+    let item = Bookmark(title: "t", url: "https://example.com/t", faviconURL: "https://example.com/i")
+    let inner = PinnedFolder(name: "Inner", isOpen: false, children: [.bookmark(Bookmark(title: "u", url: "https://example.com/u", faviconURL: "x"))])
+    let folder = PinnedFolder(name: "Outer", isOpen: true, children: [.folder(inner)])
+    check(Mirror(reflecting: folder).children.count == 4 && filled(folder) && roundTrips(folder),
+          "PinnedFolder: every property is saved and read (update its init(from:) and this check for a new one)")
+    let closed = ClosedTab(title: "c", customName: "n", url: "https://example.com/c", faviconURL: "f", closedAt: now, profile: "p")
+    check(filled(closed), "the closed tab below is filled in")
+    let cleanupSaved = TabCleanup.Saved(lastViewed: [.init(instance: "i", tabId: 1, at: now)], closedTabs: [closed], savedAt: now)
+    check(Mirror(reflecting: cleanupSaved).children.count == 3 && filled(cleanupSaved) && roundTrips(cleanupSaved),
+          "TabCleanup.Saved: every property is saved and read (update its CodingKeys and init(from:) for a new one)")
+    let state = TabStore.SavedState(
+        cleanup: cleanupSaved, bookmarks: [item], favorites: ["default": [item]], pinned: ["default": [item]],
+        pinnedTree: ["default": [.bookmark(item), .folder(folder)]],
+        names: [TabStore.SavedName(instance: "i", tabId: 1, name: CustomName(name: "n", url: "u"))],
+        orphanNames: ["u": "n"], bookmarkTabs: [BookmarkTabs.Saved(instance: "i", tabId: 1, bookmark: item.id)], instances: ["i"])
+    check(Mirror(reflecting: state).children.count == 9 && filled(state) && roundTrips(state),
+          "SavedState: every property is saved and read (update its CodingKeys, init(from:), encode(to:) and this check for a new one)")
 }
 
 // MARK: - Favorites and a Pinned list for each profile (#34, #38)
@@ -2992,6 +3597,7 @@ do {
     send(store, copySnapshot("A", profile: nil, seq: 1, window: 1, title: "Mail", focused: true, at: 100))
     send(store, copyWindows("B", profile: workProfile, seq: 1, [(7, "Docs")], lastFocused: 7, at: 50))
     store.dockedWindowProfile = "default"
+    store.dockedLikeWindowCount = 1
     let before = store.displayedContent
     store.beginSwitchPreview(id: 1, profile: switchedWork, guess: .window(instance: "B", windowId: 7), arrivesAt: Date())
     store.beginSwitchPreview(id: 2, profile: .defaultProfile, guess: .window(instance: "A", windowId: 1), arrivesAt: Date())
