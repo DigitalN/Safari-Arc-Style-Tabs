@@ -66,7 +66,9 @@ what a command that doesn't reach the extension puts back, and when the extensio
 copy's and the app registers its own), a check that no log line carries a window or tab title or a page's
 URL, that commands only go to the extension one way, and a compile check of the app's sources. The store checks also
 cover the speakers of pinned rows, favorites' tiles and collapsed folders and what a click on each mutes, and which of
-Safari's launches close Pinned's folders, by the launch date Side Tabs last saw. It doesn't touch the
+Safari's launches close Pinned's folders, by the launch date Side Tabs last saw. And what's kept of a state.json,
+profiles.json or minimized-windows.json that a build can't read whole, against made-up files: what each loses, the
+older keys it falls back to, and the copy set aside before it's saved over (#59). It doesn't touch the
 installed app, Safari, or your saved bookmarks and names. Anything that needs the real
 Safari (clicks, windows, timing) still has to be tried by hand.
 
@@ -303,12 +305,27 @@ The list holds titles and URLs, so it stays out of the log. Pinned's folders are
 key; the flat `pinned` key is still written, with every pinned item in display order, so a version
 without folders can still read the file, and a file without `pinnedTree` loads from it.
 
+state.json, profiles.json and minimized-windows.json are read key by key and entry by entry (`SavedFile`, #59), so
+something a build can't read, like a node of a kind it doesn't know, costs only itself. A folder with a field it
+can't read keeps its place and its items. What the newer key loses its older twin gives back: a pinned item missing
+from `pinnedTree` that the flat `pinned` list has goes back at the end of its list, out of the folder it was in, unless
+it's already in some profile's Favorites or Pinned. The default profile's favorites take from `bookmarks` the same way,
+but only when their own list lost something. So a hand edit to Pinned has to change both `pinnedTree` and `pinned`:
+an item left in the flat list comes back. Every save writes every key, empty (or null) rather than left out. A file that's there but can't be read,
+or was read with anything left out, is copied aside before the first save over it, as
+`state unreadable <yyyy-MM-dd at HH.mm.ss>.json` (likewise `profiles unreadable …` and `minimized-windows unreadable …`),
+beside it. Side Tabs never reads those copies: they're there to put back by hand. If the copy fails, that file isn't
+saved again until Side Tabs restarts. A state.json read with nothing left out is also copied to `state.json.bak` at
+launch, over the last one. The log's `saved` category says, for each file, the keys read and how many entries each had,
+and anything left out, by key name: never what's in them. Nothing shows in the app.
+
 To try cleanup without waiting 12 hours, leave Safari open (tab ids are only good until it
 restarts), quit Side Tabs, move times in `cleanup.lastViewed` back by a day or more (they're
 seconds since 2001), and start Side Tabs again within five minutes, or set `cleanup.savedAt` to
 the present too: after longer away, Side Tabs starts every clock over, because tabs may have been
 looked at meanwhile. The next run, within five minutes or a few seconds after Safari comes
-forward, closes those tabs.
+forward, closes those tabs. A typo in `cleanup` costs only cleanup's clocks or the entry it's in, and the file is
+copied aside first, as above.
 
 To watch live logs from the app and the extension, run the command below. In zsh, plain
 `log` is a shell built-in, so use the full path:

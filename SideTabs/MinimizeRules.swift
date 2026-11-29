@@ -838,10 +838,33 @@ nonisolated struct MinimizedWindowsFile: Codable, Equatable {
     var currentProfile: UUID?
     var windows: [MinimizedWindow]
 
+    private enum CodingKeys: String, CodingKey {
+        case safariProcessIdentifier, currentProfile, windows
+    }
+
     init(safariProcessIdentifier: Int32?, currentProfile: UUID?, windows: [MinimizedWindow]) {
         self.safariProcessIdentifier = safariProcessIdentifier
         self.currentProfile = currentProfile
         self.windows = windows
+    }
+
+    /// Key by key and window by window (#59): a window this build can't read is left out, the others kept. What's
+    /// left out is noted in the read's report (`SavedFile`).
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let report = decoder.savedFileReport
+        safariProcessIdentifier = container.lenient(Int32.self, forKey: .safariProcessIdentifier, report: report)
+        currentProfile = container.lenient(UUID.self, forKey: .currentProfile, report: report)
+        windows = container.lenientList(MinimizedWindow.self, forKey: .windows, report: report) ?? []
+        report?.noteCount("windows", windows.count)
+    }
+
+    /// Every key, every time (#59): what isn't known is null rather than left out.
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(safariProcessIdentifier, forKey: .safariProcessIdentifier)
+        try container.encode(currentProfile, forKey: .currentProfile)
+        try container.encode(windows, forKey: .windows)
     }
 
     var list: MinimizedList { MinimizedList(windows) }
@@ -850,16 +873,15 @@ nonisolated struct MinimizedWindowsFile: Codable, Equatable {
         ProfilesFile.defaultURL.deletingLastPathComponent().appending(path: "minimized-windows.json")
     }
 
-    /// The saved list, or nil if there's no file or it can't be read.
+    /// The saved list, read leniently, or nil if there's no file or it can't be read. A file read with anything left
+    /// out, or not at all, is copied aside before the first save over it (`SavedFile`).
     static func load(from url: URL) -> MinimizedWindowsFile? {
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        return try? JSONDecoder().decode(MinimizedWindowsFile.self, from: data)
+        SavedFile.load(MinimizedWindowsFile.self, from: url).value
     }
 
     static func save(_ file: MinimizedWindowsFile, to url: URL) throws {
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try encoder.encode(file).write(to: url, options: .atomic)
+        try SavedFile.write(encoder.encode(file), to: url)
     }
 }

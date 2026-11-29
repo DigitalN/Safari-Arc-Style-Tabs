@@ -227,6 +227,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         store.save()
         safariProfiles.saveIfNeeded()
+        // A quit right after launch would otherwise leave state.json.bak's temporary file half written (#59).
+        SavedFile.waitForBackups()
     }
 
     /// Side Tabs only becomes the active app to show its own windows, or when the sidebar
