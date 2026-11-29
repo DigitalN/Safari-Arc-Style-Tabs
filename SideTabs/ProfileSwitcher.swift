@@ -21,11 +21,11 @@ import os
 /// Runs on ProfileReader's queue, so it uses what the reader keeps (each window's profile, the menu).
 nonisolated final class ProfileSwitcher: @unchecked Sendable {
     enum Outcome: Sendable {
-        /// The profile's window was brought forward and was Safari's main window this many ms after
-        /// the click.
-        case raised(milliseconds: Int, minimized: Bool)
-        /// A new window was opened for the profile; it appeared this many ms after the click.
-        case opened(milliseconds: Int)
+        /// The profile's window, `window`, was brought forward and was Safari's main window this many ms
+        /// after the click.
+        case raised(milliseconds: Int, minimized: Bool, window: Int)
+        /// A new window, `window`, was opened for the profile; it appeared this many ms after the click.
+        case opened(milliseconds: Int, window: Int)
         /// File → New Window has no item for the profile: the list is out of date.
         case menuOutOfDate
         /// A newer switch was asked for before this one was done.
@@ -56,6 +56,10 @@ nonisolated final class ProfileSwitcher: @unchecked Sendable {
         /// A swipe's switch (#72): the active tab's title of the window its page showed. The switch brings forward
         /// the profile's window Safari titles after it (ProfileRules.switchTarget). Nil for every other switch.
         var pageTitle: String? = nil
+        /// The window the tracker docked to at the click (#55). Right after the click it may come back to the front
+        /// (the click brings Safari forward with it), and the target is raised again over it; any other window
+        /// coming to the front is the user's, and the switch gives way to it.
+        var dockedAtClick: Int? = nil
     }
 
     /// The window a switch picked, before it's brought forward (#44).
@@ -174,17 +178,17 @@ nonisolated final class ProfileSwitcher: @unchecked Sendable {
         guard !isStale() else { return .superseded }
         raise(window.element, application: request.application)
         activate(request.processIdentifier)
-        let wait = Self.mainWindowWait + (minimized ? Self.unminimizeAllowance : 0)
-        if !waitUntilMain(window.number, application: request.application, within: wait, isStale: isStale) {
-            guard !isStale() else { return .superseded }
-            // Something raised another window after this one (the click itself brings the docked
-            // window forward, from another queue): once more.
-            raise(window.element, application: request.application)
-            guard waitUntilMain(window.number, application: request.application, within: Self.mainWindowWait, isStale: isStale) else {
-                return isStale() ? .superseded : .failed(query.timedOut ? "Safari didn't answer in time" : "the window didn't become Safari's main window")
-            }
+        let wait = Self.mainWindowWait * 2 + (minimized ? Self.unminimizeAllowance : 0)
+        switch waitUntilMain(window, request: request, within: wait, isStale: isStale) {
+        case .main:
+            return .raised(milliseconds: milliseconds(since: clickAt), minimized: minimized, window: window.number)
+        case .stale:
+            return .superseded
+        case .lost:
+            return .failed("another window came to the front: the user's click wins")
+        case .timedOut:
+            return .failed(query.timedOut ? "Safari didn't answer in time" : "the window didn't become Safari's main window")
         }
-        return .raised(milliseconds: milliseconds(since: clickAt), minimized: minimized)
     }
 
     /// File → New Window in the request's profile, and nothing more: no window is brought forward in its place and
@@ -241,7 +245,7 @@ nonisolated final class ProfileSwitcher: @unchecked Sendable {
                     setFrame(frame, of: element)
                     settle(element, at: frame, generation: generation)
                 }
-                return (.opened(milliseconds: appeared), number)
+                return (.opened(milliseconds: appeared, window: number), number)
             }
             usleep(15_000)
         }
@@ -405,16 +409,39 @@ nonisolated final class ProfileSwitcher: @unchecked Sendable {
         }
     }
 
-    private func waitUntilMain(_ number: Int, application: AXUIElement, within wait: TimeInterval, isStale: () -> Bool) -> Bool {
+    private enum MainWait {
+        case main
+        case stale
+        /// Another window than the target or the one docked at the click came to the front: the user's (#55).
+        case lost
+        case timedOut
+    }
+
+    /// Waits for `window` to be Safari's main window. When the window docked at the click comes back to the front
+    /// (the click itself brings it forward, from another queue), the target is raised over it once more, right away
+    /// (#55); any other window coming to the front is the user's click, which wins.
+    private func waitUntilMain(_ window: SafariWindowInfo, request: Request, within wait: TimeInterval, isStale: () -> Bool) -> MainWait {
         let deadline = Date().addingTimeInterval(wait)
+        var raisedAgain = false
         repeat {
-            if let main = query.element(application, kAXMainWindowAttribute), reader.number(of: main) == number {
-                return true
+            query.clearTimedOut()
+            if let main = query.element(request.application, kAXMainWindowAttribute), let number = reader.number(of: main) {
+                switch ProfileRules.switchWait(main: number, target: window.number, dockedAtClick: request.dockedAtClick, raisedAgain: raisedAgain) {
+                case .landed:
+                    return .main
+                case .raiseAgain:
+                    raisedAgain = true
+                    raise(window.element, application: request.application)
+                case .wait:
+                    break
+                case .lost:
+                    return .lost
+                }
             }
-            if isStale() { return false }
+            if isStale() { return .stale }
             usleep(8_000)
         } while Date() < deadline
-        return false
+        return .timedOut
     }
 
     private func milliseconds(since date: Date) -> Int {

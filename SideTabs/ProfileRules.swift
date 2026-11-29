@@ -49,6 +49,18 @@ nonisolated struct ProfileResolver: Sendable {
     }
 }
 
+/// What a switch does while it waits for its target to be Safari's main window (#55).
+nonisolated enum SwitchWait: Equatable, Sendable {
+    /// The target is main: done.
+    case landed
+    /// The window docked at the click came back to the front (the click brings Safari forward with it): raise the
+    /// target over it once more, right away.
+    case raiseAgain
+    case wait
+    /// Another window came to the front: the user clicked it, and their click wins. The switch counts as not done.
+    case lost
+}
+
 /// A Safari window, for choosing the one a switch brings forward.
 nonisolated struct WindowFacts: Equatable, Sendable {
     let number: Int
@@ -104,6 +116,14 @@ nonisolated enum ProfileRules {
     /// 2. the one copy listing the window, when its key is known to be one of theirs;
     /// 3. the menu's ⌘N, which Safari gives the front window's profile (`newWindowShortcut` is that
     ///    item's position, from a menu read made for this window), only as a last resort.
+    /// What a switch does when Safari's main window is `main` (#55). `raisedAgain`: it raised the target once more
+    /// already, which it does only once.
+    static func switchWait(main: Int, target: Int, dockedAtClick: Int?, raisedAgain: Bool) -> SwitchWait {
+        if main == target { return .landed }
+        if main == dockedAtClick { return raisedAgain ? .wait : .raiseAgain }
+        return .lost
+    }
+
     static func resolve(_ toolbar: ToolbarProfile, windowTitle: String?, profiles: [SafariProfile], copyWindows: [CopyWindow], newWindowShortcut: Int? = nil) -> ProfileResolution {
         guard case .profile(let name, let symbol) = toolbar else { return .noProfile }
         if name.isEmpty {

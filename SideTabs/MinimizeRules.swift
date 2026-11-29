@@ -114,6 +114,22 @@ nonisolated struct WindowInFlight: Equatable, Sendable {
     let at: Date
 }
 
+/// The window the tracker docks to, as the main thread last published it for sweeps in progress (#55).
+nonisolated struct PublishedFront: Equatable, Sendable {
+    let number: Int
+    /// Its profile once known; nil for a private window, one whose profile can't be told, or one opened without a
+    /// switch (#87).
+    let profile: UUID?
+    /// False while its toolbar is being read: then the sweep's own read says which profile it's in, if it can.
+    let resolved: Bool
+
+    init(number: Int, profile: UUID?, resolved: Bool) {
+        self.number = number
+        self.profile = profile
+        self.resolved = resolved
+    }
+}
+
 /// What a change of profile does.
 nonisolated struct MinimizePlan: Equatable, Sendable {
     /// Windows to minimize, front to back.
@@ -270,8 +286,10 @@ nonisolated enum MinimizeRules {
     /// - **Used last:** each profile left behind notes its frontmost window, which was in front when it was
     ///   left. Only for `left`, or a profile with no window noted yet: a stray window of a profile left
     ///   earlier (one opened while Side Tabs wasn't running, say) doesn't take the mark.
-    /// - **Brought back:** the current profile's windows on the list, except `front`. Back to front, ending
-    ///   with the one used last. A window the user minimized isn't on the list, and stays minimized.
+    /// - **Brought back:** the current profile's windows on the list. Back to front, ending with the one used last,
+    ///   and then `front` if it's on the list and minimized: the user clicked a window that a sweep still minimized,
+    ///   and their click wins (#55). After a switch, its target is off the list or counts as open in flight. A
+    ///   window the user minimized isn't on the list, and stays minimized.
     ///
     /// `spare`: windows to leave alone for now, such as the window the Dock icon brought out while Side Tabs
     /// decides whether to close it.
@@ -289,7 +307,52 @@ nonisolated enum MinimizeRules {
         let minimized = Set(windows.filter(\.isMinimized).map(\.number))
         let own = list.windows.filter { $0.profile == current && $0.number != front && minimized.contains($0.number) }
         plan.restore = own.reversed().filter { !$0.usedLast }.map(\.number) + own.filter(\.usedLast).map(\.number)
+        if let front, minimized.contains(front), list.windows.contains(where: { $0.number == front && $0.profile == current }) {
+            plan.restore.append(front)
+        }
         return plan
+    }
+
+    // MARK: - The user's click wins (#55)
+
+    /// The window the tracker docks to, when it's another than the one docked when the sweep was asked for
+    /// (`dockedAtRequest`): one the user has brought forward since. A switch's sweep starts before the tracker has
+    /// followed Safari to the target, so the window docked at its request is the one being left, which it minimizes.
+    static func freshFront(_ published: PublishedFront?, dockedAtRequest: Int?) -> PublishedFront? {
+        guard let published, published.number != dockedAtRequest else { return nil }
+        return published
+    }
+
+    /// A sweep's step leaves the window the tracker docks to alone, once it's a fresh one (`freshFront`): it's in
+    /// front, whatever the plan said.
+    static func isSpared(_ number: Int, front: PublishedFront?) -> Bool {
+        front?.number == number
+    }
+
+    /// Whether a sweep for `current` stops before its next step: the fresh window in front (`freshFront`) is another
+    /// profile's, so the user has clicked it, and its change of profile sweeps next. Its profile is the published one once known, else
+    /// what the sweep read. A private window, or one whose profile can't be told, doesn't stop it.
+    static func frontStopsSweep(current: UUID, front: PublishedFront?, windows: [ProfileWindow]) -> Bool {
+        guard let front else { return false }
+        let profile = front.resolved ? front.profile : windows.first { $0.number == front.number }?.profile.profileID
+        guard let profile else { return false }
+        return profile != current
+    }
+
+    /// Whether a sweep raises its front window again after bringing windows back: only when Safari's main window is
+    /// one this sweep brought back, which came up over it. Never over a window the user clicked meanwhile.
+    static func raisesFront(_ front: Int, main: Int?, restored: Set<Int>) -> Bool {
+        guard let main, main != front else { return false }
+        return restored.contains(main)
+    }
+
+    /// Whether a window Safari says it has just created may be one opened behind the front one: not one on the list
+    /// or in flight, since a minimize seems to make Safari post a window-created notification. (A minimized one
+    /// isn't either; that takes a look at it.)
+    static func mayHaveOpenedBehind(_ number: Int, list: MinimizedList, inFlight: [Int: WindowInFlight], now: Date) -> Bool {
+        if list.contains(number) { return false }
+        if let flight = inFlight[number], now.timeIntervalSince(flight.at) < animationAllowance { return false }
+        return true
     }
 
     /// Turning the setting off: every window on the list that's still minimized comes back, back to front,

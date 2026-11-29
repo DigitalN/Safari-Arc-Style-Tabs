@@ -458,6 +458,79 @@ do {
     check(!DockIconRule.frontRulesOut(current: nil, frontProfile: work, frontShown: true), "no current profile: read")
 }
 
+// MARK: - The user's click wins (#55)
+
+do {
+    let now = Date()
+    // A switch from A to B: the tracker still docks to A1 when the switch's sweep is asked for, and its steps start
+    // before it has followed Safari to B1.
+    let a1 = 1, a2 = 2, b1 = 3
+    let windows = [window(b1, .profile(work)), window(a1, .profile(home)), window(a2, .profile(home))]
+    let atRequest = PublishedFront(number: a1, profile: home, resolved: true)
+    check(MinimizeRules.freshFront(atRequest, dockedAtRequest: a1) == nil, "the window docked when the sweep was asked for isn't a fresh front: it's the one being left")
+    check(!MinimizeRules.isSpared(a1, front: MinimizeRules.freshFront(atRequest, dockedAtRequest: a1)), "so the switch's sweep still minimizes it")
+    check(!MinimizeRules.frontStopsSweep(current: work, front: MinimizeRules.freshFront(atRequest, dockedAtRequest: a1), windows: windows),
+          "and it doesn't stop the switch's sweep")
+    let afterSwitch = MinimizeRules.plan(current: work, left: home, front: b1, windows: windows, list: MinimizedList())
+    check(afterSwitch.minimize == [a1, a2], "a sweep after a switch has the switch's target as its front window, and minimizes the window left")
+
+    // The tracker follows Safari to B1: same profile, nothing stops.
+    let followed = MinimizeRules.freshFront(PublishedFront(number: b1, profile: work, resolved: true), dockedAtRequest: a1)
+    check(followed?.number == b1 && !MinimizeRules.frontStopsSweep(current: work, front: followed, windows: windows),
+          "the switch's own window in front doesn't stop its sweep")
+
+    // The user clicks A2 while A1 shrinks.
+    let clicked = MinimizeRules.freshFront(PublishedFront(number: a2, profile: home, resolved: true), dockedAtRequest: a1)
+    check(MinimizeRules.isSpared(a2, front: clicked), "a step skips the window the tracker now docks to")
+    check(MinimizeRules.frontStopsSweep(current: work, front: clicked, windows: windows), "and the sweep stops: the window in front is another profile's")
+    let unread = MinimizeRules.freshFront(PublishedFront(number: a2, profile: nil, resolved: false), dockedAtRequest: a1)
+    check(MinimizeRules.frontStopsSweep(current: work, front: unread, windows: windows), "before its profile is read, the sweep's own read tells")
+    let privateFront = MinimizeRules.freshFront(PublishedFront(number: 9, profile: nil, resolved: true), dockedAtRequest: a1)
+    check(!MinimizeRules.frontStopsSweep(current: work, front: privateFront, windows: windows), "a private window in front doesn't stop it")
+    check(!MinimizeRules.frontStopsSweep(current: work, front: nil, windows: windows), "nor does nothing new in front")
+
+    // That change of profile, to A with A2 in front: A1, minimized a moment ago, comes back, and B1 goes.
+    var list = MinimizedList()
+    list.add(a1, uuid: nil, profile: home, usedLast: true)
+    let inFlight = [a1: WindowInFlight(minimized: true, at: now.addingTimeInterval(-0.2))]
+    let settled = MinimizeRules.settled([window(a2, .profile(home)), window(a1, .profile(home)), window(b1, .profile(work))], inFlight: inFlight, now: now)
+    let back = MinimizeRules.plan(current: home, left: work, front: a2, windows: settled, list: list)
+    check(back.restore == [a1] && back.minimize == [b1], "A1 comes back and B1 goes, without flipping between profiles")
+
+    // The clicked window landed in the Dock all the same: the change of profile brings it back.
+    var clickedList = MinimizedList()
+    clickedList.add(a2, uuid: nil, profile: home, usedLast: false)
+    clickedList.add(a1, uuid: nil, profile: home, usedLast: true)
+    let landed = [window(a2, .profile(home), minimized: true), window(a1, .profile(home), minimized: true), window(b1, .profile(work))]
+    let wins = MinimizeRules.plan(current: home, left: work, front: a2, windows: landed, list: clickedList)
+    check(wins.restore == [a1, a2], "the plan restores the front window when it's the current profile's, listed and minimized, last so it's on top")
+    check(!MinimizeRules.plan(current: home, left: work, front: a2, windows: landed, list: MinimizedList()).restore.contains(a2),
+          "but not a front window the user minimized themselves")
+    let switchTarget = MinimizeRules.settled(landed, inFlight: [a2: WindowInFlight(minimized: false, at: now.addingTimeInterval(-0.1))], now: now)
+    check(!MinimizeRules.plan(current: home, left: work, front: a2, windows: switchTarget, list: clickedList).restore.contains(a2),
+          "nor a switch's target whose un-minimize is in flight: it isn't brought back twice")
+
+    // raiseFront: only over a window this sweep brought back.
+    check(MinimizeRules.raisesFront(a2, main: a1, restored: [a1]), "the front window is raised over a window the sweep brought back")
+    check(!MinimizeRules.raisesFront(a2, main: b1, restored: [a1]), "never over a window the user clicked meanwhile")
+    check(!MinimizeRules.raisesFront(a2, main: a2, restored: [a1]) && !MinimizeRules.raisesFront(a2, main: nil, restored: [a1]),
+          "nor when it's in front already, or Safari doesn't say")
+
+    // windowAppeared: a window on the list or in flight didn't open behind; Safari posts window-created for minimizes.
+    check(!MinimizeRules.mayHaveOpenedBehind(a1, list: list, inFlight: [:], now: now), "a window on the list didn't open behind")
+    check(!MinimizeRules.mayHaveOpenedBehind(b1, list: MinimizedList(), inFlight: [b1: WindowInFlight(minimized: true, at: now.addingTimeInterval(-0.3))], now: now),
+          "nor one in flight")
+    check(MinimizeRules.mayHaveOpenedBehind(7, list: list, inFlight: inFlight, now: now), "a new window may have")
+
+    // A switch's wait for its window (#55).
+    check(ProfileRules.switchWait(main: b1, target: b1, dockedAtClick: a1, raisedAgain: false) == .landed, "the target main: done")
+    check(ProfileRules.switchWait(main: a1, target: b1, dockedAtClick: a1, raisedAgain: false) == .raiseAgain,
+          "the window docked at the click back in front: the target is raised over it once more, right away")
+    check(ProfileRules.switchWait(main: a1, target: b1, dockedAtClick: a1, raisedAgain: true) == .wait, "only once")
+    check(ProfileRules.switchWait(main: a2, target: b1, dockedAtClick: a1, raisedAgain: false) == .lost,
+          "any other window in front is the user's click, which wins: the switch counts as not done")
+}
+
 if failures > 0 {
     print("\(failures) minimize check(s) failed")
     exit(1)

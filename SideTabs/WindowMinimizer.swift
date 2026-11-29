@@ -35,6 +35,9 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
         let completion: @Sendable (Outcome) -> Void
         /// Windows to leave alone: the Dock icon's new window, while Side Tabs decides whether to close it.
         var spare: Set<Int> = []
+        /// The window the tracker docked to when the sweep was asked for (#55): a window docked to after that is one
+        /// the user brought forward, which the steps leave alone and which stops the sweep if it's another profile's.
+        var dockedAtRequest: Int?
     }
 
     /// What a sweep did, for the log and the Dock icon rule.
@@ -46,6 +49,8 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
         var restored: [UUID] = []
         /// Windows Safari didn't minimize or bring back: the next change tries again.
         var notMinimized = 0
+        /// Windows left open because they were in front when their step came: the user clicked them (#55).
+        var spared = 0
         var notRestored = 0
         /// Windows that came off the list before the sweep: closed, or brought back by the user.
         var closed = 0
@@ -83,6 +88,9 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
     /// For the sets and the look before each, with `setTimeout`.
     private let setQuery = AXQuery(timeout: WindowMinimizer.setTimeout)
     private let latest = OSAllocatedUnfairLock(initialState: 0)
+    /// The window the tracker docks to, published from the main thread as soon as the tracker has read it (#55),
+    /// without waiting for anything on the reader's queue.
+    private let front = OSAllocatedUnfairLock<PublishedFront?>(initialState: nil)
     private let log = Logger(subsystem: SideTabsBridge.appBundleIdentifier, category: "profiles")
 
     // Only used on `reader.queue`.
@@ -118,6 +126,22 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
 
     func isLatest(_ generation: Int) -> Bool {
         latest.withLock { $0 } == generation
+    }
+
+    // MARK: - The front window (#55)
+
+    /// The window the tracker docks to now, for the steps of a sweep in progress: never minimized, and when it's
+    /// another profile's, the sweep stops. Any thread; MinimizeOtherProfiles calls it on the main thread when the
+    /// tracker docks to another window (`resolved` false) and again once its profile is known.
+    func publishFront(_ published: PublishedFront?) {
+        let changed = front.withLock { value -> Bool in
+            defer { value = published }
+            return value != published
+        }
+        if changed {
+            let what = published.map { "window \($0.number), \($0.resolved ? ($0.profile == nil ? "no profile" : "its profile known") : "its profile being read")" } ?? "none"
+            log.info("the front window for sweeps: \(what, privacy: .public)")
+        }
     }
 
     // MARK: - The list
@@ -162,6 +186,23 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
               state[0] as? Bool != true, state[1] as? Bool != true,
               let button = query.element(window, kAXCloseButtonAttribute) else { return false }
         return query.perform(button, kAXPressAction) == .success
+    }
+
+    /// Whether window `number`, which Safari says it has just created, is a new window open behind the front one
+    /// (#55): not one on the list or in flight (a minimize seems to make Safari post a window-created notification),
+    /// and not minimized. Call on `reader.queue`.
+    func isNewOpenWindow(_ number: Int, application: AXUIElement) -> Bool {
+        guard MinimizeRules.mayHaveOpenedBehind(number, list: list, inFlight: inFlight, now: Date()) else {
+            log.info("window \(number) was reported created, but it's \(self.list.contains(number) ? "on the list" : "in flight", privacy: .public): not a window opened behind")
+            return false
+        }
+        query.clearTimedOut()
+        guard let window = query.elements(application, kAXWindowsAttribute).first(where: { reader.number(of: $0) == number }) else { return false }
+        let isNew = query.bool(window, kAXMinimizedAttribute) == false
+        if !isNew {
+            log.info("window \(number) was reported created, but it's minimized or Safari didn't say: not a window opened behind")
+        }
+        return isNew
     }
 
     /// Whether Side Tabs brought this window back a moment ago (a switch's target, or a sweep's), so its coming
@@ -282,6 +323,17 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
         /// When the last un-minimize was sent: the front window is raised again only once they've landed (#51).
         var lastRestoreAt: Date?
         var waitedForLanding = false
+        /// The windows this sweep brought back: the front window is raised again only over one of these (#55).
+        var restoredNumbers: Set<Int> = []
+        /// The profile the sweep is for: it stops when the window in front turns out to be another's (#55). Nil when
+        /// turning the setting off.
+        let current: UUID?
+        let dockedAtRequest: Int?
+
+        /// The window docked to since the sweep was asked for, if any (MinimizeRules.freshFront).
+        func freshFront(_ published: PublishedFront?) -> PublishedFront? {
+            MinimizeRules.freshFront(published, dockedAtRequest: dockedAtRequest)
+        }
 
         mutating func setMinimized(_ number: Int, _ minimized: Bool) {
             guard let index = windows.firstIndex(where: { $0.number == number }) else { return }
@@ -310,7 +362,8 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
             steps.append(.raiseFront(front))
         }
         run(Run(steps: steps, application: sweep.application, elements: read.elements, windows: windows, generation: generation,
-                started: started, outcome: outcome, clearsList: false, completion: sweep.completion))
+                started: started, outcome: outcome, clearsList: false, completion: sweep.completion, current: sweep.current,
+                dockedAtRequest: sweep.dockedAtRequest))
     }
 
     /// Turning the setting off: every window on the list comes back at its own spot, behind Safari's front
@@ -335,7 +388,7 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
             steps.append(.raiseFront(front))
         }
         run(Run(steps: steps, application: application, elements: read.elements, windows: windows, generation: generation,
-                started: started, outcome: outcome, clearsList: true, completion: completion))
+                started: started, outcome: outcome, clearsList: true, completion: completion, current: nil, dockedAtRequest: nil))
     }
 
     /// Safari's windows as they will be once the animations Side Tabs started are over.
@@ -379,6 +432,14 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
             finish(run)
             return
         }
+        if let current = run.current,
+           MinimizeRules.frontStopsSweep(current: current, front: run.freshFront(front.withLock({ $0 })), windows: run.windows) {
+            // The window in front is another profile's: the user clicked it, and its change of profile sweeps
+            // next. This one stops as a supersede would (#55).
+            run.outcome.superseded = true
+            finish(run)
+            return
+        }
         if case .raiseFront = run.steps[run.next], !run.waitedForLanding, let sent = run.lastRestoreAt {
             // The un-minimizes went out without waiting for their animations: raise once they've landed (#51).
             run.waitedForLanding = true
@@ -409,7 +470,16 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
             guard let element = run.elements[number],
                   let window = run.windows.first(where: { $0.number == number }),
                   let profile = window.profile.profileID else { return }
+            if MinimizeRules.isSpared(number, front: run.freshFront(front.withLock({ $0 }))) {
+                // The tracker docks to it: it's in front now (#55).
+                log.info("window \(number) is the front window at its step: left open")
+                run.outcome.spared += 1
+                return
+            }
             switch setMinimized(true, element, number: number, application: run.application) {
+            case .spared:
+                log.info("window \(number) is Safari's main window at its step: left open")
+                run.outcome.spared += 1
             case .sent(let answered):
                 if !answered { run.outcome.unanswered += 1 }
                 inFlight[number] = WindowInFlight(minimized: true, at: Date())
@@ -429,6 +499,7 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
             case .sent(let answered):
                 inFlight[number] = WindowInFlight(minimized: false, at: Date())
                 run.lastRestoreAt = Date()
+                run.restoredNumbers.insert(number)
                 if answered {
                     var updated = list
                     updated.remove(number)
@@ -446,6 +517,8 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
                 updated.remove(number)
                 setList(updated)
                 run.setMinimized(number, false)
+            case .spared:
+                break
             case .lateMinimize:
                 // Side Tabs minimized it a moment ago, and it reads as open: its minimize may still land. It stays
                 // on the list, and is looked at again once the animation is over (#53).
@@ -457,9 +530,9 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
         case .raiseFront(let number):
             guard let element = run.elements[number] else { return }
             query.clearTimedOut()
-            if let main = query.element(run.application, kAXMainWindowAttribute), reader.number(of: main) == number {
-                return
-            }
+            // Only over a window this sweep brought back: never over one the user clicked meanwhile (#55).
+            let main = query.element(run.application, kAXMainWindowAttribute).flatMap { reader.number(of: $0) }
+            guard MinimizeRules.raisesFront(number, main: main, restored: run.restoredNumbers) else { return }
             // Within Safari only: Safari isn't brought forward, since the user may be elsewhere (in Side
             // Tabs' Settings, turning the setting off).
             query.perform(element, kAXRaiseAction)
@@ -475,6 +548,9 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
         case already
         /// An un-minimize of a window that reads as open while its minimize may still land (#53).
         case lateMinimize
+        /// A minimize of Safari's main window: the user clicked it since the plan was made (#55). Left open, and not
+        /// put on the list.
+        case spared
         case failed
     }
 
@@ -483,15 +559,17 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
     /// set sent a moment ago), the set goes out anyway, on the sweep's own read.
     private func setMinimized(_ minimized: Bool, _ window: AXUIElement, number: Int, application: AXUIElement) -> StepResult {
         setQuery.clearTimedOut()
-        let state = setQuery.copyMultiple(window, [kAXMinimizedAttribute, "AXFullScreen"])
+        // Whether it's main in the same round trip: the user may have clicked it since the plan was made (#55).
+        let state = setQuery.copyMultiple(window, [kAXMinimizedAttribute, "AXFullScreen", kAXMainAttribute])
         if state == nil, !setQuery.timedOut {
             // Closed: the next change tries again.
             return .failed
         }
-        if let state, state.count == 2 {
+        if let state, state.count == 3 {
             let isMinimized = state[0] as? Bool ?? false
             if minimized {
                 if isMinimized || state[1] as? Bool == true { return .already }
+                if state[2] as? Bool == true { return .spared }
             } else {
                 switch MinimizeRules.restoreLook(number, minimizedNow: isMinimized, inFlight: inFlight, now: Date()) {
                 case .send: break

@@ -52,6 +52,10 @@ final class MinimizeOtherProfiles {
         let reason: MinimizeReason
         /// For the Dock icon: the window macOS brought out, whose change is applied if the switch fails.
         let broughtOut: Front?
+        /// The window the tracker docked to at the click (#55).
+        let dockedAtClick: Int?
+        /// It sweeps itself once its window is main.
+        let sweeps: Bool
     }
     private var switchInFlight: SwitchInFlight?
     private var switchToken = 0
@@ -291,9 +295,30 @@ final class MinimizeOtherProfiles {
         reconsiderFront()
     }
 
+    /// The tracker docks to another window, whose profile is being read: sweeps in progress leave it alone from now
+    /// on, and stop once it turns out to be another profile's (#55).
+    func dockedWindowIs(number: Int?) {
+        minimizer.publishFront(number.map { PublishedFront(number: $0, profile: nil, resolved: false) })
+    }
+
+    /// The window the tracker docks to now, for a sweep's front window (#55): fresher than `lastFront`, which waits
+    /// for the docked window's profile.
+    private var trackerFront: Int? {
+        tracker.window.flatMap { tracker.windowNumber(of: $0) }
+    }
+
     /// The docked window's profile, once read: `id` is nil for a private window, one whose profile can't be
     /// told, or no window. `isFinal`: not a toolbar Safari hasn't answered for yet.
     func frontResolved(_ id: UUID?, number: Int?, isFinal: Bool) {
+        // For sweeps in progress (#55), once any claim of a window opened without a switch (#87) below is made.
+        defer {
+            if let number {
+                let profile = exemption.isExempt(number) ? nil : id
+                minimizer.publishFront(PublishedFront(number: number, profile: profile, resolved: isFinal))
+            } else {
+                minimizer.publishFront(nil)
+            }
+        }
         guard isFinal else { return }
         let front = Front(number: number, profile: id)
         guard front != lastFront else { return }
@@ -377,7 +402,8 @@ final class MinimizeOtherProfiles {
         sweptFor = current
         noteOwnSets()
         let generation = minimizer.supersede()
-        let sweep = makeSweep(reason, current: current, left: left, front: lastFront?.number, application: app.element)
+        // The window the tracker docks to now, not `lastFront`, which lags behind the reader's queue (#55).
+        let sweep = makeSweep(reason, current: current, left: left, front: trackerFront, application: app.element)
         let minimizer = minimizer
         reader.queue.async { minimizer.sweep(sweep, generation: generation) }
     }
@@ -404,7 +430,8 @@ final class MinimizeOtherProfiles {
                 }
             },
             // The Dock icon's new window waits to be closed or minimized.
-            spare: blankCandidate.map { [$0.number] } ?? []
+            spare: blankCandidate.map { [$0.number] } ?? [],
+            dockedAtRequest: trackerFront
         )
     }
 
@@ -436,6 +463,7 @@ final class MinimizeOtherProfiles {
         if outcome.broughtBackByUser > 0 { notes.append("\(outcome.broughtBackByUser) on the list the user brought back") }
         if outcome.notMinimized > 0 { notes.append("\(outcome.notMinimized) didn't minimize") }
         if outcome.notRestored > 0 { notes.append("\(outcome.notRestored) didn't come back") }
+        if outcome.spared > 0 { notes.append("\(outcome.spared) left open: in front when their turn came") }
         if outcome.unanswered > 0 { notes.append("Safari didn't answer \(outcome.unanswered) set(s) within \(Int(WindowMinimizer.setTimeout * 1000)) ms, which count as sent") }
         if outcome.lateMinimizes > 0 { notes.append("\(outcome.lateMinimizes) on the list read as open while their minimize may still land: looking again") }
         if outcome.raisedFrontAgain { notes.append("raised the front window again") }
@@ -460,14 +488,16 @@ final class MinimizeOtherProfiles {
     /// A switch to `profile` is starting (a button, the dropdown, the Dock icon, a closed tab reopening): what
     /// it sweeps once its window is main, with the generation, and a token for `switchFinished`. No sweep with
     /// the setting off, or while Safari starts.
-    func switchStarting(to profile: UUID, reason: MinimizeReason) -> (sweep: WindowMinimizer.Sweep?, generation: Int, token: Int) {
+    func switchStarting(to profile: UUID, reason: MinimizeReason, dockedAtClick: Int?) -> (sweep: WindowMinimizer.Sweep?, generation: Int, token: Int) {
         // A switch is a change: a sweep in progress stops before its next window.
         let generation = minimizer.supersede()
         switchToken += 1
         let left = reason == .dockIcon ? nil : currentProfileID
         let broughtOut = reason == .dockIcon ? lastFront : nil
-        switchInFlight = SwitchInFlight(token: switchToken, profile: profile, left: left, reason: reason, broughtOut: broughtOut)
-        guard isOn, !safariStarting, let app = host.application else {
+        let sweeps = isOn && !safariStarting && host.application != nil
+        switchInFlight = SwitchInFlight(token: switchToken, profile: profile, left: left, reason: reason, broughtOut: broughtOut,
+                                        dockedAtClick: dockedAtClick, sweeps: sweeps)
+        guard sweeps, let app = host.application else {
             return (nil, generation, switchToken)
         }
         sweptFor = profile
@@ -477,10 +507,32 @@ final class MinimizeOtherProfiles {
     }
 
     /// A switch is done. Once its window was in front, its profile is current. A change made meanwhile, or a
-    /// switch that didn't get its window in front, is swept for now.
-    func switchFinished(token: Int, profile: UUID, succeeded: Bool) {
+    /// switch that didn't get its window in front, is swept for now. `front`: the switch's window.
+    ///
+    /// The user's click wins (#55): if the tracker docks to another profile's window that's neither the switch's
+    /// nor the one docked at the click, the user brought it forward meanwhile. The switch then counts as not done,
+    /// and the current profile follows that window.
+    func switchFinished(token: Int, profile: UUID, succeeded: Bool, front: Int? = nil) {
         guard let inFlight = switchInFlight, inFlight.token == token else { return }
         switchInFlight = nil
+        var succeeded = succeeded
+        if succeeded, let docked = host.dockedFront, let number = docked.number, number != front, number != inFlight.dockedAtClick,
+           let clicked = docked.profile, clicked != profile {
+            log.notice("a window of profile \(self.position(clicked), privacy: .public) came to the front during the switch: the user's click wins")
+            succeeded = false
+            if currentProfileID != clicked {
+                let left = currentProfileID
+                currentProfileID = clicked
+                if isOn {
+                    log.notice("the current profile is now \(self.position(clicked), privacy: .public) (was \(left.map(self.position) ?? "none", privacy: .public))")
+                    scheduleSave()
+                }
+            }
+        } else if succeeded, inFlight.sweeps, deferred != nil {
+            // The switch's own sweep, with its window in front, covers what waited meanwhile: another sweep now would
+            // stop it, and take the window being left for the front one (#55).
+            deferred = nil
+        }
         if succeeded {
             if currentProfileID != profile {
                 let left = currentProfileID
@@ -553,10 +605,21 @@ final class MinimizeOtherProfiles {
         if exemption.claims(number: number, profile: profile.profileID, at: Date()) { return }
         guard isOn, let number, let id = profile.profileID, id != currentProfileID else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + ProfileReader.settleTime) { [weak self] in
-            guard let self, self.isOn, self.lastFront?.number != number, self.currentProfileID != id,
-                  !self.exemption.isExempt(number) else { return }
-            self.log.notice("a window of profile \(self.position(id), privacy: .public) opened behind the front one")
-            self.wantSweep(.openedBehind, left: nil)
+            guard let self, self.isOn, self.lastFront?.number != number, self.trackerFront != number, self.currentProfileID != id,
+                  !self.exemption.isExempt(number), let app = self.host.application else { return }
+            // Not a window on the list or in flight, nor a minimized one: a minimize seems to make Safari post a
+            // window-created notification (#55).
+            let minimizer = self.minimizer
+            self.reader.queue.async { [weak self] in
+                guard minimizer.isNewOpenWindow(number, application: app.element) else { return }
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self, self.isOn, self.trackerFront != number, self.currentProfileID != id else { return }
+                        self.log.notice("a window of profile \(self.position(id), privacy: .public) opened behind the front one")
+                        self.wantSweep(.openedBehind, left: nil)
+                    }
+                }
+            }
         }
     }
 

@@ -507,6 +507,8 @@ final class SafariProfiles {
         minimizing.dockedWindowChanging(from: tracker.previousReading, profile: dockedResolved ? dockedProfileID : nil)
         let window = tracker.window
         dockedWindow = window
+        // Sweeps in progress leave it alone from now on, before its profile is read (#55).
+        minimizing.dockedWindowIs(number: window.flatMap { tracker.windowNumber(of: $0) })
         // A window just docked may be one Safari restored without telling its copy (#82).
         store.dockedWindowChanged()
         dockedNumber = nil
@@ -894,7 +896,8 @@ final class SafariProfiles {
             resolve: makeResolver()
         )
         request.pageTitle = swipe?.pageTitle
-        let sweepStart = minimizing.switchStarting(to: profile.id, reason: reason)
+        request.dockedAtClick = docked.flatMap { tracker.windowNumber(of: $0) }
+        let sweepStart = minimizing.switchStarting(to: profile.id, reason: reason, dockedAtClick: request.dockedAtClick)
         request.sweep = sweepStart.sweep
         request.sweepGeneration = sweepStart.generation
         // What the sidebar shows while the window comes in (#44): only for the buttons, the dropdown and a closed
@@ -922,8 +925,11 @@ final class SafariProfiles {
                     guard let self else { return }
                     self.switchFinished(outcome, pending: pending, position: position, since: since)
                     let succeeded: Bool
+                    var front: Int?
                     switch outcome {
-                    case .raised, .opened: succeeded = true
+                    case .raised(_, _, let window), .opened(_, let window):
+                        succeeded = true
+                        front = window
                     case .menuOutOfDate, .superseded, .failed: succeeded = false
                     }
                     if case .superseded = outcome {
@@ -931,7 +937,7 @@ final class SafariProfiles {
                     } else if !succeeded, self.store.switchPreview?.id == previewID {
                         self.store.endSwitchPreview(because: "the switch didn't work")
                     }
-                    self.minimizing.switchFinished(token: sweepStart.token, profile: profileID, succeeded: succeeded)
+                    self.minimizing.switchFinished(token: sweepStart.token, profile: profileID, succeeded: succeeded, front: front)
                     then?(succeeded)
                 }
             }
@@ -974,13 +980,13 @@ final class SafariProfiles {
     /// `since`: what the times are from, for the log.
     private func switchFinished(_ outcome: ProfileSwitcher.Outcome, pending: PendingSwitch, position: Int, since: String) {
         switch outcome {
-        case .raised(let milliseconds, let minimized):
+        case .raised(let milliseconds, let minimized, _):
             log.notice("switched to profile \(self.logPlace(position), privacy: .public): its window was Safari's main window \(milliseconds) ms after \(since, privacy: .public)\(minimized ? " (it was minimized)" : "", privacy: .public)")
             if minimized {
                 // How long a minimized window takes to land, for the next fade (#44).
                 arrivalEstimate = SwitchPreviewRules.arrivalEstimate(after: arrivalEstimate, measured: Double(milliseconds) / 1000)
             }
-        case .opened(let milliseconds):
+        case .opened(let milliseconds, _):
             log.notice("switched to profile \(self.logPlace(position), privacy: .public): it had no window; a new one appeared \(milliseconds) ms after \(since, privacy: .public)")
         case .superseded:
             break
