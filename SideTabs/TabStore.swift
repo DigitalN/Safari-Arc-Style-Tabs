@@ -2979,6 +2979,86 @@ final class TabStore {
         /// (#25). Optional, so a file saved before there were any still loads.
         var bookmarkTabs: [BookmarkTabs.Saved]?
         var instances: [String]?
+
+        private enum CodingKeys: String, CodingKey {
+            case cleanup, bookmarks, favorites, pinned, pinnedTree, names, orphanNames, bookmarkTabs, instances
+        }
+
+        init(cleanup: TabCleanup.Saved?, bookmarks: [Bookmark], favorites: [String: [Bookmark]]?, pinned: [String: [Bookmark]]?,
+             pinnedTree: [String: [PinnedNode]]?, names: [SavedName], orphanNames: [String: String],
+             bookmarkTabs: [BookmarkTabs.Saved]?, instances: [String]?) {
+            self.cleanup = cleanup
+            self.bookmarks = bookmarks
+            self.favorites = favorites
+            self.pinned = pinned
+            self.pinnedTree = pinnedTree
+            self.names = names
+            self.orphanNames = orphanNames
+            self.bookmarkTabs = bookmarkTabs
+            self.instances = instances
+        }
+
+        /// Read key by key and entry by entry (#59), down to each node of the Pinned trees: what can't be read is
+        /// left out and noted in the read's report (`SavedFile`), never the whole file. A missing key loads as empty.
+        /// A newer key that can't be read falls back to its older twin, which every save still writes: `pinnedTree`
+        /// to the flat `pinned` (the items kept, the folders lost), and `favorites` to `bookmarks`, for the whole key
+        /// or one profile's list.
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            let report = decoder.savedFileReport
+            cleanup = container.lenient(TabCleanup.Saved.self, forKey: .cleanup, report: report)
+            let bookmarks = container.lenientList(Bookmark.self, forKey: .bookmarks, report: report) ?? []
+            self.bookmarks = bookmarks
+            let favoritesRead = container.lenient(LenientDictionary<LenientList<Bookmark>>.self, forKey: .favorites, report: report)
+            favorites = favoritesRead.map { read in
+                var lists = read.values.mapValues(\.elements)
+                let defaultKey = ProfileKey.defaultProfile.rawValue
+                if read.unreadable.contains(defaultKey) {
+                    lists[defaultKey] = bookmarks
+                }
+                return lists
+            }
+            let pinned = container.lenient(LenientDictionary<LenientList<Bookmark>>.self, forKey: .pinned, report: report)?.values.mapValues(\.elements)
+            self.pinned = pinned
+            let treeRead = container.lenient(LenientDictionary<LenientList<PinnedNode>>.self, forKey: .pinnedTree, report: report)
+            pinnedTree = treeRead.map { read in
+                var trees = read.values.mapValues(\.elements)
+                for profile in read.unreadable {
+                    trees[profile] = (pinned?[profile] ?? []).map(PinnedNode.bookmark)
+                }
+                return trees
+            }
+            names = container.lenientList(SavedName.self, forKey: .names, report: report) ?? []
+            orphanNames = container.lenient(LenientDictionary<String>.self, forKey: .orphanNames, report: report)?.values ?? [:]
+            bookmarkTabs = container.lenientList(BookmarkTabs.Saved.self, forKey: .bookmarkTabs, report: report)
+            instances = container.lenientList(String.self, forKey: .instances, report: report)
+
+            guard let report else { return }
+            report.noteCount("bookmarks", bookmarks.count)
+            report.noteCount("favorites", favorites?.values.map(\.count).reduce(0, +) ?? 0)
+            report.noteCount("pinned", pinned?.values.map(\.count).reduce(0, +) ?? 0)
+            report.noteCount("pinnedTree", pinnedTree?.values.map { $0.allIds.count }.reduce(0, +) ?? 0)
+            report.noteCount("names", names.count)
+            report.noteCount("orphanNames", orphanNames.count)
+            report.noteCount("bookmarkTabs", bookmarkTabs?.count ?? 0)
+            report.noteCount("instances", instances?.count ?? 0)
+            report.noteCount("cleanup.lastViewed", cleanup?.lastViewed.count ?? 0)
+            report.noteCount("cleanup.closedTabs", cleanup?.closedTabs.count ?? 0)
+        }
+
+        /// Every key, every time, empty rather than left out (#59), so a version that needs one still reads the file.
+        func encode(to encoder: Encoder) throws {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(cleanup ?? TabCleanup.Saved(lastViewed: [], closedTabs: [], savedAt: nil), forKey: .cleanup)
+            try container.encode(bookmarks, forKey: .bookmarks)
+            try container.encode(favorites ?? [:], forKey: .favorites)
+            try container.encode(pinned ?? [:], forKey: .pinned)
+            try container.encode(pinnedTree ?? [:], forKey: .pinnedTree)
+            try container.encode(names, forKey: .names)
+            try container.encode(orphanNames, forKey: .orphanNames)
+            try container.encode(bookmarkTabs ?? [], forKey: .bookmarkTabs)
+            try container.encode(instances ?? [], forKey: .instances)
+        }
     }
 
     // MARK: - Importing from Arc (#87)
@@ -3004,9 +3084,10 @@ final class TabStore {
         return base.appending(path: "Side Tabs", directoryHint: .isDirectory).appending(path: "state.json")
     }
 
+    /// Reads state.json leniently, and copies it to state.json.bak when nothing was dropped; a file that couldn't be
+    /// read whole is copied aside before the first save over it (`SavedFile`, #59).
     private func load() {
-        guard let data = try? Data(contentsOf: stateURL),
-              let state = try? JSONDecoder().decode(SavedState.self, from: data) else { return }
+        guard let state = SavedFile.load(SavedState.self, from: stateURL, rollingBackup: true).value else { return }
         cleanup.restore(state.cleanup)
         bookmarkLists = BookmarkLists(favorites: state.favorites, bookmarks: state.bookmarks, pinned: state.pinned ?? [:], pinnedTree: state.pinnedTree)
         orphanNames = state.orphanNames
@@ -3039,11 +3120,10 @@ final class TabStore {
             instances: bookmarkTabs.savedInstances
         )
         do {
-            let url = stateURL
-            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            try encoder.encode(state).write(to: url, options: .atomic)
+            // Through SavedFile, which first copies aside a file this launch couldn't read whole, the quit's save too.
+            try SavedFile.write(encoder.encode(state), to: stateURL)
         } catch {
             NSLog("Side Tabs: could not save state: \(error)")
         }

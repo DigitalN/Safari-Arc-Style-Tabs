@@ -626,6 +626,83 @@ do {
     check(ProfilesFile.load(from: url).isEmpty, "a damaged file: no profiles, nothing breaks")
 }
 
+// MARK: - A profiles.json this build can't read whole (#59)
+
+// One profile this build couldn't read used to lose every profile, and with them the user's order. Now each profile
+// is read on its own, and a file read with anything left out, or not at all, is copied aside before the first save.
+do {
+    let folder = FileManager.default.temporaryDirectory.appending(path: "profile-file-checks-\(UUID().uuidString)")
+    try! FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    /// The copies set aside for the file at `url`.
+    func asides(of url: URL) -> [URL] {
+        let stem = String(url.lastPathComponent.dropLast(5))
+        let all = (try? FileManager.default.contentsOfDirectory(at: url.deletingLastPathComponent(), includingPropertiesForKeys: nil)) ?? []
+        return all.filter { $0.lastPathComponent.hasPrefix("\(stem) unreadable ") && $0.pathExtension == "json" }
+    }
+    var files = 0
+    func place(_ object: Any, _ stem: String) -> URL {
+        files += 1
+        let url = folder.appending(path: "\(stem)-\(files).json")
+        let data = (object as? Data) ?? (try! JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys]))
+        try! data.write(to: url)
+        return url
+    }
+    let ids = (0..<3).map { _ in UUID() }
+    func profile(_ i: Int) -> [String: Any] {
+        ["id": ids[i].uuidString, "name": "P\(i)", "isDefault": i == 0, "symbol": "star", "key": i == 0 ? "default" : UUID().uuidString]
+    }
+    func good() -> [String: Any] {
+        ["profiles": [profile(0), profile(1), profile(2)],
+         "order": [["id": ids[2].uuidString], ["id": ids[0].uuidString, "key": "default"], ["id": ids[1].uuidString]]]
+    }
+
+    let goodURL = place(good(), "profiles")
+    let fromGood = ProfilesFile.read(from: goodURL)
+    check(fromGood.profiles.map(\.id) == ids && fromGood.order?.map(\.id) == [ids[2], ids[0], ids[1]], "a good profiles.json loads whole")
+    try? ProfilesFile.save(fromGood.profiles, order: fromGood.order, to: goodURL)
+    check(asides(of: goodURL).isEmpty, "and is never copied aside")
+
+    var file = good()
+    var list = file["profiles"] as! [[String: Any]]
+    list[1]["isDefault"] = "no"
+    file["profiles"] = list
+    let badURL = place(file, "profiles")
+    let badBytes = try! Data(contentsOf: badURL)
+    let fromBad = ProfilesFile.read(from: badURL)
+    check(fromBad.profiles.map(\.id) == [ids[0], ids[2]], "one bad profile keeps the others")
+    check(ProfileOrder.merged(fromBad.order, with: fromBad.profiles)?.map(\.id) == [ids[2], ids[0]], "and their order")
+    check(asides(of: badURL).isEmpty, "nothing is copied before a save")
+    try? ProfilesFile.save(fromBad.profiles, order: fromBad.order, to: badURL)
+    check(asides(of: badURL).count == 1 && asides(of: badURL).first.flatMap { try? Data(contentsOf: $0) } == badBytes
+          && asides(of: badURL).first?.lastPathComponent.hasPrefix("profiles-\(files) unreadable ") == true,
+          "the first save copies the file aside as it was, as profiles unreadable <date>.json")
+    check(ProfilesFile.read(from: badURL).profiles.count == 2, "then saves what it read")
+    try? ProfilesFile.save(fromBad.profiles, order: fromBad.order, to: badURL)
+    check(asides(of: badURL).count == 1, "later saves don't copy it again")
+
+    file = good()
+    file["profiles"] = 5
+    let noProfilesURL = place(file, "profiles")
+    let fromNoProfiles = ProfilesFile.read(from: noProfilesURL)
+    check(fromNoProfiles.profiles.isEmpty && fromNoProfiles.order?.count == 3, "profiles that aren't a list lose only the profiles")
+    try? ProfilesFile.save([], order: fromNoProfiles.order, to: noProfilesURL)
+    check(asides(of: noProfilesURL).count == 1, "and the file is copied aside before it's saved over")
+
+    let unreadableURL = place(Data("{ \"profiles\": [".utf8), "profiles")
+    check(ProfilesFile.read(from: unreadableURL).profiles.isEmpty, "an unparseable profiles.json reads as no profiles")
+    try? ProfilesFile.save([], to: unreadableURL)
+    check(asides(of: unreadableURL).first.flatMap { try? Data(contentsOf: $0) } == Data("{ \"profiles\": [".utf8),
+          "and is copied aside before it's saved over")
+
+    let missingURL = folder.appending(path: "missing-profiles.json")
+    check(ProfilesFile.read(from: missingURL).profiles.isEmpty, "no file: no profiles")
+    try? ProfilesFile.save(fromGood.profiles, to: missingURL)
+    check(asides(of: missingURL).isEmpty, "a missing file makes no copy aside")
+    let saved = (try? JSONSerialization.jsonObject(with: Data(contentsOf: missingURL))) as? [String: Any] ?? [:]
+    check(Set(saved.keys) == ["profiles", "order"], "every key is saved, an order not chosen yet as null")
+}
+
 // MARK: - The user's order of the buttons (#88)
 
 do {
@@ -856,7 +933,8 @@ do {
     }
     try? ProfilesFile.save(safari, to: url)
     let text = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
-    check(ProfilesFile.read(from: url).order == nil && !text.contains("\"order\""), "without an order, the key is left out")
+    check(ProfilesFile.read(from: url).order == nil && text.contains("\"order\" : null"),
+          "without an order, the key is still written (#59), as null, and reads back as no order")
 }
 
 // MARK: - Where the buttons go in the bottom bar, and when the dropdown takes over (#39)

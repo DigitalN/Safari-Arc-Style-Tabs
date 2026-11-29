@@ -20,6 +20,20 @@ struct PinnedFolder: Codable, Equatable, Identifiable {
     }
 }
 
+extension PinnedFolder {
+    /// Read leniently (#59): a folder needs its id and name, but whether it's open and each of its children are read
+    /// one by one, so a folder doesn't lose what's inside it to one entry this build can't read. A missing or
+    /// unreadable `open` loads closed, and is noted in the read's report like a child left out.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let report = decoder.savedFileReport
+        id = try container.decode(UUID.self, forKey: .id)
+        name = try container.decode(String.self, forKey: .name)
+        isOpen = container.lenient(Bool.self, forKey: .isOpen, report: report, expected: true) ?? false
+        children = container.lenient(LenientList<PinnedNode>.self, forKey: .children, report: report, expected: true)?.elements ?? []
+    }
+}
+
 /// An entry in a Pinned list: a pinned item or a folder.
 enum PinnedNode: Equatable, Identifiable {
     case bookmark(Bookmark)
@@ -39,6 +53,7 @@ extension PinnedNode: Codable {
         case bookmark, folder
     }
 
+    /// A node of a kind this build doesn't know (neither key) throws, and a lenient list leaves it out (#59).
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         if let folder = try container.decodeIfPresent(PinnedFolder.self, forKey: .folder) {

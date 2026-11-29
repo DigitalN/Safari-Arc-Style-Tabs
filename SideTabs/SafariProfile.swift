@@ -331,20 +331,36 @@ extension ProfileList {
 nonisolated struct ProfilesFile: Codable, Equatable {
     /// In Safari's order.
     var profiles: [SafariProfile]
-    /// The order the user put the profiles in (#88, ProfileOrder). Left out of the file until the user moves a
-    /// profile, and optional so a version without it still reads the file. Read leniently: a damaged order is
+    /// The order the user put the profiles in (#88, ProfileOrder). Nil until the user moves a profile (saved as
+    /// null), and optional so a version without it still reads the file. Read as a whole: a damaged order is
     /// dropped, and the profiles show in Safari's order, rather than losing the file.
     var order: [ProfileOrder.Place]?
+
+    private enum CodingKeys: String, CodingKey {
+        case profiles, order
+    }
 
     init(profiles: [SafariProfile], order: [ProfileOrder.Place]? = nil) {
         self.profiles = profiles
         self.order = order
     }
 
+    /// Profile by profile (#59): one this build can't read is left out, and the others keep their places in the
+    /// order. What's left out is noted in the read's report (`SavedFile`).
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        profiles = try container.decode([SafariProfile].self, forKey: .profiles)
-        order = (try? container.decodeIfPresent([ProfileOrder.Place].self, forKey: .order)) ?? nil
+        let report = decoder.savedFileReport
+        profiles = container.lenientList(SafariProfile.self, forKey: .profiles, report: report) ?? []
+        order = container.lenient([ProfileOrder.Place].self, forKey: .order, report: report)
+        report?.noteCount("profiles", profiles.count)
+        report?.noteCount("order", order?.count ?? 0)
+    }
+
+    /// Every key, every time (#59): an order not chosen yet is null rather than left out.
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(profiles, forKey: .profiles)
+        try container.encode(order, forKey: .order)
     }
 
     static var defaultURL: URL {
@@ -357,17 +373,15 @@ nonisolated struct ProfilesFile: Codable, Equatable {
         read(from: url).profiles
     }
 
-    /// The whole file, or an empty one if there's no file or it can't be read.
+    /// The whole file, read leniently, or an empty one if there's no file or it can't be read. A file read with
+    /// anything left out, or not at all, is copied aside before the first save over it (`SavedFile`).
     static func read(from url: URL) -> ProfilesFile {
-        guard let data = try? Data(contentsOf: url),
-              let file = try? JSONDecoder().decode(ProfilesFile.self, from: data) else { return ProfilesFile(profiles: []) }
-        return file
+        SavedFile.load(ProfilesFile.self, from: url).value ?? ProfilesFile(profiles: [])
     }
 
     static func save(_ profiles: [SafariProfile], order: [ProfileOrder.Place]? = nil, to url: URL) throws {
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try encoder.encode(ProfilesFile(profiles: profiles, order: order)).write(to: url, options: .atomic)
+        try SavedFile.write(encoder.encode(ProfilesFile(profiles: profiles, order: order)), to: url)
     }
 }

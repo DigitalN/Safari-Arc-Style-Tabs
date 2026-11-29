@@ -295,6 +295,78 @@ do {
           "nothing saved: every minimized window is the user's")
 }
 
+// MARK: - A minimized-windows.json this build can't read whole (#59)
+
+// One window this build couldn't read used to lose the whole list, and Side Tabs' minimized windows then counted as the
+// user's. Now each window is read on its own, and a file read with anything left out, or not at all, is copied aside
+// before the first save.
+do {
+    let folder = FileManager.default.temporaryDirectory.appending(path: "side-tabs-minimize-file-checks-\(UUID().uuidString)")
+    try! FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    /// The copies set aside for the file at `url`.
+    func asides(of url: URL) -> [URL] {
+        let stem = String(url.lastPathComponent.dropLast(5))
+        let all = (try? FileManager.default.contentsOfDirectory(at: url.deletingLastPathComponent(), includingPropertiesForKeys: nil)) ?? []
+        return all.filter { $0.lastPathComponent.hasPrefix("\(stem) unreadable ") && $0.pathExtension == "json" }
+    }
+    var files = 0
+    func place(_ object: Any, _ stem: String) -> URL {
+        files += 1
+        let url = folder.appending(path: "\(stem)-\(files).json")
+        let data = (object as? Data) ?? (try! JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys]))
+        try! data.write(to: url)
+        return url
+    }
+    func good() -> [String: Any] {
+        ["safariProcessIdentifier": 123, "currentProfile": home.uuidString,
+         "windows": [["number": 1, "profile": work.uuidString, "usedLast": true],
+                     ["number": 2, "uuid": "W2", "profile": school.uuidString, "usedLast": false],
+                     ["number": 3, "uuid": "W3", "profile": school.uuidString, "usedLast": true]]]
+    }
+
+    let goodURL = place(good(), "minimized-windows")
+    let fromGood = MinimizedWindowsFile.load(from: goodURL)
+    check(fromGood?.windows.map(\.number) == [1, 2, 3] && fromGood?.currentProfile == home, "a good minimized-windows.json loads whole")
+    if let fromGood { try? MinimizedWindowsFile.save(fromGood, to: goodURL) }
+    check(asides(of: goodURL).isEmpty, "and is never copied aside")
+
+    var file = good()
+    var windows = file["windows"] as! [[String: Any]]
+    windows[1]["usedLast"] = nil
+    file["windows"] = windows
+    let badURL = place(file, "minimized-windows")
+    let badBytes = try! Data(contentsOf: badURL)
+    let fromBad = MinimizedWindowsFile.load(from: badURL)
+    check(fromBad?.windows.map(\.number) == [1, 3] && fromBad?.safariProcessIdentifier == 123 && fromBad?.currentProfile == home,
+          "one bad window keeps the others, and the rest of the file")
+    check(asides(of: badURL).isEmpty, "nothing is copied before a save")
+    if let fromBad { try? MinimizedWindowsFile.save(fromBad, to: badURL) }
+    check(asides(of: badURL).count == 1 && asides(of: badURL).first.flatMap { try? Data(contentsOf: $0) } == badBytes
+          && asides(of: badURL).first?.lastPathComponent.hasPrefix("minimized-windows-\(files) unreadable ") == true,
+          "the first save copies the file aside as it was, as minimized-windows unreadable <date>.json")
+    if let fromBad { try? MinimizedWindowsFile.save(fromBad, to: badURL) }
+    check(asides(of: badURL).count == 1 && MinimizedWindowsFile.load(from: badURL)?.windows.count == 2, "later saves don't copy it again")
+
+    file = good()
+    file["currentProfile"] = "not an id"
+    let fromBadProfile = MinimizedWindowsFile.load(from: place(file, "minimized-windows"))
+    check(fromBadProfile?.windows.count == 3 && fromBadProfile?.currentProfile == nil, "a bad current profile loses only itself")
+
+    let unreadableURL = place(Data("{ \"windows\": [".utf8), "minimized-windows")
+    check(MinimizedWindowsFile.load(from: unreadableURL) == nil, "an unparseable file reads as no list")
+    try? MinimizedWindowsFile.save(MinimizedWindowsFile(safariProcessIdentifier: nil, currentProfile: nil, windows: []), to: unreadableURL)
+    check(asides(of: unreadableURL).first.flatMap { try? Data(contentsOf: $0) } == Data("{ \"windows\": [".utf8),
+          "and is copied aside before it's saved over")
+    let saved = (try? JSONSerialization.jsonObject(with: Data(contentsOf: unreadableURL))) as? [String: Any] ?? [:]
+    check(Set(saved.keys) == ["safariProcessIdentifier", "currentProfile", "windows"], "every key is saved, what isn't known as null")
+
+    let missingURL = folder.appending(path: "missing-minimized-windows.json")
+    check(MinimizedWindowsFile.load(from: missingURL) == nil, "no file: no list")
+    try? MinimizedWindowsFile.save(MinimizedWindowsFile(safariProcessIdentifier: 1, currentProfile: home, windows: []), to: missingURL)
+    check(asides(of: missingURL).isEmpty, "a missing file makes no copy aside")
+}
+
 // MARK: - A window's UUID
 
 do {

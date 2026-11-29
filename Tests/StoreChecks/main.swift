@@ -1687,6 +1687,271 @@ do {
     check(store.bookmarks(in: .favorites(.defaultProfile)).map(\.title) == ["Old"], "an older state.json without bookmarks' tabs still loads its bookmarks")
 }
 
+// MARK: - A state.json this build can't read whole (#59)
+
+// Before #59 one entry this build couldn't read made the whole file load as empty, and the next save, the quit's at the
+// latest, wrote the empty lists over it. Now each key and entry is read on its own, and a file read with anything left
+// out, or not at all, is copied aside before the first save over it. Every file here is made up, in a folder of its own.
+do {
+    let folder = stateFolder.appending(path: "saved-data-\(UUID().uuidString)")
+    try! FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    let other = "11111111-2222-3333-4444-555555555555"
+    let otherKey = ProfileKey(rawValue: other)
+    let fav1 = UUID(), fav2 = UUID(), favOther = UUID(), pin1 = UUID(), pin2 = UUID(), pinOther = UUID(), folderID = UUID()
+    let now = Date().timeIntervalSinceReferenceDate
+
+    func item(_ id: UUID, _ name: String) -> [String: Any] {
+        ["id": id.uuidString, "title": name, "url": "https://example.com/\(name)"]
+    }
+    func closed(_ name: String) -> [String: Any] {
+        ["id": UUID().uuidString, "title": name, "url": "https://example.com/\(name)", "closedAt": now - 100]
+    }
+    /// A file as 1.4.1 writes it, every key filled in.
+    func good() -> [String: Any] {
+        [
+            "bookmarks": [item(fav1, "f1"), item(fav2, "f2")],
+            "favorites": ["default": [item(fav1, "f1"), item(fav2, "f2")], other: [item(favOther, "fo")]],
+            "pinned": ["default": [item(pin1, "p1"), item(pin2, "p2")], other: [item(pinOther, "po")]],
+            "pinnedTree": [
+                "default": [["bookmark": item(pin1, "p1")],
+                            ["folder": ["id": folderID.uuidString, "name": "F", "open": true, "children": [["bookmark": item(pin2, "p2")]]]]],
+                other: [["bookmark": item(pinOther, "po")]],
+            ],
+            "names": [["instance": instance, "tabId": 1, "name": ["name": "Renamed", "url": "https://example.com/1"]]],
+            "orphanNames": ["https://example.com/z": "Orphan"],
+            "bookmarkTabs": [["instance": instance, "tabId": 1, "bookmark": pin1.uuidString]],
+            "instances": [instance],
+            "cleanup": [
+                "lastViewed": [["instance": instance, "tabId": 1, "at": now - 60]],
+                "closedTabs": [closed("c1")],
+                "savedAt": now - 30,
+            ],
+        ]
+    }
+    var files = 0
+    func place(_ data: Data, in where: URL = folder) -> URL {
+        files += 1
+        let url = `where`.appending(path: "state-\(files).json")
+        try! data.write(to: url)
+        return url
+    }
+    func place(_ object: [String: Any]) -> URL {
+        place(try! JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys]))
+    }
+    /// The copies set aside for the file at `url`.
+    func asides(of url: URL) -> [URL] {
+        let stem = String(url.lastPathComponent.dropLast(5))
+        let all = (try? FileManager.default.contentsOfDirectory(at: url.deletingLastPathComponent(), includingPropertiesForKeys: nil)) ?? []
+        return all.filter { $0.lastPathComponent.hasPrefix("\(stem) unreadable ") && $0.pathExtension == "json" }
+    }
+    func saved(_ url: URL) -> [String: Any] {
+        (try? JSONSerialization.jsonObject(with: Data(contentsOf: url))) as? [String: Any] ?? [:]
+    }
+    func count(_ object: [String: Any], _ key: String) -> Int {
+        if let list = object[key] as? [Any] { return list.count }
+        if let lists = object[key] as? [String: [Any]] { return lists.values.map(\.count).reduce(0, +) }
+        return -1
+    }
+    func load(_ url: URL) -> TabStore {
+        let store = TabStore(stateURL: url)
+        store.sendCommand = { _, _ in }
+        return store
+    }
+    func titles(_ store: TabStore, _ list: BookmarkList) -> [String] {
+        store.bookmarks(in: list).map(\.title)
+    }
+    /// Every list in good() but cleanup's, as the store has them.
+    func keepsLists(_ store: TabStore) -> Bool {
+        let tree = store.pinnedTree(in: .pinned(.defaultProfile))
+        return titles(store, .favorites(.defaultProfile)) == ["f1", "f2"] && titles(store, .favorites(otherKey)) == ["fo"]
+            && tree.map(\.id) == [pin1, folderID] && tree.allFolders.first?.children.map(\.id) == [pin2]
+            && titles(store, .pinned(otherKey)) == ["po"] && store.customNames.count == 1 && store.bookmarkTabs.owners.count == 1
+    }
+    let everyKey: Set<String> = ["cleanup", "bookmarks", "favorites", "pinned", "pinnedTree", "names", "orphanNames", "bookmarkTabs", "instances"]
+
+    // A good file loads whole, is copied to state.json.bak, and is never copied aside.
+    let goodURL = place(good())
+    let goodBytes = try! Data(contentsOf: goodURL)
+    let fromGood = load(goodURL)
+    check(keepsLists(fromGood) && fromGood.cleanup.closedTabs.count == 1 && fromGood.cleanup.lastViewed.count == 1, "a good file loads whole")
+    check((try? Data(contentsOf: SavedFile.backupURL(of: goodURL))) == goodBytes, "a file read with nothing dropped is copied to state.json.bak at launch")
+    check(SavedFile.backupURL(of: goodURL).lastPathComponent == "\(goodURL.lastPathComponent).bak", "named <file>.bak, one for the file")
+    fromGood.save()
+    check(asides(of: goodURL).isEmpty, "and is never copied aside")
+    let goodSaved = saved(goodURL)
+    check(Set(goodSaved.keys) == everyKey && count(goodSaved, "pinned") == 3 && count(goodSaved, "bookmarks") == 2,
+          "every key is saved, the flat pinned list and bookmarks too")
+
+    // One bad closed tab keeps every list, and the other closed tabs.
+    var state = good()
+    var cleanup = state["cleanup"] as! [String: Any]
+    var noClosedAt = closed("c2")
+    noClosedAt["closedAt"] = nil
+    cleanup["closedTabs"] = [closed("c1"), noClosedAt]
+    state["cleanup"] = cleanup
+    let badTabURL = place(state)
+    let badTabBytes = try! Data(contentsOf: badTabURL)
+    let fromBadTab = load(badTabURL)
+    check(keepsLists(fromBadTab), "one bad closed tab keeps every list")
+    check(fromBadTab.cleanup.closedTabs.map(\.title) == ["c1"] && fromBadTab.cleanup.lastViewed.count == 1, "and the other closed tabs and the clocks")
+    check(asides(of: badTabURL).isEmpty && !FileManager.default.fileExists(atPath: SavedFile.backupURL(of: badTabURL).path(percentEncoded: false)),
+          "nothing is copied before a save, and a file read with something dropped doesn't become state.json.bak")
+    fromBadTab.save()
+    check(asides(of: badTabURL).count == 1 && asides(of: badTabURL).first.flatMap { try? Data(contentsOf: $0) } == badTabBytes,
+          "the first save copies the file aside as it was")
+    check(asides(of: badTabURL).first?.lastPathComponent.range(of: #"^state-\d+ unreadable \d{4}-\d\d-\d\d at \d\d\.\d\d\.\d\d\.json$"#, options: .regularExpression) != nil,
+          "named <name> unreadable <yyyy-MM-dd at HH.mm.ss>.json")
+    let badTabSaved = saved(badTabURL)
+    check(count(badTabSaved, "favorites") == 3 && count(badTabSaved, "pinned") == 3 && count(badTabSaved, "names") == 1,
+          "then saves the lists it read")
+    fromBadTab.save()
+    check(asides(of: badTabURL).count == 1, "later saves don't copy it again")
+
+    // A bad savedAt (a hand edit) loses only cleanup's clocks.
+    state = good()
+    cleanup = state["cleanup"] as! [String: Any]
+    cleanup["savedAt"] = "2026-11-29"
+    state["cleanup"] = cleanup
+    let fromBadSavedAt = load(place(state))
+    check(keepsLists(fromBadSavedAt) && fromBadSavedAt.cleanup.closedTabs.count == 1, "a bad savedAt keeps every list and the closed tabs")
+    check(fromBadSavedAt.cleanup.lastViewed.isEmpty, "and loses only cleanup's clocks, which start over")
+
+    // A node of a kind this build doesn't know loses only itself.
+    state = good()
+    var trees = state["pinnedTree"] as! [String: Any]
+    trees["default"] = (trees["default"] as! [Any]) + [["separator": ["id": UUID().uuidString]]]
+    state["pinnedTree"] = trees
+    let unknownNodeURL = place(state)
+    let fromUnknownNode = load(unknownNodeURL)
+    check(keepsLists(fromUnknownNode), "an unknown node loses only itself")
+    fromUnknownNode.save()
+    check(asides(of: unknownNodeURL).count == 1, "and the file is copied aside before it's saved over")
+
+    // A folder without `open` keeps what's inside it, closed; a bad child in a folder loses only itself.
+    state = good()
+    trees = state["pinnedTree"] as! [String: Any]
+    trees["default"] = [["bookmark": item(pin1, "p1")],
+                        ["folder": ["id": folderID.uuidString, "name": "F",
+                                    "children": [["bookmark": item(pin2, "p2")], ["bookmark": ["id": "not an id"]]]]]]
+    state["pinnedTree"] = trees
+    let fromFolder = load(place(state))
+    check(keepsLists(fromFolder) && fromFolder.folder(folderID)?.isOpen == false, "a folder without open keeps its children, closed")
+
+    // A newer key that can't be read falls back to its older twin.
+    state = good()
+    state["pinnedTree"] = "not a tree"
+    let fromFlat = load(place(state))
+    check(titles(fromFlat, .pinned(.defaultProfile)) == ["p1", "p2"] && fromFlat.pinnedTree(in: .pinned(.defaultProfile)).allFolders.isEmpty
+          && titles(fromFlat, .pinned(otherKey)) == ["po"], "pinnedTree falls back to the flat pinned list: the items kept, the folders lost")
+    state = good()
+    trees = state["pinnedTree"] as! [String: Any]
+    trees[other] = 5
+    state["pinnedTree"] = trees
+    let fromOneFlat = load(place(state))
+    check(keepsLists(fromOneFlat), "one profile's unreadable tree falls back to that profile's flat list")
+    state = good()
+    state["favorites"] = 7
+    let fromBookmarks = load(place(state))
+    check(titles(fromBookmarks, .favorites(.defaultProfile)) == ["f1", "f2"] && titles(fromBookmarks, .favorites(otherKey)).isEmpty
+          && fromBookmarks.pinnedTree(in: .pinned(.defaultProfile)).map(\.id) == [pin1, folderID],
+          "favorites falls back to bookmarks, the default profile's favorites")
+    state = good()
+    var favorites = state["favorites"] as! [String: Any]
+    favorites["default"] = "not a list"
+    state["favorites"] = favorites
+    let fromDefaultBookmarks = load(place(state))
+    check(keepsLists(fromDefaultBookmarks), "so does the default profile's list alone")
+
+    // Missing keys load as empty, and are saved: every key, every time.
+    let olderURL = place(Data(#"{"bookmarks":[{"id":"6F9619FF-8B86-D011-B42D-00C04FC964FF","title":"Old","url":"https://old.example/"}]}"#.utf8))
+    let fromOlder = load(olderURL)
+    check(titles(fromOlder, .favorites(.defaultProfile)) == ["Old"], "a file missing required keys loads what it has")
+    fromOlder.save()
+    check(asides(of: olderURL).isEmpty, "a missing key isn't something dropped")
+    let olderSaved = saved(olderURL)
+    check(Set(olderSaved.keys) == everyKey && count(olderSaved, "names") == 0 && (olderSaved["orphanNames"] as? [String: Any])?.isEmpty == true
+          && count(olderSaved, "pinnedTree") == 0 && (olderSaved["cleanup"] as? [String: Any])?["closedTabs"] != nil,
+          "and every key is saved, empty rather than left out")
+
+    // An unparseable file is set aside and not lost: not by a snapshot's save, and not by the quit's.
+    let text = String(data: goodBytes, encoding: .utf8)!
+    for (label, broken) in [("a deleted comma", text.replacingCharacters(in: text.range(of: ",\n")!, with: "\n")),
+                            ("a file cut in half", String(text.prefix(text.count / 2)))] {
+        let url = place(Data(broken.utf8))
+        let store = load(url)
+        check(store.bookmarkLists.all.isEmpty, "\(label): nothing loads")
+        check(asides(of: url).isEmpty && !FileManager.default.fileExists(atPath: SavedFile.backupURL(of: url).path(percentEncoded: false)),
+              "\(label): nothing is copied before a save, and no state.json.bak")
+        send(store, snapshotObject(seq: 1, active: 1))
+        wait(1.0)
+        store.save()
+        check(asides(of: url).count == 1 && asides(of: url).first.flatMap { try? Data(contentsOf: $0) } == Data(broken.utf8),
+              "\(label): copied aside as it was before the first save, and only once, the quit's save too")
+        check(Set(saved(url).keys) == everyKey, "\(label): then saved")
+    }
+
+    // The quit's save alone (no snapshot, no change) copies the file aside first too.
+    let quitURL = place(Data("{ not json".utf8))
+    load(quitURL).save()
+    check(asides(of: quitURL).count == 1 && asides(of: quitURL).first.flatMap { try? Data(contentsOf: $0) } == Data("{ not json".utf8),
+          "the quit's save copies an unparseable file aside before saving over it")
+    // A file that is JSON but not an object is unreadable too.
+    let listURL = place(Data("[1, 2]".utf8))
+    load(listURL).save()
+    check(asides(of: listURL).count == 1, "a file that isn't a JSON object is copied aside too")
+
+    // If the copy fails, the file isn't saved for the rest of the run, the quit's save included.
+    let locked = folder.appending(path: "locked")
+    try! FileManager.default.createDirectory(at: locked, withIntermediateDirectories: true)
+    let lockedURL = place(Data("{ not json".utf8), in: locked)
+    let lockedStore = load(lockedURL)
+    try! FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: locked.path(percentEncoded: false))
+    send(lockedStore, snapshotObject(seq: 1, active: 1))
+    wait(1.0)
+    lockedStore.save()
+    try! FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: locked.path(percentEncoded: false))
+    lockedStore.save()
+    check((try? Data(contentsOf: lockedURL)) == Data("{ not json".utf8) && asides(of: lockedURL).isEmpty,
+          "a file that couldn't be copied aside isn't saved over this run, even once copying would work")
+
+    // A missing file makes no copy aside, and no backup.
+    let missingURL = folder.appending(path: "missing.json")
+    let fromMissing = load(missingURL)
+    fromMissing.save()
+    check(asides(of: missingURL).isEmpty && !FileManager.default.fileExists(atPath: SavedFile.backupURL(of: missingURL).path(percentEncoded: false)),
+          "a missing file makes no copy aside and no state.json.bak")
+    check(Set(saved(missingURL).keys) == everyKey, "and the first save makes the file")
+
+    // The read's report: key names and counts, for the log, and where something was dropped.
+    struct CleanupOnly: Decodable {
+        enum Key: String, CodingKey { case cleanup }
+        init(from decoder: Decoder) throws {
+            _ = try decoder.container(keyedBy: Key.self).lenient(TabCleanup.Saved.self, forKey: .cleanup, report: decoder.savedFileReport)
+        }
+    }
+    struct PathKey: CodingKey {
+        var stringValue: String
+        var intValue: Int?
+        init(_ string: String) { stringValue = string }
+        init(_ int: Int) { stringValue = "Index \(int)"; intValue = int }
+        init?(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { self.init(intValue) }
+    }
+    let badTabReport = SavedFile.load(CleanupOnly.self, from: asides(of: badTabURL).first ?? badTabURL).report
+    check(badTabReport.outcome == .read && badTabReport.lostAnything && badTabReport.droppedCount("cleanup.closedTabs") == 1,
+          "the report names where the bad entry was: cleanup.closedTabs")
+    check(SavedFileReport.label([PathKey("pinnedTree"), PathKey(other), PathKey(0), PathKey("folder"), PathKey("children")]) == "pinnedTree.folder.children"
+          && SavedFileReport.label([PathKey("orphanNames"), PathKey("https://example.com/z")]) == "orphanNames"
+          && SavedFileReport.label([PathKey("favorites"), PathKey("default")]) == "favorites",
+          "the log names keys, never a profile's UUID or a page's address")
+    try! Data("{ not json".utf8).write(to: folder.appending(path: "unreadable.json"))
+    check(SavedFile.load(CleanupOnly.self, from: folder.appending(path: "nothing.json")).report.outcome == .noFile
+          && SavedFile.load(CleanupOnly.self, from: folder.appending(path: "unreadable.json")).report.outcome == .unreadable,
+          "no file and an unreadable one are told apart")
+
+    try? FileManager.default.removeItem(at: folder)
+}
+
 // MARK: - Favorites and a Pinned list for each profile (#34, #38)
 
 // Each Safari profile runs its own copy of the extension. Safari sends each copy's messages with the

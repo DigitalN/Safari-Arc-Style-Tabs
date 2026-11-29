@@ -297,6 +297,10 @@ final class TabCleanup {
         /// When the clocks were saved, to tell a quick restart from a longer time away. Nil in a file
         /// saved before it was kept.
         var savedAt: Date?
+
+        private enum CodingKeys: String, CodingKey {
+            case lastViewed, closedTabs, savedAt
+        }
     }
 
     var saved: Saved {
@@ -606,5 +610,18 @@ extension TabStore {
             self?.cleanup.record([closed])
             self?.cleanup.log.notice("a reopened tab didn't open: the command didn't reach the extension; back on the list")
         }
+    }
+}
+
+extension TabCleanup.Saved {
+    /// Read key by key and entry by entry (#59): a closed tab or a clock this build can't read is left out, and a
+    /// `savedAt` it can't read (a hand edit, say) is nil, which only starts every clock over (`clocksStillHold`).
+    /// Each is noted in the read's report.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let report = decoder.savedFileReport
+        lastViewed = container.lenientList(Time.self, forKey: .lastViewed, report: report) ?? []
+        closedTabs = container.lenientList(ClosedTab.self, forKey: .closedTabs, report: report) ?? []
+        savedAt = container.lenient(Date.self, forKey: .savedAt, report: report)
     }
 }
