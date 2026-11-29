@@ -238,8 +238,17 @@ nonisolated enum ProfileRules {
     /// When the docked window is resolved again because a copy reported (#46): the profile it's now placed in, only
     /// when that's a different profile than `current`. Anything else (can't tell yet, say, while two profiles named
     /// alike share an icon and the copy is behind on a title) keeps the window where it was.
-    static func movedOnReresolve(_ resolution: ProfileResolution, from current: UUID) -> UUID? {
+    ///
+    /// Nor does it move while the window shows `symbol`, the current profile's known symbol and not the new one's:
+    /// the copy placing it elsewhere may list another window that has just come to the same page, before the current
+    /// profile's copy has reported this one's (the titles Side Tabs last read can be older than both).
+    static func movedOnReresolve(_ resolution: ProfileResolution, from current: UUID, symbol: String? = nil,
+                                 profiles: [SafariProfile] = []) -> UUID? {
         guard let id = resolution.profileID, id != current else { return nil }
+        if let symbol, profiles.first(where: { $0.id == current })?.symbol == symbol,
+           profiles.first(where: { $0.id == id })?.symbol != symbol {
+            return nil
+        }
         return id
     }
 
@@ -252,7 +261,9 @@ nonisolated enum ProfileRules {
     ///
     /// `known`: windows whose profile is already decided, by number (the docked window, which can be told apart by
     /// more than this can). Others go by `resolve`, without guessing from other windows' symbols: an old icon in an
-    /// old window mustn't give another profile of the name its icon.
+    /// old window mustn't give another profile of the name its icon. Nor does a known window teach its profile a
+    /// symbol that's exactly another same-named profile's known symbol, when it wasn't placed by that symbol: its copy
+    /// may have been listing another window on the same page. It goes by `resolve` then, like the others.
     static func learnedSymbols(from windows: [ToolbarWindow], profiles: [SafariProfile], copyWindows: [CopyWindow],
                                known: [Int: UUID] = [:]) -> [SafariProfile] {
         var updated = profiles
@@ -268,7 +279,14 @@ nonisolated enum ProfileRules {
             var unplaced: [String] = []
             for window in newestFirst {
                 guard case .profile(let name, let symbol?) = window.toolbar, !name.isEmpty else { continue }
-                let id = window.number.flatMap { known[$0] }
+                let placed = window.number.flatMap { known[$0] }.flatMap { id -> UUID? in
+                    guard let profile = updated.first(where: { $0.id == id }), profile.symbol != symbol else { return id }
+                    let anothers = updated.contains {
+                        $0.id != id && ProfileIdentifiers.sameName($0.name, profile.name) && $0.symbol == symbol
+                    }
+                    return anothers ? nil : id
+                }
+                let id = placed
                     ?? resolve(window.toolbar, windowTitle: window.title, profiles: updated, copyWindows: copyWindows).profileID
                 guard let id else {
                     unplaced.append(name)
