@@ -358,7 +358,9 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
     /// Until then it stays on the list (#53). Call on `reader.queue`.
     func broughtBack(_ number: Int, element: AXUIElement, profile: UUID, confirmed: Bool) {
         inFlight[number] = WindowInFlight(minimized: false, at: Date())
-        noteLanding(number, profile: profile, until: confirmed ? Date().addingTimeInterval(StepTiming.landingGrace) : .distantFuture)
+        // Until the switch sees it main (`switchLanded`), or a while if it never does: a switch that failed mustn't keep
+        // its window counting as Side Tabs' landing for good.
+        noteLanding(number, profile: profile, until: Date().addingTimeInterval(confirmed ? StepTiming.landingGrace : MinimizeRules.animationAllowance))
         guard confirmed else {
             if list.contains(number) {
                 awaitingOpen[number] = element
@@ -977,7 +979,9 @@ nonisolated final class WindowMinimizer: @unchecked Sendable {
                 }
                 inFlight[pending.number] = nil
                 awaitingOpen[pending.number] = pending.element
-                noteLanding(pending.number, profile: nil, until: now.addingTimeInterval(StepTiming.landingGrace))
+                // Safari may still carry it out (a superseded sweep gives up at its first answer): its coming out within
+                // the cap is still Side Tabs' doing, not a click (live test, 16:30).
+                noteLanding(pending.number, profile: nil, until: now.addingTimeInterval(StepTiming.confirmCap + StepTiming.landingGrace))
             }
         }
         setInProgress = false

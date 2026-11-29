@@ -1076,6 +1076,47 @@ do {
           "the watch and the beat fit within the landing grace, so the end raise still sees the landing as Side Tabs'")
 }
 
+// MARK: - Fast switches end on the profile asked for last (live test, 16:30)
+
+do {
+    // Switches 1 → 2 → 1 (home = profile 1, work = profile 2). The profile 2 sweep was bringing back 21524 when the
+    // switch back to profile 1 began; 21524 lands during that switch and Safari makes it main. The switch's target is 21520.
+    let target = 21520, landed = 21524, dockedAtClick = 21367
+    let now = Date()
+    let since = [DockedWindow(landed, at: now)]
+    check(!MinimizeRules.clickWins(docked: landed, dockedProfile: work, target: target, switchProfile: home, dockedAtClick: dockedAtClick,
+                                   dockedSince: since, bounceUntil: nil, landingProfile: work),
+          "a superseded sweep's bring-back landing during the switch is no click: the switch to profile 1 stands")
+    check(MinimizeRules.clickWins(docked: landed, dockedProfile: work, target: target, switchProfile: home, dockedAtClick: dockedAtClick,
+                                  dockedSince: since, bounceUntil: nil, landingProfile: nil),
+          "the same window, clicked by the user, wins as before")
+    check(!MinimizeRules.clickWins(docked: target, dockedProfile: home, target: target, switchProfile: home, dockedAtClick: dockedAtClick,
+                                   dockedSince: [DockedWindow(target, at: now)], bounceUntil: nil, landingProfile: home),
+          "the switch's own target never counts against it, though Side Tabs brought it back")
+    check(!MinimizeRules.isCausedLanding(landingProfile: home, current: home, switchProfile: nil),
+          "once the switch is done, profile 1 is current, and its target's landing is no change of profile")
+    check(MinimizeRules.isCausedLanding(landingProfile: work, current: home, switchProfile: nil),
+          "while 21524's landing, profile 2's, is Side Tabs' doing: it doesn't take profile 1 away")
+    check(ProfileRules.switchWait(main: landed, target: target, dockedAtClick: dockedAtClick, raisedAgain: false, mainIsLanding: true) == .raiseAgain,
+          "the switch, seeing 21524 main while it waits, raises its target over it rather than giving up")
+    check(ProfileRules.switchWait(main: landed, target: target, dockedAtClick: dockedAtClick, raisedAgain: true, mainIsLanding: true,
+                                  raisedOverLanding: true) == .wait,
+          "once per landed window")
+    check(ProfileRules.switchWait(main: landed, target: target, dockedAtClick: dockedAtClick, raisedAgain: false) == .lost,
+          "a window the user clicked still makes the switch give way")
+    // Profile 1's sweep: 21524 published in front, Side Tabs' landing: no stop, not spared, raised over, minimized.
+    let front = PublishedFront(number: landed, profile: work, resolved: true)
+    let fresh = MinimizeRules.freshFront(front, dockedAtRequest: dockedAtClick, sweepFront: target)
+    let user = MinimizeRules.userFront(fresh, landingProfile: work)
+    let windows = [window(target, .profile(home)), window(landed, .profile(work)), window(dockedAtClick, .profile(work))]
+    check(!MinimizeRules.frontStopsSweep(current: home, front: user, windows: windows) && !MinimizeRules.isSpared(landed, front: user),
+          "profile 1's sweep isn't stopped by it, and doesn't spare it")
+    check(MinimizeRules.raisesOverLanding(front: fresh, landingProfile: work, current: home, sweepFront: target),
+          "it raises the target over it first")
+    check(MinimizeRules.plan(current: home, left: work, front: target, windows: windows, list: MinimizedList()).minimize == [landed, dockedAtClick],
+          "and minimizes profile 2's windows: the end state is profile 1, its target on top")
+}
+
 if failures > 0 {
     print("\(failures) minimize check(s) failed")
     exit(1)

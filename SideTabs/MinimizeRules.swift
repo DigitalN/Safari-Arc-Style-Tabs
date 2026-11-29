@@ -528,6 +528,18 @@ nonisolated enum MinimizeRules {
         raisedAgain ? landedAt.addingTimeInterval(trackerLag) : nil
     }
 
+    /// Whether a window in front when a switch finishes is the user's click, which wins over the switch (#55): the
+    /// tracker's docked window (`docked`, of `dockedProfile`), neither the switch's own window (`target`) nor the one
+    /// docked at the click (unless the tracker came back to it after the target, `cameBack`), of another profile than
+    /// the switch's. Never a window whose arrival Side Tabs caused (`landingProfile`, any profile, within the landing
+    /// grace): a superseded sweep's bring-back landing during the switch is no click (live test, 16:30). The switch's
+    /// own target never counts as that landing for it: it's `target`.
+    static func clickWins(docked: Int, dockedProfile: UUID?, target: Int?, switchProfile: UUID, dockedAtClick: Int?,
+                          dockedSince: [DockedWindow], bounceUntil: Date?, landingProfile: UUID?) -> Bool {
+        guard docked != target, landingProfile == nil, let dockedProfile, dockedProfile != switchProfile else { return false }
+        return docked != dockedAtClick || cameBack(to: docked, after: target, dockedSince: dockedSince, ignoringUntil: bounceUntil)
+    }
+
     /// Whether a switch's own sweep covers what waited while the switch ran (#56 review). Not when it spared the Dock
     /// icon's window and that window is no longer waiting for its verdict (`candidate`, the one waiting now): its
     /// verdict came, or was dropped, meanwhile, so a sweep runs after the switch, whatever reason waited (`deferred`

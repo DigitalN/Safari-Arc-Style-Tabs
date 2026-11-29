@@ -443,14 +443,23 @@ nonisolated final class ProfileSwitcher: @unchecked Sendable {
     private func waitUntilMain(_ window: SafariWindowInfo, request: Request, within wait: TimeInterval, isStale: () -> Bool) -> MainWait {
         let deadline = Date().addingTimeInterval(wait)
         var raisedAgain = false
+        var raisedOverLandings: Set<Int> = []
         repeat {
             query.clearTimedOut()
             if let main = query.element(request.application, kAXMainWindowAttribute), let number = reader.number(of: main) {
-                switch ProfileRules.switchWait(main: number, target: window.number, dockedAtClick: request.dockedAtClick, raisedAgain: raisedAgain) {
+                // A window Side Tabs brought back for an earlier sweep, landing meanwhile, is no click (live test, 16:30).
+                let isLanding = number != request.dockedAtClick && minimizer.landing(number) != nil
+                switch ProfileRules.switchWait(main: number, target: window.number, dockedAtClick: request.dockedAtClick, raisedAgain: raisedAgain,
+                                               mainIsLanding: isLanding, raisedOverLanding: raisedOverLandings.contains(number)) {
                 case .landed:
                     return .main(raisedAgain: raisedAgain)
                 case .raiseAgain:
-                    raisedAgain = true
+                    if isLanding {
+                        raisedOverLandings.insert(number)
+                        log.notice("window \(number), which Side Tabs brought back for an earlier change, came up during the switch: raising the switch's window over it")
+                    } else {
+                        raisedAgain = true
+                    }
                     raise(window.element, application: request.application)
                 case .wait:
                     break

@@ -129,9 +129,14 @@ nonisolated enum ProfileRules {
 
     /// What a switch does when Safari's main window is `main` (#55). `raisedAgain`: it raised the target once more
     /// already, which it does only once.
-    static func switchWait(main: Int, target: Int, dockedAtClick: Int?, raisedAgain: Bool) -> SwitchWait {
+    ///
+    /// `mainIsLanding`: the main window is one Side Tabs brought back (a superseded sweep's bring-back landing, live
+    /// test 16:30): no click of the user's, so the target is raised over it, once (`raisedOverLanding`), not given up.
+    static func switchWait(main: Int, target: Int, dockedAtClick: Int?, raisedAgain: Bool,
+                           mainIsLanding: Bool = false, raisedOverLanding: Bool = false) -> SwitchWait {
         if main == target { return .landed }
         if main == dockedAtClick { return raisedAgain ? .wait : .raiseAgain }
+        if mainIsLanding { return raisedOverLanding ? .wait : .raiseAgain }
         return .lost
     }
 

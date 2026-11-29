@@ -581,10 +581,11 @@ final class MinimizeOtherProfiles {
             MinimizeProbe.shared.note("a switch to window \(front.map(String.init) ?? "none") finished (\(succeeded ? "done" : "not done"), raised again: \(bounceUntil != nil ? "yes" : "no")); docked at the click: \(inFlight.dockedAtClick.map(String.init) ?? "none"), then: \(docked.isEmpty ? "nothing" : docked)")
         }
         var succeeded = succeeded
-        if succeeded, let docked = host.dockedFront, let number = docked.number, number != front,
-           number != inFlight.dockedAtClick
-            || MinimizeRules.cameBack(to: number, after: front, dockedSince: inFlight.dockedSince, ignoringUntil: bounceUntil),
-           let clicked = docked.profile, clicked != profile {
+        if succeeded, let docked = host.dockedFront, let number = docked.number,
+           MinimizeRules.clickWins(docked: number, dockedProfile: docked.profile, target: front, switchProfile: profile,
+                                   dockedAtClick: inFlight.dockedAtClick, dockedSince: inFlight.dockedSince, bounceUntil: bounceUntil,
+                                   landingProfile: minimizer.landing(number)),
+           let clicked = docked.profile {
             log.notice("a window of profile \(self.position(clicked), privacy: .public) came to the front during the switch: the user's click wins")
             succeeded = false
             currentFront = number
