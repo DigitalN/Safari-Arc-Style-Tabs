@@ -6,10 +6,9 @@ import os.log
 /// Swiping left or right on the sidebar switches profiles, with the page following the fingers (#72).
 ///
 /// The panel hands every scroll event here first (SidebarPanel.sendEvent), before SwiftUI's vertical ScrollView
-/// sees it. A gesture with phases (a trackpad's two fingers, a Magic Mouse's one) is held until its first movement
-/// says which way it goes (SwipeDirectionLock): one that starts vertical is passed on as it was, held events
-/// included, and never switches; one that starts horizontal moves the page and never scrolls, its momentum
-/// included. A plain mouse wheel and Shift-scroll have no phases and are passed on.
+/// sees it, and SwipeGesture decides what it does: a gesture that starts vertical scrolls the lists and never
+/// switches, one that starts horizontal moves the page and never scrolls. The checks replay recorded gestures
+/// through the same pure parts, the way this class drives them (Tests/ProfileSwipeChecks, `Replay`).
 ///
 /// Everything above the bottom bar is one page. The sidebar draws it in one of three slots (SidebarPages); while a
 /// swipe goes on, the neighbouring profile's page is drawn beside it, built from the store when the swipe starts.
@@ -34,16 +33,8 @@ final class SidebarSwipe {
     @ObservationIgnored private let store: TabStore
     @ObservationIgnored private let log = Logger(subsystem: SideTabsBridge.appBundleIdentifier, category: "swipe")
 
-    // The gesture under way.
-    private enum Tracking {
-        /// No gesture, or one that isn't the sidebar's to handle: its events pass.
-        case passing
-        /// Held until its first movement says which way it goes.
-        case deciding(SwipeDirectionLock, held: [NSEvent])
-        /// Horizontal: its events, momentum included, move the page or nothing.
-        case horizontal
-    }
-    @ObservationIgnored private var tracking = Tracking.passing
+    /// The gesture under way.
+    @ObservationIgnored private var gesture = SwipeGesture<NSEvent>()
     @ObservationIgnored private var swipe: ProfileSwipe?
     @ObservationIgnored private var settle: SwipeSettle?
     @ObservationIgnored private var displayLink: CADisplayLink?
@@ -66,56 +57,16 @@ final class SidebarSwipe {
     /// swipe has them, or while the gesture's direction isn't known yet.
     func handle(_ event: NSEvent) -> [NSEvent] {
         guard event.type == .scrollWheel else { return [event] }
-        let phase = event.phase
-        let momentum = event.momentumPhase
-        // A plain mouse wheel, Shift-scroll: no gesture.
-        guard !phase.isEmpty || !momentum.isEmpty else { return [event] }
-
-        if !momentum.isEmpty {
-            // Coasting after the fingers lifted: a horizontal swipe's is swallowed.
-            if case .horizontal = tracking { return [] }
-            return [event]
-        }
-        if phase.contains(.mayBegin) {
-            // Fingers down, not moving yet: stops a list coasting, as before.
-            tracking = .passing
-            return [event]
-        }
-        if phase.contains(.began) {
-            guard mayStart else {
-                tracking = .passing
-                return [event]
+        let step = gesture.handle(event, phase: .init(rawValue: event.phase.rawValue), momentum: !event.momentumPhase.isEmpty,
+                                  dx: event.scrollingDeltaX, dy: event.scrollingDeltaY, mayStart: mayStart)
+        for action in step.actions {
+            switch action {
+            case .begin(let travel): begin(at: event.timestamp, travel: travel)
+            case .move(let delta): move(by: delta, at: event.timestamp)
+            case .end(let cancelled): end(at: event.timestamp, cancelled: cancelled)
             }
-            tracking = .deciding(SwipeDirectionLock(), held: [])
         }
-        switch tracking {
-        case .passing:
-            return [event]
-        case .deciding(var lock, var held):
-            held.append(event)
-            let ended = phase.contains(.ended) || phase.contains(.cancelled)
-            switch lock.add(dx: event.scrollingDeltaX, dy: event.scrollingDeltaY) {
-            case .undecided where !ended:
-                tracking = .deciding(lock, held: held)
-                return []
-            case .undecided, .vertical:
-                tracking = .passing
-                return held
-            case .horizontal:
-                tracking = .horizontal
-                begin(at: event.timestamp, travel: lock.horizontal)
-                if ended { end(at: event.timestamp, cancelled: phase.contains(.cancelled)) }
-                return []
-            }
-        case .horizontal:
-            if phase.contains(.changed) {
-                move(by: event.scrollingDeltaX, at: event.timestamp)
-            }
-            if phase.contains(.ended) || phase.contains(.cancelled) {
-                end(at: event.timestamp, cancelled: phase.contains(.cancelled))
-            }
-            return []
-        }
+        return step.pass
     }
 
     /// A gesture may become a swipe: not while a tab is renamed, a mouse button is down (a drag to reorder), or
@@ -155,20 +106,35 @@ final class SidebarSwipe {
 
     /// Puts the page at `offset`, with the neighbour it reveals drawn beside it.
     private func show(_ offset: CGFloat) {
-        if let side = swipe?.incoming, slots.target(on: side) == nil {
-            let store = store
-            slots.reveal(side) { page in store.content(for: page.guess, profile: page.profile, profileID: page.profileID) }
+        if let side = swipe?.incoming {
+            reveal(side)
         }
         if self.offset != offset {
             self.offset = offset
         }
     }
 
+    /// Draws `side`'s page beside the one in place, unless it's there already.
+    private func reveal(_ side: ProfileSwipe.Side) {
+        guard slots.target(on: side) == nil else { return }
+        let store = store
+        slots.reveal(side) { page in store.content(for: page.guess, profile: page.profile, profileID: page.profileID) }
+    }
+
     private func end(at time: TimeInterval, cancelled: Bool) {
         guard let model = swipe else { return }
         swipe = nil
         let speed = model.speed(at: time)
-        guard case .switchTo(let side) = model.end(at: time, cancelled: cancelled), let page = slots.target(on: side) else {
+        guard case .switchTo(let side) = model.end(at: time, cancelled: cancelled) else {
+            log.notice("a swipe sprang back\(cancelled ? " (cancelled)" : "", privacy: .public): the fingers moved \(Int(model.moved), privacy: .public) pt at \(Int(speed), privacy: .public) pt/s, the page \(Int(self.offset), privacy: .public) pt from its place")
+            settle(from: offset, speed: speed)
+            return
+        }
+        // A quick swipe that starts while the last one's page is still sliding in can switch the other way from the
+        // side the page is on: that side's page hasn't been drawn yet, and comes in from off its edge.
+        reveal(side)
+        guard let page = slots.target(on: side) else {
+            log.notice("a swipe's page to switch to wasn't drawn: the page springs back")
             settle(from: offset, speed: speed)
             return
         }
