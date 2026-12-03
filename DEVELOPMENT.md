@@ -285,8 +285,9 @@ separate window that the app keeps attached to Safari's window:
     no window yet, they wait for Safari's report.
   - `SidebarSwipe` turns a horizontal two-finger swipe (or a Magic Mouse's one-finger one) over the sidebar into a
     switch to the previous or next profile, with the page following the fingers. `SidebarPanel` hands it every scroll
-    event before the vertical list sees one; `ProfileSwipeRules` decides the direction, where the page is, and whether
-    lifting switches. The incoming page is built from the store, and the switch brings forward the window it showed,
+    event before the vertical list sees one; `ProfileSwipeRules` decides what each event does (`SwipeGesture`), the
+    direction, where the page is, and whether lifting switches. What the fingers did in a swipe decides, not where the
+    page was, so a swipe that starts while the last page still slides in switches too. The incoming page is built from the store, and the switch brings forward the window it showed,
     matched by title (`ProfileRules.switchTarget`); the sidebar keeps showing it until Safari reports, with no fade.
   - `AccessibilityWatcher` restarts the app once Accessibility access is granted.
   - `AppLocation` offers to move the app into Applications.
