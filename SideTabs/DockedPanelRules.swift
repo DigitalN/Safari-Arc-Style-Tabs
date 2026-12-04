@@ -1,4 +1,5 @@
 import CoreGraphics
+import Foundation
 
 // Keeping the docked sidebar beside Safari's window without redoing work on every move (#85).
 //
@@ -31,6 +32,13 @@ nonisolated enum DockedPanelRules {
     static func isDirectlyBehind(panel: Int, window: Int, frontToBack: [Int]) -> Bool {
         guard let index = frontToBack.firstIndex(of: window), index + 1 < frontToBack.count else { return false }
         return frontToBack[index + 1] == panel
+    }
+
+    /// Whether a check that follows Safari coming to the front orders the panel behind Safari's window
+    /// (`PanelOrderingFollowUp`): when something is between them, and only once Safari's window is on screen. Before
+    /// a hidden Safari's windows are back there's nothing to order it behind, so the check waits for the next frame.
+    static func followUpReorders(panel: Int, window: Int, frontToBack: [Int]) -> Bool {
+        frontToBack.contains(window) && !isDirectlyBehind(panel: panel, window: window, frontToBack: frontToBack)
     }
 }
 
@@ -77,5 +85,44 @@ nonisolated struct PanelOrderingRule: Equatable {
         guard checkWhenSettled else { return .skip }
         checkWhenSettled = false
         return .check
+    }
+}
+
+/// Checking the panel's order again, every frame for a second, after Safari comes to the front (#102).
+///
+/// macOS announces Safari's activation before Safari has brought its windows forward. The window server moves them
+/// past the app that was in front only once Safari has handled it, some 50–100 ms later (more when Safari is busy),
+/// and by then the layout that follows the announcement has already checked the order: it found the panel still
+/// directly behind Safari's window, both of them behind that app, and left it there. Once Safari's windows came
+/// forward, that app's window was between them, covering the sidebar until the periodic look 1.2 s later
+/// (HealthCheck.swift), unless Safari happened to announce something else meanwhile. ⌘Tab mostly didn't.
+///
+/// So for a second after Safari comes to the front, its windows change or it's shown again, the order is checked
+/// every frame, as a layout checks it: the window server's numbers only, about 0.15 ms each, and the panel is
+/// ordered behind Safari's window only when something is between them. From then on the periodic look does it.
+nonisolated struct PanelOrderingFollowUp: Equatable {
+    static let interval: TimeInterval = 1.0 / 60
+    static let span: TimeInterval = 1
+
+    /// When the checks end, while they run.
+    private(set) var endsAt: TimeInterval?
+
+    var isRunning: Bool { endsAt != nil }
+
+    /// Safari came to the front, its windows changed or it was shown again: a second of checks from now, starting
+    /// over if they were already running.
+    mutating func start(now: TimeInterval) {
+        endsAt = now + Self.span
+    }
+
+    /// A frame's check is due: whether to make it. Ends the checks once the second is up, when another app comes to
+    /// the front (Safari's window is behind it then, and the panel with it, as they should be), or when the sidebar
+    /// isn't docked: hidden, turned off, or the overlay, which isn't kept behind Safari's window.
+    mutating func tick(now: TimeInterval, safariInFront: Bool, docked: Bool) -> Bool {
+        guard let endsAt, now <= endsAt, safariInFront, docked else {
+            endsAt = nil
+            return false
+        }
+        return true
     }
 }

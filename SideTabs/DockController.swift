@@ -55,6 +55,12 @@ final class DockController {
     private var shadowShape: PanelShadowShape?
     /// When the panel is ordered behind Safari's window again (`orderPanel`).
     private var ordering = PanelOrderingRule()
+    /// The order checked every frame for a second after Safari comes to the front (`PanelOrderingFollowUp`), when
+    /// those checks started, and whether they have ordered the panel again (the log says so once).
+    private var followUp = PanelOrderingFollowUp()
+    private var followUpTimer: Timer?
+    private var followUpStarted: TimeInterval = 0
+    private var followUpReordered = false
 
     /// Below this, narrowing Safari to fit the sidebar would make it unusable.
     private let minimumSafariWidth: CGFloat = 480
@@ -164,9 +170,12 @@ final class DockController {
         case .launched:
             store.safariDidLaunch()
             update(makeRoom: true)
+            followUpOrderingIfSafariInFront()
             store.requestSnapshot()
         case .focusChanged, .visibilityChanged, .windowChanged:
             update(makeRoom: true)
+            // Safari brings its windows forward after it says so, and may not say anything once they're there.
+            followUpOrderingIfSafariInFront()
         case .titleChanged:
             // Only the store's copy of the title, which picks the window to list. Nothing about where
             // the window is has changed, so the layout isn't done again. And only when it differs, so a
@@ -370,6 +379,45 @@ final class DockController {
     private func normalWindows(_ option: CGWindowListOption, relativeTo number: Int) -> [[String: Any]] {
         let windows = CGWindowListCopyWindowInfo([option], CGWindowID(number)) as? [[String: Any]] ?? []
         return windows.filter { $0[kCGWindowLayer as String] as? Int == 0 }
+    }
+
+    /// Checks the panel's order every frame for a second (`PanelOrderingFollowUp`), when Safari is in front and the
+    /// sidebar docked. Called as Safari comes to the front, its windows change or it's shown again: the window
+    /// server brings Safari's windows forward only after that, and the layout that follows checked the order before.
+    private func followUpOrderingIfSafariInFront() {
+        guard tracker.isSafariFrontmost, mode == .docked else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if !followUp.isRunning {
+            followUpStarted = now
+            followUpReordered = false
+        }
+        followUp.start(now: now)
+        guard followUpTimer == nil else { return }
+        let timer = Timer(timeInterval: PanelOrderingFollowUp.interval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.followUpOrdering() }
+        }
+        RunLoop.main.add(timer, forMode: .default)
+        followUpTimer = timer
+    }
+
+    /// One frame's check: orders the panel behind Safari's window if something came between them, once Safari's
+    /// window is on screen. Only the window server's numbers: nothing is read from Safari.
+    private func followUpOrdering() {
+        let docked = mode == .docked && panel.isVisible
+        guard followUp.tick(now: ProcessInfo.processInfo.systemUptime, safariInFront: tracker.isSafariFrontmost, docked: docked) else {
+            followUpTimer?.invalidate()
+            followUpTimer = nil
+            return
+        }
+        guard let window = tracker.window, let number = tracker.windowNumber(of: window) else { return }
+        let frontToBack = NSWindow.windowNumbers(options: [.allApplications])?.map(\.intValue) ?? []
+        guard DockedPanelRules.followUpReorders(panel: panel.windowNumber, window: number, frontToBack: frontToBack) else { return }
+        panel.order(.below, relativeTo: number)
+        if !followUpReordered {
+            followUpReordered = true
+            let after = Int((ProcessInfo.processInfo.systemUptime - followUpStarted) * 1000)
+            log.notice("ordered behind Safari's window again, \(after) ms after Safari came to the front or its windows changed")
+        }
     }
 
     /// Keeps the panel directly behind Safari's window: in front of everything Safari is in
@@ -719,7 +767,8 @@ final class DockController {
         CFRunLoopWakeUp(CFRunLoopGetMain())
     }
 
-    /// Safari coming to the front starts the watching, with a look, since the pointer may already be on the strip.
+    /// Safari coming to the front checks the docked panel's order every frame for a second (`PanelOrderingFollowUp`).
+    /// With the overlay, it starts the watching, with a look, since the pointer may already be on the strip.
     /// Another app coming to the front puts the sidebar away, as a look with Safari not in front does, then ends
     /// it. `update` follows on SafariTracker's own `focusChanged` and agrees; this one goes by the app in the
     /// notification, so neither waits on Safari's windows being read again.
@@ -730,6 +779,11 @@ final class DockController {
             let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
             let safariInFront = app?.bundleIdentifier == SafariTracker.safariBundleID
             MainActor.assumeIsolated {
+                // At once, not after Safari's windows are read again: the checks are for the moment Safari brings
+                // them forward, which can come before that read is in.
+                if safariInFront {
+                    self?.followUpOrderingIfSafariInFront()
+                }
                 guard let self, self.overlayLayout != nil else { return }
                 if safariInFront {
                     self.watchPointer(true)

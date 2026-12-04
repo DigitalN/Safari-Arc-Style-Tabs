@@ -4,7 +4,9 @@ import Foundation
 // Checks for keeping the docked sidebar beside Safari's window without redoing work on every move
 // (DockedPanelRules.swift, #85): when the panel's shadow is worked out again, when ordering it behind
 // Safari's window again can be skipped, and that a drag of Safari's window checks the order only once it
-// settles. What the window server does with them needs the running app.
+// settles. And that the sidebar is back behind Safari's window within a frame of Safari bringing its windows
+// forward after a switch to it, not at the periodic look 1.2 s later. What the window server does with them
+// needs the running app.
 
 var failures = 0
 func check(_ condition: Bool, _ message: String, line: Int = #line) {
@@ -103,6 +105,132 @@ do {
     }
     check(!reorders([safari, panel, mail]), "after a drag, a panel still directly behind isn't ordered again")
     check(reorders([safari, mail, panel]), "a window that came between them during the drag puts it back")
+}
+
+// MARK: - After Safari comes to the front (#102)
+
+// What a real switch to Safari did, timed on the maintainer's Mac: macOS announced the activation at 0, the layout
+// that follows it checked the order 65 ms later, and only then, at 72 ms, did the window server bring Safari's window
+// forward, past the app that had been in front. The layout found the panel still directly behind Safari's window
+// (both behind that app) and left it, so that app's window covered the sidebar until the dock's periodic look, 1.2 s
+// in. Played here against a stand-in for the window server: when the panel is directly behind Safari's window again.
+func whenSidebarRight(raisedAt raise: TimeInterval, before: [Int], after: [Int], followUp: Bool = true,
+                      leaveAt: TimeInterval? = nil) -> TimeInterval? {
+    let safari = 410, panel = 77
+    var stack = before
+    var raised = false
+    var rule = PanelOrderingFollowUp()
+    if followUp { rule.start(now: 0) }
+    // Every moment something looks at the order, in time order: the activation's layout, each frame of the
+    // follow-up, and the periodic look.
+    var moments: [(TimeInterval, String)] = [(0.065, "layout"), (1.2, "look"), (2.2, "look")]
+    var t = PanelOrderingFollowUp.interval
+    while t < 2.5 {
+        moments.append((t, "frame"))
+        t += PanelOrderingFollowUp.interval
+    }
+    moments.sort { $0.0 < $1.0 }
+    for (time, kind) in moments {
+        if !raised && time >= raise {
+            raised = true
+            // The window server keeps the panel where it was in the list and moves Safari's windows forward.
+            let panelWasThere = stack.contains(panel)
+            stack = after.filter { $0 != panel || panelWasThere }
+            if !panelWasThere { stack.append(panel) }
+            if DockedPanelRules.isDirectlyBehind(panel: panel, window: safari, frontToBack: stack) { return time }
+        }
+        let safariInFront = leaveAt.map { time < $0 } ?? true
+        let checks = kind != "frame" || rule.tick(now: time, safariInFront: safariInFront, docked: true)
+        guard checks, safariInFront else { continue }
+        // The layout and the look order it whenever it isn't directly behind; the follow-up waits for Safari's window.
+        let reorders = kind == "frame"
+            ? DockedPanelRules.followUpReorders(panel: panel, window: safari, frontToBack: stack)
+            : !DockedPanelRules.isDirectlyBehind(panel: panel, window: safari, frontToBack: stack)
+        if reorders, let index = stack.firstIndex(of: safari) {
+            stack.removeAll { $0 == panel }
+            stack.insert(panel, at: index + 1)
+        }
+        if raised && DockedPanelRules.isDirectlyBehind(panel: panel, window: safari, frontToBack: stack) {
+            return time
+        }
+    }
+    return nil
+}
+
+do {
+    let safari = 410, claude = 300, menuBar = 3, otherSafari = 411, finder = 9, finder2 = 10, panel = 77
+    let frame = PanelOrderingFollowUp.interval
+
+    // Without the follow-up (as before): only the periodic look puts it right.
+    let before = whenSidebarRight(raisedAt: 0.072, before: [menuBar, claude, safari, panel], after: [menuBar, safari, claude, panel], followUp: false)
+    check(before == 1.2, "without checking again, the sidebar stays covered until the periodic look (got \(before ?? -1))")
+
+    // ⌘Tab back to Safari from a window that covers the sidebar.
+    let cmdTab = whenSidebarRight(raisedAt: 0.072, before: [menuBar, claude, safari, panel], after: [menuBar, safari, claude, panel])
+    check(cmdTab.map { $0 - 0.072 <= frame + 0.0001 } == true,
+          "⌘Tab: the sidebar is directly behind Safari's window within a frame of Safari bringing it forward (got \(cmdTab ?? -1))")
+
+    // ⌘Tab brings Safari's other windows forward too (another profile's), in front of the other app's.
+    let allWindows = whenSidebarRight(raisedAt: 0.072, before: [menuBar, claude, safari, otherSafari, panel],
+                                      after: [menuBar, safari, otherSafari, claude, panel])
+    check(allWindows.map { $0 - 0.072 <= frame + 0.0001 } == true,
+          "⌘Tab with two Safari windows: within a frame too (got \(allWindows ?? -1))")
+
+    // Safari was hidden: its windows come back on screen only when it brings them forward, after the layout.
+    let unhidden = whenSidebarRight(raisedAt: 0.067, before: [menuBar, finder, finder2, panel],
+                                    after: [menuBar, safari, otherSafari, finder, finder2, panel])
+    check(unhidden.map { $0 - 0.067 <= frame + 0.0001 } == true,
+          "switching to a hidden Safari: within a frame of its windows coming back (got \(unhidden ?? -1))")
+
+    // A busy Safari that takes over half a second to bring its windows forward.
+    let slow = whenSidebarRight(raisedAt: 0.6, before: [menuBar, claude, safari, panel], after: [menuBar, safari, claude, panel])
+    check(slow.map { $0 - 0.6 <= frame + 0.0001 } == true, "a slow Safari: within a frame too (got \(slow ?? -1))")
+
+    // Slower than the follow-up lasts: the periodic look still puts it right, as before.
+    let slower = whenSidebarRight(raisedAt: 1.1, before: [menuBar, claude, safari, panel], after: [menuBar, safari, claude, panel])
+    check(slower == 1.2, "a Safari slower than a second: the periodic look, as before (got \(slower ?? -1))")
+
+    // Nothing was in front of Safari's window (the app switched from had no window there): nothing to re-order.
+    let uncovered = whenSidebarRight(raisedAt: 0.072, before: [menuBar, safari, panel, claude], after: [menuBar, safari, panel, claude])
+    check(uncovered.map { $0 <= 0.072 + frame } == true, "a sidebar nothing covers is right as Safari's window comes forward (got \(uncovered ?? -1))")
+}
+
+do {
+    let safari = 410, panel = 77, claude = 300, menuBar = 3
+    check(!DockedPanelRules.followUpReorders(panel: panel, window: safari, frontToBack: [menuBar, claude, safari, panel]),
+          "before Safari's window comes forward the panel is still directly behind it: nothing to do yet")
+    check(DockedPanelRules.followUpReorders(panel: panel, window: safari, frontToBack: [menuBar, safari, claude, panel]),
+          "once it has, the app that was in front is between them: ordered behind Safari's window")
+    check(!DockedPanelRules.followUpReorders(panel: panel, window: safari, frontToBack: [menuBar, claude, panel]),
+          "a hidden Safari's window not back on screen yet: nothing to order it behind, so it waits")
+    check(DockedPanelRules.followUpReorders(panel: panel, window: safari, frontToBack: [menuBar, panel, safari, claude]),
+          "in front of Safari's window: ordered behind it")
+}
+
+do {
+    var rule = PanelOrderingFollowUp()
+    check(!rule.isRunning && !rule.tick(now: 5, safariInFront: true, docked: true), "nothing to check before Safari comes to the front")
+
+    rule.start(now: 10)
+    check(rule.isRunning, "Safari came to the front: checking every frame")
+    check(rule.tick(now: 10.5, safariInFront: true, docked: true), "half a second in, still checking")
+    check(rule.tick(now: 10.99, safariInFront: true, docked: true), "until the second is up")
+    check(!rule.tick(now: 11.01, safariInFront: true, docked: true) && !rule.isRunning, "then the periodic look takes over")
+
+    var again = PanelOrderingFollowUp()
+    again.start(now: 10)
+    again.start(now: 10.8)
+    check(again.tick(now: 11.5, safariInFront: true, docked: true), "coming to the front again starts the second over")
+
+    var away = PanelOrderingFollowUp()
+    away.start(now: 10)
+    check(!away.tick(now: 10.2, safariInFront: false, docked: true) && !away.isRunning,
+          "another app came to the front within the second: no more checks, Safari's window is behind it now")
+
+    var notDocked = PanelOrderingFollowUp()
+    notDocked.start(now: 10)
+    check(!notDocked.tick(now: 10.2, safariInFront: true, docked: false) && !notDocked.isRunning,
+          "the sidebar isn't docked (hidden, turned off, or the overlay): nothing to keep behind Safari's window")
 }
 
 if failures == 0 {

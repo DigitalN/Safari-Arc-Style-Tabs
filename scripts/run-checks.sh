@@ -133,7 +133,8 @@ swiftc -o "$WORK/docked-window-checks" Tests/DockedWindowChecks/main.swift SideT
 "$WORK/docked-window-checks"
 
 # Dragging Safari's window moves the docked sidebar without working its shadow out again, and without
-# checking or redoing its order behind Safari's window until the drag settles (#85).
+# checking or redoing its order behind Safari's window until the drag settles (#85). After a switch to Safari,
+# the sidebar is back behind Safari's window within a frame of Safari bringing its windows forward (#102).
 echo "== docked panel"
 swiftc -o "$WORK/docked-panel-checks" Tests/DockedPanelChecks/main.swift SideTabs/DockedPanelRules.swift
 "$WORK/docked-panel-checks"

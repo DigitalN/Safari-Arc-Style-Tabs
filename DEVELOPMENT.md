@@ -44,7 +44,8 @@ of its buttons a tab matches and which one Safari has selected, checked against 
 docks to, and never Settings, against the same trees; what a press on a row turns into; which row is under a
 middle click; which queued
 Accessibility requests are still wanted; which notifications the docked window is watched for; when the docked
-sidebar's shadow is worked out again and when it's ordered behind Safari's window again; when the sidebar looks
+sidebar's shadow is worked out again and when it's ordered behind Safari's window again, including within a frame
+of Safari bringing its windows forward after a switch to it (⌘Tab, a hidden Safari, a busy one); when the sidebar looks
 again at Safari's window for changes macOS doesn't announce (only while it's on and Safari is in front), how often,
 and what each look reads;
 where the sidebar slides out over the page in full screen or when it hides automatically, below which
@@ -219,7 +220,10 @@ separate window that the app keeps attached to Safari's window:
   - `SafariTracker` follows Safari's front window through the Accessibility API and
     brings Safari forward.
   - `DockController` positions the panel directly behind Safari's window, narrows Safari
-    to fit, and handles full screen. In full screen, and in any window when *Hide sidebar
+    to fit, and handles full screen. macOS announces Safari coming to the front before Safari
+    brings its windows forward, so for a second after that the panel's order is checked every
+    frame, from the window server's numbers alone (`PanelOrderingFollowUp`, #102); otherwise the app
+    switched from would cover the sidebar until the next periodic look. In full screen, and in any window when *Hide sidebar
     automatically* is on, the sidebar is an overlay that slides out from the left edge;
     `SidebarOverlay` holds where it goes and when it comes out and goes away. It starts below
     the lowest of Safari's bars (toolbar, Favourites bar, tab bar, find bar), which `SafariBars`
