@@ -577,11 +577,21 @@ enum SyncLists {
                         match: SyncProfileMatch, now: Date) -> Result {
         let mine = match.translated(stamp(local, base: base, names: match.names, now: now))
         let theirs = others.map(match.translated)
-        var merged = merge([mine] + theirs.filter { !newcomers.contains($0.mac) }, mac: base.mac, macName: base.macName, names: match.names)
-        for record in theirs.filter({ newcomers.contains($0.mac) }).sorted(by: { $0.mac.uuidString < $1.mac.uuidString }) {
+        let merged = merge([mine] + theirs.filter { !newcomers.contains($0.mac) }, mac: base.mac, macName: base.macName, names: match.names)
+        let combined = absorb(theirs.filter { newcomers.contains($0.mac) }, into: merged, names: match.names, now: now)
+        return settle(combined, open: openFolders(in: local), names: match.names, now: now)
+    }
+
+    /// Merges Macs' files into `merged` one at a time, in the order of their Mac ids, pairing what each holds that
+    /// duplicates what's merged so far (`duplicates`): a Mac that joined before seeing the others' files has the same
+    /// sites under its own ids. Every Mac keeps the same copy of each pair, the one with the lowest id, and remembers the
+    /// other as deleted (S3).
+    private static func absorb(_ records: [SyncRecord], into merged: SyncRecord, names: [String: String], now: Date) -> SyncRecord {
+        var merged = merged
+        for record in records.sorted(by: { $0.mac.uuidString < $1.mac.uuidString }) {
             let found = duplicates(in: record, against: merged)
             let deletions = SyncRecord(mac: record.mac, macName: record.macName, deleted: found.deleted)
-            merged = merge([merged, record, deletions], mac: base.mac, macName: base.macName, names: match.names)
+            merged = merge([merged, record, deletions], mac: merged.mac, macName: merged.macName, names: names)
             guard !found.reparent.isEmpty else { continue }
             // What was in a folder that lost goes into the one kept, as a move made now, so every Mac's file agrees.
             merged.items = merged.items.map { item in
@@ -592,7 +602,7 @@ enum SyncLists {
                 return item
             }
         }
-        return settle(merged, open: openFolders(in: local), names: match.names, now: now)
+        return merged
     }
 
     /// The entries of a Mac's file read for the first time that duplicate `known` (see `combine`): which of each pair is
@@ -659,7 +669,10 @@ enum SyncLists {
         guard theirs.contains(where: \.hasLists) || !theirs.allSatisfy({ $0.deleted.isEmpty }) else {
             return Result(lists: local, record: stamp(local, base: empty, names: match.names, now: now))
         }
-        let merged = merge(theirs, mac: mac, macName: macName, names: match.names)
+        // The folder's files paired against each other first: Macs in it may have joined before seeing each other's (S3).
+        let sorted = theirs.sorted { $0.mac.uuidString < $1.mac.uuidString }
+        let merged = absorb(Array(sorted.dropFirst()), into: merge(Array(sorted.prefix(1)), mac: mac, macName: macName, names: match.names),
+                            names: match.names, now: now)
         var lists = lists(from: merged, open: openFolders(in: local))
         var taken = Set(lists.all.map(\.id)).union(lists.pinned.values.flatMap(\.allFolders).map(\.id))
 

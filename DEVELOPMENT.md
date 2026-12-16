@@ -372,15 +372,18 @@ weighed are in `docs/adr/0001-sync-through-a-folder.md`.
   deletion still applies. Without the record, or with a folder this Mac's file isn't in, it's a join, as below.
 - **Joining a folder that has lists** while this Mac has its own (first launch, Sync turned back on without its record
   or with another folder, a folder picked that has lists, or a launch where state.json or `synced-lists.json` couldn't
-  be read whole): the folder's arrangement
-  stays, and what only this Mac had goes at the end of the same profile's list, matched by address (a folder by name).
-  An id the folder has deleted isn't this Mac's own: it stays deleted. While a Mac's file in the folder can't be read
-  yet (iCloud Drive still downloading it), joining waits for it, and Settings says so. The first time a Mac's file is
-  read after joining (two Macs that joined before either saw the other's file), an item both have at one address, or a
-  folder both have by name, is kept once. First state.json is copied to `state before Sync <date>.json` and the folder's
-  files to `Side Tabs folder before Sync <date>/`, both in Application Support. No backup ever goes in the Side Tabs
-  folder: `synced-lists.json.bak` and the copy of an unreadable file of this Mac's (`Sync file unreadable <date>.json`)
-  are in Application Support too. A join that can't finish backs up once per folder, not at each try.
+  be read whole): the folder's arrangement stays, and what only this Mac had goes at the end of the same profile's list,
+  matched by address (a folder by name). An id the folder has deleted isn't this Mac's own: it stays deleted. While a
+  Mac's file in the folder can't be read yet (iCloud Drive still downloading it), joining waits for it, and Settings
+  says so. The first time a Mac's file is read after joining (two Macs that joined before either saw the other's file),
+  an item both have at one address, or a folder both have by name, is kept once; so is one held by two Macs' files a
+  joining Mac finds in the folder. Only an item the other Mac's file has never held is paired, so two sites at one
+  address made after the Macs saw each other's files both stay. Every Mac keeps the copy with the lowest id and
+  remembers the other as deleted, so any number of Macs, reading the files in any order, end up with the same one. First
+  state.json is copied to `state before Sync <date>.json` and the folder's files to `Side Tabs folder before Sync
+  <date>/`, both in Application Support. No backup ever goes in the Side Tabs folder: `synced-lists.json.bak` and the
+  copy of an unreadable file of this Mac's (`Sync file unreadable <date>.json`) are in Application Support too. A join
+  that can't finish backs up once per folder, not at each try.
 - **When the folder can't be reached** (a drive unplugged, access taken away), changes keep their time in
   `synced-lists.json` and go to the folder when it's back. Settings says so, and likewise when the folder can be read
   but not written to, or this Mac's file can't be written over (locked in Finder, a full disk): then it tries again after

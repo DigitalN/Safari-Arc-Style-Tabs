@@ -373,6 +373,139 @@ check(!SyncFolder.ownFileVanished(joined: true, reach: .reachable, ownPresent: t
 check(SyncFolder.reach(URL(filePath: "/Volumes/No Such Drive \(UUID().uuidString)")) == .unreachable, "an unmounted drive can't be reached, not moved")
 check(SyncFolder.reach(root.appending(path: "no such folder")) == .missing, "a folder gone from one that's there is missing")
 
+// S3: Macs that joined before seeing each other's files end with one copy of each site (a folder: one per name), the same
+// on every Mac, however the files arrive and in every order of the Macs' ids and of the copies' ids.
+func permutations<T>(_ items: [T]) -> [[T]] {
+    guard items.count > 1 else { return [items] }
+    return items.indices.flatMap { index -> [[T]] in
+        var rest = items
+        let first = rest.remove(at: index)
+        return permutations(rest).map { [first] + $0 }
+    }
+}
+
+/// A made-up Mac for the order checks: joins the first time it sees the folder, combines after, and reads a Mac's file
+/// for the first time as the app does (`newcomers`).
+struct OrderMac {
+    let mac: UUID
+    let name: String
+    var lists: BookmarkLists
+    var record: SyncRecord
+    var known: Set<UUID> = []
+    var joined = false
+
+    /// Mail in Favorites and Work[Jira] in Pinned, under ids that sort by `rank`.
+    init(_ name: String, mac: UUID, rank: Int) {
+        self.name = name
+        self.mac = mac
+        func id(_ kind: Int) -> UUID { UUID(uuidString: "\(rank)\(kind)000000-0000-0000-0000-000000000000")! }
+        var mail = bookmark("Mail", "https://mail.example"), jira = bookmark("Jira", "https://jira.example")
+        mail.id = id(1)
+        jira.id = id(2)
+        var work = PinnedFolder(name: "Work", isOpen: false, children: [.bookmark(jira)])
+        work.id = id(3)
+        lists = BookmarkLists(favorites: ["default": [mail]], bookmarks: [], pinned: [:], pinnedTree: ["default": [.folder(work)]])
+        record = SyncRecord(mac: mac, macName: name)
+    }
+
+    mutating func pass(seeing files: [SyncRecord], at time: Date) {
+        let others = files.filter { $0.mac != mac }
+        let result: SyncLists.Result
+        if joined {
+            let newcomers = Set(others.map(\.mac)).subtracting(known)
+            result = SyncLists.combine(local: lists, base: record, others: others, newcomers: newcomers, match: SyncProfileMatch(names: [:]), now: time)
+        } else {
+            result = SyncLists.join(local: lists, others: others, mac: mac, macName: name, match: SyncProfileMatch(names: [:]), now: time)
+            joined = true
+        }
+        known.formUnion(others.map(\.mac))
+        lists = result.lists
+        record = result.record
+    }
+
+    mutating func change(at time: Date, _ body: (inout BookmarkLists) -> Void) {
+        body(&lists)
+        record = SyncLists.stamp(lists, base: record, names: [:], now: time)
+    }
+}
+
+/// Runs `steps` (a Mac, and the Macs whose files it sees then), then lets every Mac see every file until nothing
+/// changes. Says what went wrong, or nil.
+func orderRun(macs count: Int, macOrder: [Int], copyOrder: [Int], steps: [(Int, [Int])]) -> String? {
+    let names = ["A", "B", "C", "D"]
+    var macs = (0..<count).map { index in
+        OrderMac(names[index], mac: UUID(uuidString: "F\(macOrder[index])000000-0000-0000-0000-000000000000")!, rank: copyOrder[index] + 1)
+    }
+    var time = t(10_000)
+    func step(_ index: Int, _ seeing: [Int]) {
+        time = time.addingTimeInterval(1)
+        let files = seeing.map { macs[$0].record }
+        macs[index].pass(seeing: files, at: time)
+    }
+    func everyone(rounds: Int = 4) {
+        for _ in 0..<rounds { for index in macs.indices { step(index, Array(macs.indices)) } }
+    }
+    for (index, seeing) in steps { step(index, seeing) }
+    everyone()
+    let shapes = macs.map { shape($0.lists) }
+    guard shapes.allSatisfy({ $0 == "Mail | Work[Jira]" }) else { return "not one copy each: \(shapes)" }
+    let ids = macs.map { mac in [mac.lists.all.map(\.id), mac.lists.pinned.values.flatMap(\.allFolders).map(\.id)].flatMap { $0 }.map(\.uuidString).sorted() }
+    guard Set(ids.map { $0.joined() }).count == 1 else { return "Macs kept different copies" }
+    // The copy kept is the lowest id among the Macs that joined alone (one that joined seeing others took theirs), so
+    // it's the one any Mac would pick.
+    let alone = macs.indices.filter { index in steps.first { $0.0 == index }?.1.isEmpty ?? true }
+    let lowest = alone.map { copyOrder[$0] + 1 }.min()!
+    guard ids[0].allSatisfy({ $0.hasPrefix("\(lowest)") }) else { return "kept a copy that isn't the lowest id: \(ids[0])" }
+    // Deleting the kept copy on any Mac sticks everywhere.
+    let deleter = (macOrder[0] + 1) % count
+    time = time.addingTimeInterval(1)
+    let mail = macs[deleter].lists.all.first { $0.title == "Mail" }!.id
+    macs[deleter].change(at: time) { _ = $0.remove(mail) }
+    everyone()
+    guard macs.allSatisfy({ shape($0.lists) == " | Work[Jira]" }) else { return "a deleted copy came back: \(macs.map { shape($0.lists) })" }
+    // Two sites at one address made after the Macs saw each other's files are both kept.
+    time = time.addingTimeInterval(1)
+    macs[0].change(at: time) {
+        $0.insert(bookmark("Docs", "https://docs.example"), into: .favorites(.defaultProfile))
+        $0.insert(bookmark("Docs again", "https://docs.example"), into: .favorites(.defaultProfile))
+    }
+    everyone()
+    guard macs.allSatisfy({ shape($0.lists).hasPrefix("Docs, Docs again") || shape($0.lists).hasPrefix("Docs again, Docs") }) else {
+        return "two sites made at one address after joining were merged: \(macs.map { shape($0.lists) })"
+    }
+    return nil
+}
+
+do {
+    // Each scenario: (Mac, the Macs whose files it sees). A Mac that sees nobody's joins alone.
+    let scenarios: [(name: String, macs: Int, steps: [(Int, [Int])])] = [
+        // The review's: A and B join apart, C joins seeing both; then A reads C first, B later.
+        ("three Macs, C's file first", 3, [(0, []), (1, []), (2, [0, 1]), (0, [2]), (0, [1, 2]), (1, [0, 1, 2])]),
+        // The same, but A reads B's and C's files in one pass.
+        ("three Macs, both in one pass", 3, [(0, []), (1, []), (2, [0, 1]), (0, [1, 2]), (1, [0, 2])]),
+        // Each of B's copies known to A only through C, which saw B alone.
+        ("three Macs, through a third", 3, [(0, []), (1, []), (2, [1]), (0, [2]), (1, [2]), (0, [1, 2])]),
+        // Four Macs all apart, then in pairs, then the pairs together.
+        ("four Macs in pairs", 4, [(0, []), (1, []), (2, []), (3, []), (0, [1]), (1, [0]), (2, [3]), (3, [2]), (0, [2]), (3, [0, 1])]),
+        // Four: A and B apart, C sees A only, D sees B only, then each side through the other's newcomer.
+        ("four Macs, two sides", 4, [(0, []), (1, []), (2, [0]), (3, [1]), (0, [3]), (1, [2]), (2, [3]), (3, [0, 1, 2])]),
+        // Four: A, B and C apart, D joins seeing all three, A reads D first, B reads C and D in one pass.
+        ("four Macs, one joins all", 4, [(0, []), (1, []), (2, []), (3, [0, 1, 2]), (0, [3]), (1, [2, 3]), (2, [0])]),
+    ]
+    for scenario in scenarios {
+        let orders = permutations(Array(0..<scenario.macs))
+        var failed: [String] = []
+        for macOrder in orders {
+            for copyOrder in orders {
+                if let problem = orderRun(macs: scenario.macs, macOrder: macOrder, copyOrder: copyOrder, steps: scenario.steps) {
+                    failed.append("Mac ids \(macOrder), copies \(copyOrder): \(problem)")
+                }
+            }
+        }
+        check(failed.isEmpty, "\(scenario.name): \(failed.count) of \(orders.count * orders.count) orders: \(failed.prefix(2))")
+    }
+}
+
 // MARK: - Passes against folders
 
 /// Lets the main run loop go until the Mac's pass and its files are done.
@@ -390,9 +523,9 @@ func settle(_ sync: Sync, at seconds: TimeInterval = 0.05) {
 /// Every made-up Mac's defaults suite, so none is left in ~/Library/Preferences when the checks end.
 var madeSuites: Set<String> = []
 
-/// Empties a suite and deletes the file macOS keeps it in.
+/// Deletes the file macOS keeps a suite in. Written out first and then deleted, not emptied: emptying it leaves a write
+/// pending that can bring the file back, empty, after the checks end.
 func removeSuite(_ suite: String) {
-    UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
     CFPreferencesAppSynchronize(suite as CFString)
     let file = FileManager.default.homeDirectoryForCurrentUser.appending(path: "Library/Preferences/\(suite).plist")
     try? FileManager.default.removeItem(at: file)
@@ -1046,6 +1179,28 @@ do {
     relaunched.finish()
     b.finish()
     c.finish()
+}
+
+// S3 through folders: A and B join apart, C joins once both files are there; A then reads C's file first, or B's and
+// C's in one pass. Every Mac ends with one copy of each, under the same ids.
+for onePass in [false, true] {
+    let fa = makeFolder("S3-\(onePass)a/Side Tabs"), fb = makeFolder("S3-\(onePass)b/Side Tabs"), shared = makeFolder("S3-\(onePass)/Side Tabs")
+    let a = TestMac("MacBook Air", folder: fa, lists: mailAndWork)
+    let b = TestMac("iMac", folder: fb, lists: mailAndWork)
+    try! FileManager.default.createDirectory(at: shared, withIntermediateDirectories: true)
+    try! FileManager.default.copyItem(at: fa.appending(path: "MacBook Air.json"), to: shared.appending(path: "MacBook Air.json"))
+    try! FileManager.default.copyItem(at: fb.appending(path: "iMac.json"), to: shared.appending(path: "iMac.json"))
+    let c = TestMac("Mac mini", folder: shared)
+    check(shape(c.store.bookmarkLists) == "Mail | Work[Jira]", "the Mac that joins seeing both keeps one copy: \(shape(c.store.bookmarkLists))")
+    try! FileManager.default.copyItem(at: shared.appending(path: "Mac mini.json"), to: fa.appending(path: "Mac mini.json"))
+    if !onePass { a.pass() }
+    try! FileManager.default.copyItem(at: fb.appending(path: "iMac.json"), to: fa.appending(path: "iMac.json"))
+    a.pass()
+    a.pass()
+    check(shape(a.store.bookmarkLists) == "Mail | Work[Jira]", "\(onePass ? "both in one pass" : "C's file first"): one copy: \(shape(a.store.bookmarkLists))")
+    func ids(_ mac: TestMac) -> [UUID] { (mac.store.bookmarkLists.all.map(\.id) + mac.store.bookmarkLists.pinned.values.flatMap(\.allFolders).map(\.id)).sorted { $0.uuidString < $1.uuidString } }
+    check(ids(a) == ids(c), "the same copies as the Mac that joined seeing both")
+    a.finish(); b.finish(); c.finish()
 }
 
 // S1: Change… with Sync off, to the folder another Mac moved the files to: the changes made while off are combined, not
