@@ -18,6 +18,7 @@ struct SideTabsApp: App {
             MenuContent(app: appDelegate)
                 .environment(appDelegate.settings)
                 .environment(appDelegate.store)
+                .environment(appDelegate.sync)
         }
     }
 }
@@ -27,6 +28,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let store = TabStore()
     let favicons = FaviconStore()
     let rows = SidebarRows()
+    /// Sync (docs/adr/0001-sync-through-a-folder.md): the Profile's lists kept in the Side Tabs folder.
+    private(set) lazy var sync = Sync(store: store)
     private(set) lazy var updater = Updater(settings: settings)
     private lazy var tabCleanup = TabCleanupScheduler(store: store, settings: settings)
     /// "Close folders when Safari opens" (#90).
@@ -62,6 +65,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         // Before the sidebar first shows, so it never shows folders that are about to close.
         foldersOnSafariLaunch.start()
+        sync.profileNames = { [weak self] in self?.safariProfiles.syncNames ?? [:] }
+        sync.onFileMoved = { [weak self] folder in
+            // Not in the middle of the pass that noticed.
+            DispatchQueue.main.async { self?.askWhereSyncFolderWent(folder) }
+        }
+        store.onSave = { [weak self] in self?.sync.listsSaved() }
+        sync.start()
 
         let panel = SidebarPanel(rootView: SidebarView()
             .environment(store)
@@ -194,6 +204,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             showWelcome()
             return
         }
+        // Copies set up before Sync ask for Documents access at their first launch after the update (decision 13).
+        if sync.needsDocumentsStep {
+            showWelcome()
+            return
+        }
         guard !settings.hasCompletedSetup else { return }
         Task { @MainActor in
             if await Permissions.extensionEnabled() {
@@ -226,6 +241,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             dock?.restoreSafariFrame(waiting: true)
         }
         store.save()
+        sync.saveBeforeQuitting()
         safariProfiles.saveIfNeeded()
         // A quit right after launch would otherwise leave state.json.bak's temporary file half written (#59).
         SavedFile.waitForBackups()
@@ -282,6 +298,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             )
             .environment(store)
             .environment(settings)
+            .environment(sync)
             welcomeWindow = makeWindow(title: "Set Up Side Tabs", content: view)
         }
         present(welcomeWindow)
@@ -292,6 +309,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             settingsWindow = makeWindow(title: "Side Tabs Settings", content: SettingsView(updater: updater)
                 .environment(settings)
                 .environment(safariProfiles)
+                .environment(sync)
                 .environment(\.showArcImport, ShowArcImportAction { [weak self] in self?.showArcImport() }))
         }
         present(settingsWindow)
@@ -343,6 +361,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if let escape { NSEvent.removeMonitor(escape) }
         }
         return alert.runModal() == .alertSecondButtonReturn
+    }
+
+    /// This Mac's file has gone from the Side Tabs folder (decision 17): most likely another Mac moved the folder with
+    /// Change…. Asked once, in front of Safari, as setup comes up when Accessibility access is lost.
+    private func askWhereSyncFolderWent(_ folder: URL) {
+        presentingOwnWindow = true
+        defer {
+            presentingOwnWindow = false
+        }
+        NSApp.activate()
+        let place = SyncFolder.describe(folder)
+        let alert = NSAlert()
+        alert.messageText = "Did you move your Side Tabs folder on another Mac?"
+        alert.informativeText = "Your Favorites and Pinned aren't in “\(place.name)” in \(place.parent) anymore. Choose where they are now to keep syncing on this Mac."
+        alert.addButton(withTitle: "Choose Folder…")
+        alert.addButton(withTitle: "Turn Off Sync")
+        alert.window.level = .modalPanel
+        if alert.runModal() == .alertFirstButtonReturn {
+            if let chosen = SyncFolderPicker.choose(startingAt: folder, message: "Choose the folder your Favorites and Pinned are in now.") {
+                sync.changeFolder(to: chosen)
+            }
+        } else {
+            sync.turnOffAfterMove()
+        }
+        dock?.bringSafariForward()
     }
 
     private func makeWindow<Content: View>(title: String, content: Content) -> NSWindow {

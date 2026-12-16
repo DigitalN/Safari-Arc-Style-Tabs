@@ -3295,6 +3295,39 @@ final class TabStore {
         save()
     }
 
+    // MARK: - Sync
+
+    /// Told after each save, so Sync (Sync.swift) can send changes to the lists to the Side Tabs folder.
+    @ObservationIgnored var onSave: (() -> Void)?
+
+    /// Lists combined with what other Macs saved (Sync.swift). An item removed on another Mac, or in a folder deleted
+    /// there, is removed here as Remove from Pinned removes it: its tabs stay open, back under Tabs (decision 22). One
+    /// moved between Favorites and Pinned keeps its tabs. Whether a folder is open is this Mac's own, and comes in
+    /// unchanged.
+    func applySyncedLists(_ lists: BookmarkLists) {
+        guard lists != bookmarkLists else { return }
+        let gone = Set(bookmarkLists.all.map(\.id)).subtracting(lists.all.map(\.id))
+        bookmarkLists = lists
+        changeBookmarkTabs { tabs in
+            for id in gone {
+                tabs.forget(bookmark: id)
+            }
+            for snapshot in snapshots.values {
+                tabs.unlinkTabs(in: snapshot) { bookmarkIds(shownIn: $0, instance: snapshot.instance) }
+            }
+        }
+        switch renaming {
+        case .folder(let renamed)? where folder(renamed) == nil:
+            cancelRename(how: .gone)
+        case .bookmark(let renamed)? where bookmarkLists.bookmark(renamed) == nil:
+            cancelRename(how: .gone)
+        default:
+            break
+        }
+        log.notice("lists changed on another Mac: \(gone.count) items removed, \(lists.all.count) in all now")
+        scheduleSave()
+    }
+
     static var defaultStateURL: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         return base.appending(path: "Side Tabs", directoryHint: .isDirectory).appending(path: "state.json")
@@ -3343,5 +3376,6 @@ final class TabStore {
         } catch {
             NSLog("Side Tabs: could not save state: \(error)")
         }
+        onSave?()
     }
 }

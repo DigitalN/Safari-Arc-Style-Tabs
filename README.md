@@ -32,6 +32,7 @@ Apple, so Apple hasn't checked it; all of its code is on this page.
   each profile. An opened one keeps its tab; − closes it, back to the saved page.
 - **Folders**: right-click in Pinned and choose New Folder, then drag sites in. Folders can
   hold folders, and can close each time Safari opens.
+- **Sync**: Favorites and Pinned stay the same on your Macs, through Documents in iCloud Drive.
 - **Mute**: click the speaker on anything playing sound, or right-click a tab, site or
   folder to mute it before it plays.
 - **Import from Arc**: brings each Arc space's favorites and pinned tabs into the Safari
