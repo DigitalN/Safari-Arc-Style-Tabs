@@ -101,3 +101,7 @@ Don't undo these without asking:
   GLOSSARY.md and `docs/adr/`, but never writes the code. Building goes to a linked
   sub-session on Opus at medium effort, with a complete brief. Code review goes to a
   different session entirely, started fresh, on Opus at extra-high (xhigh) effort.
+- Side Tabs is low stakes. Before merging, fix a review's showstoppers: lists lost or
+  reverted, items duplicated or coming back, crashes or loops, anything broken in ordinary
+  use, and the log carrying private text. A bug ordinary use is unlikely to hit becomes a
+  GitHub issue to fix later, not another round of fixes and review.
