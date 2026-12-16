@@ -97,3 +97,7 @@ Don't undo these without asking:
 
 - When fixing a reported problem, think through the related cases and fix the whole
   class, so the maintainer doesn't have to report each one.
+- A grilling or design session only orchestrates: it settles the design and writes
+  GLOSSARY.md and `docs/adr/`, but never writes the code. Building goes to a linked
+  sub-session on Opus at medium effort, with a complete brief. Code review goes to a
+  different session entirely, started fresh, on Opus at extra-high (xhigh) effort.
