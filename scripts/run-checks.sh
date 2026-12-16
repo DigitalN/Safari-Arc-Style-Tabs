@@ -29,6 +29,27 @@ swiftc -o "$WORK/store-checks" \
     SideTabs/ExtensionCopyCheck.swift SideTabs/TabAudio.swift SideTabs/FoldersOnSafariLaunch.swift SideTabs/SavedFile.swift
 "$WORK/store-checks"
 
+# Sync (docs/adr/0001-sync-through-a-folder.md): combining the Profile's lists of several Macs with made-up files from
+# "other Macs": offline edits on two Macs, a deletion against an edit, moves into and out of folders, a profile matched by
+# name, one this Mac doesn't have, the combine when first joining a folder that has lists, open or closed staying on each
+# Mac, unreadable files, moving the folder, and when this Mac asks where its file went. Every folder is a temporary one:
+# nothing here reads or writes Documents, the real Side Tabs folder, or Application Support.
+echo "== sync"
+swiftc -o "$WORK/sync-checks" \
+    Tests/SyncChecks/main.swift SideTabs/SyncLists.swift SideTabs/SyncFolder.swift SideTabs/Sync.swift \
+    SideTabs/TabStore.swift SideTabs/Models.swift SideTabs/TabBarMatcher.swift \
+    SideTabs/BookmarkTabs.swift Shared/Bridge.swift SideTabs/TabCleanup.swift SideTabs/FavoritesReveal.swift \
+    SideTabs/BookmarkLists.swift SideTabs/PinnedTree.swift SideTabs/ProfileKey.swift SideTabs/SwitchPreviewRules.swift SideTabs/CopySilence.swift \
+    SideTabs/ExtensionCopyCheck.swift SideTabs/TabAudio.swift SideTabs/FoldersOnSafariLaunch.swift SideTabs/SavedFile.swift
+"$WORK/sync-checks"
+# Paths carry the user's name and file names the Mac's, so neither goes into the log from Sync.
+if grep -nE '(\blog\.(notice|info|error|debug|warning|fault))\(.*\\\([^)]*\b(folder|path|url|URL|name|macName|fileName|own)\b' \
+    SideTabs/Sync.swift SideTabs/SyncFolder.swift SideTabs/SyncLists.swift; then
+    echo "FAIL: a Sync log line carries a path or a file's name; log counts and states only"
+    exit 1
+fi
+echo "no paths or file names in Sync's log"
+
 # Which tabs cleanup closes, the clocks it keeps, its list of closed tabs and reopening them (#27).
 # Like the store checks, every store here keeps its state in a temporary folder.
 echo "== tab cleanup"

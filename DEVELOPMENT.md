@@ -69,7 +69,12 @@ URL, that commands only go to the extension one way, and a compile check of the 
 cover the speakers of pinned rows, favorites' tiles and collapsed folders and what a click on each mutes, and which of
 Safari's launches close Pinned's folders, by the launch date Side Tabs last saw. And what's kept of a state.json,
 profiles.json or minimized-windows.json that a build can't read whole, against made-up files: what each loses, the
-older keys it falls back to, and the copy set aside before it's saved over (#59). It doesn't touch the
+older keys it falls back to, and the copy set aside before it's saved over (#59). The sync checks (`Tests/SyncChecks`) combine made-up files from "other Macs":
+offline edits on two Macs, a deletion against an edit, moves into and out of folders, a profile matched by name and one
+this Mac doesn't have, the combine when first joining a folder that has lists, open or closed staying on each Mac,
+unreadable files, moving the folder, Documents access, and when a Mac asks where its file went; a state.json or record
+that can't be read whole, a join while another Mac's file can't be read yet, a Mac set up from another's backup, other
+apps' files in the folder, a read-only folder, Change… during a pass, and the save at quit; all in temporary folders. It doesn't touch the
 installed app, Safari, or your saved bookmarks and names. Anything that needs the real
 Safari (clicks, windows, timing) still has to be tried by hand.
 
@@ -253,6 +258,9 @@ separate window that the app keeps attached to Safari's window:
     File → New Window without a switch (nothing waits for them on ProfileReader's queue), and *Minimize other
     profiles' windows* leaves those windows, by number, alone until the import window closes (`NewWindowExemption`). state.json is copied next to
     itself (`state before Arc import <date>.json`) before the import's one save.
+  - `Sync` keeps the Profile's lists in the Side Tabs folder (Documents/Side Tabs unless changed in Settings) and
+    combines in what other Macs save there (see *Sync* below, and `docs/adr/0001-sync-through-a-folder.md`).
+    `SyncLists` holds the rules for combining, `SyncFolder` reads and writes the folder's files.
   - `FaviconStore` asks the extension for icons and keeps them.
   - `SafariProfiles` runs the profile buttons in the bottom bar. `ProfileReader` reads Safari's
     profiles through Accessibility (File → New Window, and each window's toolbar profile button),
@@ -306,7 +314,8 @@ separate window that the app keeps attached to Safari's window:
   `check-installed.sh` checks that `/Applications` has the only copy, `run-checks.sh` runs
   the checks, and `make-icons.swift` regenerates the icons.
 
-Bookmarks and tab names are stored in `~/Library/Application Support/Side Tabs/state.json`,
+Bookmarks and tab names are stored in `~/Library/Application Support/Side Tabs/state.json` (with Sync on, the
+Favorites and Pinned are also in the Side Tabs folder: see *Sync* below),
 and so are tab cleanup's clocks (when each tab was last looked at) and its list of closed tabs.
 The list holds titles and URLs, so it stays out of the log. Pinned's folders are under `pinnedTree`
 key; the flat `pinned` key is still written, with every pinned item in display order, so a version
@@ -325,6 +334,149 @@ beside it. Side Tabs never reads those copies: they're there to put back by hand
 saved again until Side Tabs restarts. A state.json read with nothing left out is also copied to `state.json.bak` at
 launch, over the last one. The log's `saved` category says, for each file, the keys read and how many entries each had,
 and anything left out, by key name: never what's in them. Nothing shows in the app.
+
+## Sync
+
+Sync keeps each profile's Favorites and Pinned (the Profile's lists, in `GLOSSARY.md`) in the Side Tabs folder, one file
+per Mac, and whatever syncs that folder (usually iCloud Drive) carries them between Macs. The decision and what was
+weighed are in `docs/adr/0001-sync-through-a-folder.md`.
+
+- **The files.** In the folder, each Mac writes only its own file, named after the Mac when first made
+  (`MacBook Air.json`), and reads all the others. Inside are the Mac's id (`mac`, which stays when the Mac or the file
+  is renamed), each profile's key and name (`profiles`), one entry per favorite, pinned item and folder (`items`), and
+  the ids deleted and when (`deleted`). An entry has what it is (`title`, `url`, `faviconURL`, with `editedAt`) and where
+  it is (`profile`, `list`, `parent` folder and `order` key, with `movedAt`). Whether a folder is open isn't in it: that
+  stays in each Mac's state.json. Deleting a Mac's file in Finder loses nothing, since every Mac's file holds everything
+  it combined. A file counts as a Side Tabs file when it's JSON with a `mac` key; other apps' files in the folder are
+  left alone. Each Mac's file also says which hardware wrote it (`device`, a hash of the Mac's hardware id), so a Mac
+  set up from another's backup (Migration Assistant, Time Machine), which comes with that Mac's id, notices and takes
+  an id and a file of its own.
+- **What stays on each Mac.** Everything else: tabs' names, which tabs are favorites' and pinned items', cleanup,
+  minimized windows, settings, the profile buttons' order, and profiles' names and symbols. The lists are still saved in
+  state.json too, so Side Tabs works the same with Sync off or the folder out of reach.
+- **Combining.** `synced-lists.json` in Application Support is this Mac's lists as it last combined them, and the same
+  as its file in the folder. A pass compares the lists with it to find what changed here (`SyncLists.stamp`), stamps
+  each change with the time it was noticed, then takes, for each entry, the latest content and the latest place across
+  every Mac's file (`SyncLists.merge`). An entry deleted after its last change stays deleted, and deletions are never
+  dropped, so a Mac that hasn't heard of one doesn't bring the item back. Order is an order key per entry, so a move or
+  an add changes only that entry. An item whose folder was deleted on another Mac goes to the end of Pinned's top level.
+  A pass runs at launch, after each save of the lists, within half a second of the folder changing (a dispatch source
+  on the folder), and on a look every 15 seconds that reads only the folder's names, sizes and dates.
+- **Profiles** match by Safari's profile id (`ProfileKey`). An id that isn't a profile on this Mac matches the one
+  profile here with the same name; otherwise its lists are kept as they are, under its own id, and never dropped.
+- **Turning Sync off and on.** Off, nothing is written to the folder, but changes to the lists are still stamped into
+  `synced-lists.json` with the time they were made, unpins and deletions included; the same when Sync turns itself off
+  because Documents access was taken away. On again with that record, in the same folder or one that holds this Mac's
+  own file (another Mac moved it there with Change…, and this Mac picked it with Sync off), they're combined item by
+  item with what the other Macs did meanwhile, as changes made offline are: the later edit wins, and another Mac's later
+  deletion still applies. Without the record, or with a folder this Mac's file isn't in, it's a join, as below.
+- **Joining a folder that has lists** while this Mac has its own (first launch, Sync turned back on without its record
+  or with another folder, a folder picked that has lists, or a launch where state.json or `synced-lists.json` couldn't
+  be read whole): the folder's arrangement stays, and what only this Mac had goes at the end of the same profile's list,
+  matched by address (a folder by name). An id the folder has deleted isn't this Mac's own: it stays deleted. While a
+  Mac's file in the folder can't be read yet (iCloud Drive still downloading it), joining waits for it, and Settings
+  says so. The first time a Mac's file is read after joining (two Macs that joined before either saw the other's file),
+  an item both have at one address, or a folder both have by name, is kept once; so is one held by two Macs' files a
+  joining Mac finds in the folder. Only an item the other Mac's file has never held is paired, so two sites at one
+  address made after the Macs saw each other's files both stay. Every Mac keeps the copy with the lowest id and
+  remembers the other as deleted, so any number of Macs, reading the files in any order, end up with the same one. First
+  state.json is copied to `state before Sync <date>.json` and the folder's files to `Side Tabs folder before Sync
+  <date>/`, both in Application Support. No backup ever goes in the Side Tabs folder: `synced-lists.json.bak` and the
+  copy of an unreadable file of this Mac's (`Sync file unreadable <date>.json`) are in Application Support too. A join
+  that can't finish backs up once per folder, not at each try.
+- **When the folder can't be reached** (a drive unplugged, access taken away), changes keep their time in
+  `synced-lists.json` and go to the folder when it's back. Settings says so, and likewise when the folder can be read
+  but not written to, or this Mac's file can't be written over (locked in Finder, a full disk): then it tries again after
+  1, 2, 4 and 8 seconds and at each 15-second look, not at each change in the folder, and a Mac's file read for the first
+  time is backed up for once. A folder that is a volume (a drive picked whole) is waited for when it's unmounted. When this Mac's own file has gone from a
+  folder it wrote to, or the folder has gone while the folder it was in is still there, another Mac most likely moved it
+  with **Change…**: Side Tabs asks once where it went, and never makes the file again there, not even with Sync turned
+  off and on again or at quit; only choosing a folder with Change… ends it. Another Mac's file going never asks
+  anything. Choosing the same folder in that question writes this Mac's file there again from its record.
+- **Change…** to the folder already in use, under any spelling (iCloud Drive's Documents is a link to the home's
+  Documents), moves and removes nothing. Otherwise it moves every Mac's Side Tabs file to the new folder and deletes the
+  old one if nothing's left in it (other apps' files stay, and so does their folder). A folder that already has Side
+  Tabs files is joined as above, unless one of them is this Mac's own, which it carries on with; this Mac's file then
+  leaves the old folder. Other apps' files in the new folder don't count. Change… during a pass waits for the pass to
+  end.
+- **Documents access.** macOS asks before Side Tabs can use Documents, so setup has a step for it, and copies set up
+  before Sync open setup at that step once. Nothing looks in Documents before that step is answered, not even to see
+  whether a file is there, so macOS never asks early. Declined, Sync turns off and Settings says why.
+- **No file coordination.** Files aren't read or written through `NSFileCoordinator`: each Mac writes only its own
+  file, whole, by an atomic rename, and nothing else edits it, so there's no writer to coordinate with on this Mac;
+  iCloud Drive picks up the rename as one change. A file not downloaded yet is asked for and counted as unreadable
+  until it's there (reading one that's evicted downloads it, on Sync's own queue), and an unreadable file is never
+  written over, except this Mac's own, which is copied aside first.
+- **Settings and the log.** The app's defaults keep `syncEnabled`, `SyncFolder` (the folder's path; none means
+  Documents/Side Tabs), `syncDocumentsAsked`, `syncOffReason` (why Sync turned itself off), `syncMac` (this Mac's id),
+  `syncDevice` (the hardware it was made on), `syncFileName`, `syncJoinedFolder` (the folder it last wrote its file
+  to), `syncMovedAsked` (the folder it asked about), `syncKnownMacs` (the Macs whose files it has read) and
+  `syncJoinBackup` (the folder a join that hasn't finished was backed up for) and `syncNewcomerBackup` (the folder and
+  the Macs read for the first time that the last backup was for). The log's `sync` category says what each pass decided, by counts and states, never a path or
+  a file's name, which carry the user's and the Mac's names.
+
+### Trying Sync on the maintainer's Mac
+
+A test build combines the folder's lists into the real ones in state.json, so first set aside everything Side Tabs
+keeps, with Side Tabs quit (not Safari):
+
+```bash
+osascript -e 'tell application id "com.digitaln.sidetabs" to quit'
+B=~/Desktop/"Side Tabs before Sync test"
+mkdir -p "$B"
+ditto ~/Library/Application\ Support/Side\ Tabs "$B/Side Tabs"
+defaults export com.digitaln.sidetabs "$B/defaults.plist"
+```
+
+Then point the test build at a test folder, never the real Documents/Side Tabs, before it starts:
+
+```bash
+mkdir -p ~/Desktop/"Sync test"
+defaults write com.digitaln.sidetabs SyncFolder ~/Desktop/"Sync test/Side Tabs"
+```
+
+Then put files from made-up "other Macs" in it (copy a Mac's file, give it a new `mac` id, and change a title or delete
+an entry) and watch `/usr/bin/log stream --info --predicate 'subsystem == "com.digitaln.sidetabs" AND category == "sync"'`.
+Afterwards, quit the test build (not Safari) and put everything back as it was: Application Support whole (which
+takes away `synced-lists.json`, its `.bak`, and the `state before Sync …` and `Side Tabs folder before Sync …` copies),
+and the defaults whole (which takes away `SyncFolder` and every `sync…` key the test build wrote). Run it as one
+block: it sets `B` again, since a shell doesn't keep it between commands, and changes nothing unless both backups are
+there:
+
+```bash
+B=~/Desktop/"Side Tabs before Sync test"
+if [ -n "$(ls -A "$B/Side Tabs" 2>/dev/null)" ] && [ -s "$B/defaults.plist" ]; then
+  osascript -e 'tell application id "com.digitaln.sidetabs" to quit'
+  rm -rf ~/Library/Application\ Support/Side\ Tabs
+  ditto "$B/Side Tabs" ~/Library/Application\ Support/Side\ Tabs
+  defaults delete com.digitaln.sidetabs
+  defaults import com.digitaln.sidetabs "$B/defaults.plist"
+  defaults read com.digitaln.sidetabs | grep -i sync
+else
+  echo "The backups aren't both in $B, so nothing was put back."
+fi
+```
+
+The `grep` line should show nothing. Then delete the test folder and `$B`, and put the release back as below, which
+starts it again.
+
+### Trying Sync on two Macs
+
+1. On both Macs, Documents must be in iCloud Drive (System Settings → Apple Account → iCloud → iCloud Drive → *Desktop &
+   Documents Folders*), or pick the same iCloud Drive folder with **Change…** on both.
+2. Before installing, compare the profiles' ids: on each Mac, look at the `key` of each profile in
+   `~/Library/Application Support/Side Tabs/profiles.json`. Safari may or may not give a profile the same id on both
+   Macs; if not, Side Tabs matches profiles by name, so give them the same names. Only profiles whose window Side Tabs
+   has seen have a `key`.
+3. Install the build on the first Mac and allow Documents access in setup. `Documents/Side Tabs/<Mac name>.json`
+   appears.
+4. Install it on the second Mac once the first Mac's file has arrived there. If it had lists of its own, setup's combine
+   keeps the first Mac's arrangement and adds the second Mac's own items at the end; both are backed up first.
+5. Try: add, rename, move into and out of a folder, and remove on one Mac, and see each show up on the other within a few
+   seconds of iCloud Drive bringing the file. Turn Wi-Fi off on one Mac, change things on both, turn it on: both Macs end
+   up with both sets of changes. Close a folder on one: it stays open on the other.
+6. Change… on one Mac to another folder: the other Mac asks *Did you move your Side Tabs folder on another Mac?* Choose
+   Folder… and pick the new folder to carry on.
 
 To try cleanup without waiting 12 hours, leave Safari open (tab ids are only good until it
 restarts), quit Side Tabs, move times in `cleanup.lastViewed` back by a day or more (they're

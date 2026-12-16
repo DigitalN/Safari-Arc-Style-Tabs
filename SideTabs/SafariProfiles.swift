@@ -60,6 +60,12 @@ final class SafariProfiles {
     /// With one profile, only the + shows.
     var showsButtons: Bool { profiles.count > 1 }
 
+    /// The profiles whose ids are known, by `ProfileKey.rawValue`, with their names: what Sync matches another Mac's
+    /// profiles to, and saves with each profile's lists (decision 5).
+    var syncNames: [String: String] {
+        Dictionary(profiles.compactMap { profile in profile.key.map { ($0.rawValue, profile.name) } }, uniquingKeysWith: { first, _ in first })
+    }
+
     @ObservationIgnored private let tracker: SafariTracker
     @ObservationIgnored private let store: TabStore
     @ObservationIgnored private let settings: AppSettings

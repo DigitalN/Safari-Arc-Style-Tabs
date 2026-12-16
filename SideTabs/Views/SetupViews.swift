@@ -48,6 +48,7 @@ struct WelcomeView: View {
 
     @Environment(TabStore.self) private var store
     @Environment(AppSettings.self) private var settings
+    @Environment(Sync.self) private var sync
     @State private var accessibility = Permissions.accessibilityGranted
     @State private var extensionEnabled = false
     @State private var askedForAccessibilityAt: Date?
@@ -59,7 +60,7 @@ struct WelcomeView: View {
 
     /// The first step that isn't done yet; nil once everything is.
     private var currentStep: Int? {
-        [accessibility, extensionEnabled, websiteAccess].firstIndex(of: false)
+        [accessibility, extensionEnabled, websiteAccess, !sync.needsDocumentsStep].firstIndex(of: false)
     }
 
     var body: some View {
@@ -82,6 +83,7 @@ struct WelcomeView: View {
                     accessibilityStep(state(of: 0, current: current))
                     extensionStep(state(of: 1, current: current))
                     websiteStep(state(of: 2, current: current))
+                    syncStep(state(of: 3, current: current))
                 }
                 .padding(.horizontal, 16)
                 .padding(.bottom, 20)
@@ -93,7 +95,7 @@ struct WelcomeView: View {
 
             HStack {
                 if let current = currentStep {
-                    Text("Step \(current + 1) of 3")
+                    Text("Step \(current + 1) of 4")
                         .foregroundStyle(.secondary)
                     Spacer()
                     Button("Finish Later", action: onLater)
@@ -183,6 +185,20 @@ struct WelcomeView: View {
             .foregroundStyle(.secondary)
             Button("Open Safari Settings") { Permissions.openExtensionSettings() }
                 .buttonStyle(.borderedProminent)
+        }
+    }
+
+    /// Documents access for Sync (decision 13). macOS asks once; declined, Sync turns off and Settings says why.
+    private func syncStep(_ state: SetupStepState) -> some View {
+        SetupStepCard(number: 4, title: "Keep Favorites and Pinned the same on your Macs", state: state) {
+            Text("Side Tabs keeps them in \(sync.folderDisplay), so your other Macs that use the same folder show the same lists. macOS asks once whether Side Tabs can use Documents.")
+                .foregroundStyle(.secondary)
+            HStack(spacing: 14) {
+                Button("Allow Access to Documents…") { sync.askForDocumentsAccess() }
+                    .buttonStyle(.borderedProminent)
+                Button("Don't Sync") { sync.declineInSetup() }
+                    .buttonStyle(.link)
+            }
         }
     }
 
@@ -367,6 +383,10 @@ struct SettingsView: View {
                 }
             }
 
+            Section("Sync") {
+                SyncSettings()
+            }
+
             Section("General") {
                 Toggle("Open at login", isOn: Binding(
                     get: { settings.launchAtLoginStatus() },
@@ -437,6 +457,69 @@ private struct WindowBecameKey: NSViewRepresentable {
 
         /// Clicks go to the settings in front of it.
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+}
+
+/// Settings → Sync (decision 21): the toggle, the Side Tabs folder with Change…, and a line only when something's wrong.
+private struct SyncSettings: View {
+    @Environment(Sync.self) private var sync
+
+    var body: some View {
+        Toggle(isOn: Binding(get: { sync.isEnabled }, set: { sync.setEnabled($0) })) {
+            Text("Sync Favorites and Pinned")
+            Text("Your other Macs that use the same folder show the same lists.")
+        }
+        LabeledContent("Folder") {
+            HStack {
+                Text(sync.folderDisplay)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Button("Change…") {
+                    if let chosen = SyncFolderPicker.choose(startingAt: sync.folder, message: "Choose a folder for your Favorites and Pinned. They move there from the folder they're in now.") {
+                        sync.changeFolder(to: chosen)
+                    }
+                }
+            }
+        }
+        if let problem = sync.problem {
+            LabeledContent {
+                if sync.status == .needsAccess && sync.isEnabled {
+                    Button("Allow Access…") { sync.askForDocumentsAccess() }
+                } else if !sync.isEnabled {
+                    Button("Open Privacy & Security") { SyncFolderPicker.openFilesAndFoldersSettings() }
+                }
+            } label: {
+                Text(problem)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+/// Picking the Side Tabs folder: Settings' Change…, and the question when this Mac's file has gone (decision 17).
+enum SyncFolderPicker {
+    static func choose(startingAt folder: URL, message: String) -> URL? {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Choose"
+        panel.message = message
+        // Opens where the folder is. The panel itself looks (it runs outside Side Tabs), so nothing here touches
+        // Documents before setup asks for it (decision 13); one that isn't there opens the panel at its usual place.
+        panel.directoryURL = folder
+        NSApp.activate()
+        return panel.runModal() == .OK ? panel.url : nil
+    }
+
+    /// Privacy & Security → Files & Folders, where Documents access can be given after it was declined.
+    static func openFilesAndFoldersSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders") {
+            NSWorkspace.shared.open(url)
+        }
     }
 }
 
