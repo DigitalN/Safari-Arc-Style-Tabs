@@ -32,7 +32,8 @@ Apple, so Apple hasn't checked it; all of its code is on this page.
   each profile. An opened one keeps its tab; − closes it, back to the saved page.
 - **Folders**: right-click in Pinned and choose New Folder, then drag sites in. Folders can
   hold folders, and can close each time Safari opens.
-- **Sync**: Favorites and Pinned stay the same on your Macs, through Documents in iCloud Drive.
+- **Sync**: Favorites and Pinned stay the same on your Macs, through a Side Tabs folder in
+  Documents (or one you choose in Settings) that iCloud Drive keeps in step.
 - **Mute**: click the speaker on anything playing sound, or right-click a tab, site or
   folder to mute it before it plays.
 - **Import from Arc**: brings each Arc space's favorites and pinned tabs into the Safari
@@ -76,6 +77,10 @@ the gear at the bottom of the sidebar, and in the menu bar icon.
   turn on *Allow unsigned extensions*. You'll have to redo this after each Safari restart.
   Please also [open an issue](https://github.com/DigitalN/Safari-Arc-Style-Tabs/issues) so
   it can be fixed properly.
+- **Favorites and Pinned don't sync between Macs.** Settings → Sync says what's wrong, if
+  anything. Both Macs need the same folder in iCloud Drive: turn on *Desktop & Documents
+  Folders* in System Settings → Apple Account → iCloud → iCloud Drive, or choose the same
+  iCloud Drive folder with **Change…** on each Mac.
 - **Tab names and icons are missing.** Allow the extension on every website (setup step 3).
 - **The sidebar says "Connecting to Safari…".** That's normal for a few seconds after
   Safari or Side Tabs starts.
