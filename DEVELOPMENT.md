@@ -364,8 +364,14 @@ weighed are in `docs/adr/0001-sync-through-a-folder.md`.
   on the folder), and on a look every 15 seconds that reads only the folder's names, sizes and dates.
 - **Profiles** match by Safari's profile id (`ProfileKey`). An id that isn't a profile on this Mac matches the one
   profile here with the same name; otherwise its lists are kept as they are, under its own id, and never dropped.
-- **Joining a folder that has lists** while this Mac has its own (first launch, Sync turned back on, a folder picked
-  that has lists, or a launch where state.json or `synced-lists.json` couldn't be read whole): the folder's arrangement
+- **Turning Sync off and on.** Off, nothing is written to the folder, but changes to the lists are still stamped into
+  `synced-lists.json` with the time they were made, unpins and deletions included. On again with the same folder and
+  that record, they're combined item by item with what the other Macs did meanwhile, as changes made offline are: the
+  later edit wins, and another Mac's later deletion still applies. Without the record, or with another folder, it's a
+  join, as below.
+- **Joining a folder that has lists** while this Mac has its own (first launch, Sync turned back on without its record
+  or with another folder, a folder picked that has lists, or a launch where state.json or `synced-lists.json` couldn't
+  be read whole): the folder's arrangement
   stays, and what only this Mac had goes at the end of the same profile's list, matched by address (a folder by name).
   An id the folder has deleted isn't this Mac's own: it stays deleted. While a Mac's file in the folder can't be read
   yet (iCloud Drive still downloading it), joining waits for it, and Settings says so. The first time a Mac's file is

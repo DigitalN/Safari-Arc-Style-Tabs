@@ -307,16 +307,25 @@ final class Sync {
 
     // MARK: Settings
 
-    /// The toggle (decision 21). Off: this Mac keeps its lists, and the folder's files are left alone (decision 15). On
-    /// again: the folder's lists and this Mac's are combined as when first joining (decision 9). A folder this Mac was
-    /// told its file had gone from stays alone until a folder is chosen with Change… (decision 17).
+    /// The toggle (decision 21). Off: this Mac keeps its lists, and the folder's files are left alone, but changes here
+    /// are still stamped into this Mac's record (synced-lists.json) with the time they were made. On again with the same
+    /// folder and that record: they're combined item by item with what other Macs did meanwhile, as changes made offline
+    /// are (Q28). Without the record, or with another folder, the folder's lists and this Mac's are combined as when first
+    /// joining (decision 9). A folder this Mac was told its file had gone from stays alone until a folder is chosen with
+    /// Change… (decision 17).
     func setEnabled(_ on: Bool) {
         guard on != isEnabled || (on && offReason != nil) else { return }
+        if !on, isJoined {
+            // What changed since the last pass keeps the time it was made.
+            stampHere()
+        }
         isEnabled = on
         defaults.set(on, forKey: Key.enabled)
         offReason = nil
         defaults.removeObject(forKey: Key.offReason)
-        joinedFolder = nil
+        if on, base == nil {
+            joinedFolder = nil
+        }
         log.notice("Sync turned \(on ? "on" : "off", privacy: .public)")
         if on {
             // Turned on in Settings is answer enough to macOS's question, which comes now if it hasn't.
@@ -425,16 +434,32 @@ final class Sync {
 
     // MARK: Changes here
 
-    /// The store saved: if the lists changed, they go to the folder.
+    /// The store saved: if the lists changed, they go to the folder. With Sync off, they're stamped into this Mac's
+    /// record, so they count like changes made offline when Sync is turned back on (Q28).
     func listsSaved() {
-        guard isEnabled, started, store.bookmarkLists != lastLists else { return }
-        requestPass(after: 0.2)
+        guard started, store.bookmarkLists != lastLists else { return }
+        if isEnabled {
+            requestPass(after: 0.2)
+        } else if stampsWhileOff {
+            stampHere()
+        }
     }
+
+    /// With Sync off: whether this Mac has a record of combining with the folder it would sync with, which changes here
+    /// are stamped into.
+    private var stampsWhileOff: Bool { !isEnabled && isJoined && base != nil }
 
     /// At quit: this Mac's changes since the last pass are written now, without reading the other Macs' files. What
     /// they saved meanwhile is combined at the next launch. Only over this Mac's own file where it still is: one moved
     /// away moments ago isn't made again (finding 11).
     func saveBeforeQuitting() {
+        if stampsWhileOff {
+            if store.bookmarkLists != lastLists {
+                stampHere()
+            }
+            io.sync {}
+            return
+        }
         guard isEnabled, status == .on || status == .unreachable || status == .readOnly, isJoined, !passRunning,
               store.bookmarkLists != lastLists else { return }
         let record = stampHere()

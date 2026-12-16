@@ -596,14 +596,14 @@ do {
     check(files(in: moved).map { try! Data(contentsOf: moved.appending(path: $0)) } == before, "with Sync off, nothing is written to the folder")
     check(shape(a.store.bookmarkLists).contains("Offline"), "and the Mac keeps its own lists")
 
-    // Turned back on: the rule 9 combine, with both backed up first in Application Support.
+    // Turned back on with the same folder: what changed while off is combined like an offline edit (Q28), so there's
+    // no join and nothing to back up.
+    let backupsBefore = files(in: a.support).filter { $0.contains("before Sync") }
     a.sync.setEnabled(true)
     settle(a.sync, at: 0.2)
-    let backups = files(in: a.support)
-    check(backups.contains { $0.hasPrefix("state before Sync") }, "state.json is backed up before joining: \(backups)")
-    check(backups.contains { $0.hasPrefix("Side Tabs folder before Sync") }, "and so are the folder's files")
+    check(files(in: a.support).filter { $0.contains("before Sync") } == backupsBefore, "no join, so no backup: \(files(in: a.support))")
     check(shape(a.store.bookmarkLists) == "Mail, Maps, News, Weather, Calendar, Offline | Work[Jira]",
-          "the folder's arrangement stays, and what only this Mac had goes at the end: \(shape(a.store.bookmarkLists))")
+          "what was added while off stays where it was put: \(shape(a.store.bookmarkLists))")
     b.pass()
     check(shape(b.store.bookmarkLists) == shape(a.store.bookmarkLists), "and reaches the other Mac: \(shape(b.store.bookmarkLists))")
 
@@ -945,6 +945,92 @@ do {
     a.pass()
     check(shape(a.store.bookmarkLists, "work-a") == "Jira, Wiki | ", "and changes there reach the other Mac's profile: \(shape(a.store.bookmarkLists, "work-a"))")
     a.finish()
+    b.finish()
+}
+
+// Q28: changes made while Sync was off count like offline edits, when this Mac has its record and the folder is the same.
+do {
+    let shared = makeFolder("Q28/Side Tabs")
+    let a = TestMac("MacBook Air", folder: shared, lists: lists(
+        favorites: ["default": [bookmark("Mail", "https://mail.example"), bookmark("Maps", "https://maps.example")]],
+        pinned: ["default": [.bookmark(bookmark("News", "https://news.example")), folder("Work", [.bookmark(bookmark("Jira", "https://jira.example"))])]]))
+    let b = TestMac("iMac", folder: shared)
+    let aFile = shared.appending(path: "MacBook Air.json")
+    // Ids are the same on every Mac; found once, so a check that fails doesn't stop the rest.
+    let mail = id("Mail", in: a.store.bookmarkLists), maps = id("Maps", in: a.store.bookmarkLists)
+    let news = id("News", in: a.store.bookmarkLists), jira = id("Jira", in: a.store.bookmarkLists)
+
+    // 1. Renamed and unpinned while off: both stay, and both reach the folder.
+    a.sync.setEnabled(false)
+    let written = try! Data(contentsOf: aFile)
+    a.change {
+        $0.update(mail) { $0.title = "Inbox" }
+        _ = $0.remove(news)
+    }
+    check((try? Data(contentsOf: aFile)) == written, "with Sync off, nothing is written to the folder")
+    a.clock = a.clock.addingTimeInterval(60)
+    a.sync.setEnabled(true)
+    settle(a.sync, at: 0.2)
+    check(shape(a.store.bookmarkLists) == "Inbox, Maps | Work[Jira]", "on again, the rename and the unpin stay: \(shape(a.store.bookmarkLists))")
+    check(titlesInFile("MacBook Air.json", in: shared) == ["Inbox", "Jira", "Maps", "Work"], "and reach the folder: \(titlesInFile("MacBook Air.json", in: shared))")
+    b.pass()
+    check(shape(b.store.bookmarkLists) == "Inbox, Maps | Work[Jira]", "and the other Mac: \(shape(b.store.bookmarkLists))")
+
+    // 2. The same item edited on both: the later edit wins, whichever Mac made it.
+    a.sync.setEnabled(false)
+    b.change { $0.update(jira) { $0.title = "Jira (iMac, earlier)" } }
+    a.change {
+        $0.update(jira) { $0.title = "Jira (off, later)" }
+        $0.update(maps) { $0.title = "Maps (off, earlier)" }
+    }
+    b.change { $0.update(maps) { $0.title = "Maps (iMac, later)" } }
+    a.clock = a.clock.addingTimeInterval(60)
+    a.sync.setEnabled(true)
+    settle(a.sync, at: 0.2)
+    check(shape(a.store.bookmarkLists) == "Inbox, Maps (iMac, later) | Work[Jira (off, later)]", "the later edit wins: \(shape(a.store.bookmarkLists))")
+    b.pass()
+    check(shape(b.store.bookmarkLists) == shape(a.store.bookmarkLists), "on both Macs: \(shape(b.store.bookmarkLists))")
+
+    // 3. Another Mac's deletion while this one was off still applies, even over an earlier edit made while off.
+    a.sync.setEnabled(false)
+    a.change { $0.update(mail) { $0.title = "Inbox (off)" } }
+    b.change {
+        _ = $0.remove(mail)
+        _ = $0.remove(maps)
+    }
+    a.clock = a.clock.addingTimeInterval(60)
+    a.sync.setEnabled(true)
+    settle(a.sync, at: 0.2)
+    check(shape(a.store.bookmarkLists) == " | Work[Jira (off, later)]", "deletions made meanwhile stay deleted: \(shape(a.store.bookmarkLists))")
+    b.pass()
+    check(shape(b.store.bookmarkLists) == " | Work[Jira (off, later)]", "on both Macs: \(shape(b.store.bookmarkLists))")
+
+    // 4a. No record: the folder's arrangement wins, as at first launch.
+    a.sync.setEnabled(false)
+    a.change { $0.update(jira) { $0.title = "Jira (no record)" } }
+    let relaunched = a.relaunch { support, _ in
+        try! FileManager.default.removeItem(at: support.appending(path: "synced-lists.json"))
+    }
+    relaunched.clock = relaunched.clock.addingTimeInterval(60)
+    relaunched.sync.setEnabled(true)
+    settle(relaunched.sync, at: 0.2)
+    check(shape(relaunched.store.bookmarkLists) == " | Work[Jira (off, later)]", "without the record, the folder's arrangement wins: \(shape(relaunched.store.bookmarkLists))")
+    check(files(in: relaunched.support).contains { $0.hasPrefix("state before Sync") }, "backed up first")
+
+    // 4b. Another folder: the same.
+    relaunched.sync.setEnabled(false)
+    let other = makeFolder("Q28 other/Side Tabs")
+    b.sync.changeFolder(to: other)
+    settle(b.sync, at: 0.2)
+    relaunched.sync.changeFolder(to: other)
+    relaunched.change { $0.update(jira) { $0.title = "Jira (other folder)" } }
+    let backups = files(in: relaunched.support).filter { $0.hasPrefix("state before Sync") }.count
+    relaunched.clock = relaunched.clock.addingTimeInterval(60)
+    relaunched.sync.setEnabled(true)
+    settle(relaunched.sync, at: 0.2)
+    check(shape(relaunched.store.bookmarkLists) == " | Work[Jira (off, later)]", "with another folder, the folder's arrangement wins: \(shape(relaunched.store.bookmarkLists))")
+    check(files(in: relaunched.support).filter { $0.hasPrefix("state before Sync") }.count == backups + 1, "backed up first: \(files(in: relaunched.support))")
+    relaunched.finish()
     b.finish()
 }
 
