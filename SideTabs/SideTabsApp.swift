@@ -425,7 +425,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// while System Settings is in front. Then `makeKeyAndOrderFront` leaves the window
     /// behind the active app, so also order it front regardless; clicking it activates us.
     private func present(_ window: FittedWindow?) {
-        window?.fit()
+        window?.fit(because: .showing)
         presentingOwnWindow = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
             self?.presentingOwnWindow = false

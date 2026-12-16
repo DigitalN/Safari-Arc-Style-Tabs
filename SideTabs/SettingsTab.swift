@@ -25,6 +25,11 @@ nonisolated enum SettingsTab: String, CaseIterable {
         }
     }
 
+    /// What VoiceOver reads for the tab.
+    func accessibilityLabel(hasDot: Bool) -> String {
+        hasDot ? "\(title), needs attention" : title
+    }
+
     /// The tabs with a dot: something in them needs the user. Never for something the user chose to turn off.
     ///
     /// `extensionEnabled` is nil until Safari has first been asked, which shows no dot.

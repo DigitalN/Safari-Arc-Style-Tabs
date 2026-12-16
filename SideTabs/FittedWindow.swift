@@ -11,8 +11,12 @@ final class FittedWindow: NSWindow {
     var screenAreas: () -> [ScreenArea] = {
         NSScreen.screens.map { ScreenArea(frame: $0.frame, visible: $0.visibleFrame) }
     }
+    /// Whether the mouse button is down, in whichever app. Replaced to try a drag without one.
+    var mouseIsDown: () -> Bool = { NSEvent.pressedMouseButtons & 1 != 0 }
+    /// What the window was last fitted for.
+    private var fitted: WindowFit.Needs?
+    private var waitingForMouseUp = false
     private var tokens: [NSObjectProtocol] = []
-    private var settling = false
 
     /// `content` reports the size it needs through `IdealSizeReporting`.
     convenience init(title: String, content: NSViewController & IdealSizeReporting) {
@@ -20,63 +24,72 @@ final class FittedWindow: NSWindow {
         styleMask = [.titled, .closable]
         self.title = title
         isReleasedWhenClosed = false
-        content.onIdealSize = { [weak self] size in
+        content.onIdealSize = { [weak self] size, cause in
             self?.idealContentSize = size
-            self?.fit()
+            self?.fit(because: cause)
         }
-        content.reportIdealSize()
+        content.reportIdealSize(because: .showing)
         center()
         let center = NotificationCenter.default
         tokens = [
             center.addObserver(forName: NSWindow.didChangeScreenNotification, object: self, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.fitOnceDragEnds() }
+                MainActor.assumeIsolated { self?.fit(because: .screenChanged) }
             },
             // A display's resolution, the Dock's size or place, a display plugged in or out.
             center.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.fitOnceDragEnds() }
+                MainActor.assumeIsolated { self?.fit(because: .screenChanged) }
             }
         ]
     }
 
-    /// Sizes the window for its content and its screen. Also called before the window shows: while it was closed, its
-    /// screen may have changed.
-    func fit() {
+    isolated deinit {
+        tokens.forEach(NotificationCenter.default.removeObserver)
+    }
+
+    /// Sizes the window for its content and its screen, if `cause` calls for it (`WindowFit.timing`). Called with
+    /// `.showing` before the window shows: while it was closed, its screen may have changed.
+    func fit(because cause: WindowFit.Cause) {
         guard let ideal = idealContentSize, ideal.width > 0, ideal.height > 0 else { return }
         let screens = screenAreas()
         guard let main = screens.first else { return }
-        let chrome = frame.height - contentLayoutRect.height
-        var fitted: NSRect
-        if let screen = WindowFit.screen(of: frame, among: screens) {
-            fitted = WindowFit.frame(from: frame, content: ideal, chrome: chrome, visible: screen.visible)
-        } else {
-            let size = WindowFit.frame(from: frame, content: ideal, chrome: chrome, visible: main.visible).size
-            fitted = WindowFit.centered(size, in: main.visible)
+        let screen = WindowFit.screen(of: frame, among: screens)
+        let needs = WindowFit.Needs(
+            content: ideal, chrome: frame.height - contentLayoutRect.height, visible: (screen ?? main).visible
+        )
+        switch WindowFit.timing(for: cause, needs: needs, fitted: fitted, mouseIsDown: mouseIsDown()) {
+        case .no:
+            return
+        case .afterMouseUp:
+            fitAfterMouseUp(because: cause)
+            return
+        case .now:
+            break
         }
-        if fitted != frame {
-            setFrame(fitted, display: true)
+        fitted = needs
+        var new = WindowFit.frame(from: frame, content: needs.content, chrome: needs.chrome, visible: needs.visible)
+        if screen == nil {
+            new = WindowFit.centered(new.size, in: needs.visible)
+        }
+        if new != frame {
+            setFrame(new, display: true)
         }
     }
 
-    /// A window dragged to another screen changes screens under the pointer, which would move it back: it's fitted once
-    /// the button is up.
-    private func fitOnceDragEnds() {
-        guard !settling else { return }
-        guard NSEvent.pressedMouseButtons & 1 != 0 else {
-            fit()
-            return
-        }
-        settling = true
+    /// Decides again once the button is up: by then the window may have been fitted, or need nothing after all.
+    private func fitAfterMouseUp(because cause: WindowFit.Cause) {
+        guard !waitingForMouseUp else { return }
+        waitingForMouseUp = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
-            self?.settling = false
-            self?.fitOnceDragEnds()
+            self?.waitingForMouseUp = false
+            self?.fit(because: cause)
         }
     }
 }
 
-/// Window content that says what size it needs: once when asked, and each time that changes.
+/// Window content that says what size it needs: when asked, and after each time it's laid out.
 protocol IdealSizeReporting: AnyObject {
-    var onIdealSize: ((NSSize) -> Void)? { get set }
-    func reportIdealSize()
+    var onIdealSize: ((NSSize, WindowFit.Cause) -> Void)? { get set }
+    func reportIdealSize(because cause: WindowFit.Cause)
 }
 
 /// A SwiftUI view as a FittedWindow's content. The view has to be able to be shorter than it would like, by scrolling.
@@ -85,7 +98,7 @@ protocol IdealSizeReporting: AnyObject {
 /// given, so a hosting controller whose view's edges are tied to the window's keeps the window that tall even where the
 /// screen is shorter. Here it's a child, and its view is given its frame instead (`Filled`), which ties nothing.
 final class FittedContent<Content: View>: NSViewController, IdealSizeReporting {
-    var onIdealSize: ((NSSize) -> Void)?
+    var onIdealSize: ((NSSize, WindowFit.Cause) -> Void)?
     private let hosting: NSHostingController<LayoutWatcher<Content>>
     private var reportPending = false
 
@@ -113,13 +126,13 @@ final class FittedContent<Content: View>: NSViewController, IdealSizeReporting {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             reportPending = false
-            onIdealSize?(hosting.preferredContentSize)
+            onIdealSize?(hosting.preferredContentSize, .laidOut)
         }
     }
 
-    func reportIdealSize() {
+    func reportIdealSize(because cause: WindowFit.Cause) {
         view.layoutSubtreeIfNeeded()
-        onIdealSize?(hosting.preferredContentSize)
+        onIdealSize?(hosting.preferredContentSize, cause)
     }
 }
 

@@ -63,7 +63,7 @@ and how it follows Safari's profiles as they're added, deleted and renamed; swip
 halfway-or-flick rule, the ends, what the incoming page shows, which window comes forward, and what the sidebar shows
 after the fingers lift);
 what Check for Updates… shows in each of the updater's states, in the menu and in Settings;
-how tall Side Tabs' own windows may be on their screen and where they go as they grow; which of Settings' tabs show a dot;
+how tall Side Tabs' own windows may be on their screen, where they go as they grow, and when they're left where the user put them; which of Settings' tabs show a dot;
 what a command that doesn't reach the extension puts back, and when the extension Safari runs is another
 copy's and the app registers its own), a check that no log line carries a window or tab title or a page's
 URL, that commands only go to the extension one way, and a compile check of the app's sources. The store checks also
@@ -313,7 +313,9 @@ separate window that the app keeps attached to Safari's window:
     `SettingsStatus`, which the dots need whichever tab shows. `SettingsTab` says which tabs have a dot. Closed and opened
     again, it's on General.
   - `FittedWindow` is the window of Settings, setup and the import from Arc. It's as tall as its content would like, up to
-    its screen's visible frame, and the content scrolls the rest; `WindowFit` has the rules. Content goes in through
+    its screen's visible frame, and the content scrolls the rest; `WindowFit` has the rules. It's fitted as it
+    opens or comes forward, and then only when the size it needs or its screen changes, never while the mouse button is
+    down except for a click on a tab: otherwise it stays where the user put it. Content goes in through
     `FittedContent`, and has to be able to be shorter than it would like: a `Form` or a `ScrollView`, with no
     `fixedSize`.
   - `Views/` is the SwiftUI sidebar, setup window and settings. `SidebarDrag` handles

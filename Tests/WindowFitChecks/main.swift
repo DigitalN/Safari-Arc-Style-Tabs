@@ -62,6 +62,33 @@ check(WindowFit.screen(of: CGRect(x: 2500, y: 100, width: 480, height: 400), amo
 check(WindowFit.centered(CGSize(width: 480, height: 400), in: CGRect(x: 0, y: 100, width: 1480, height: 800)) == CGRect(x: 500, y: 300, width: 480, height: 400),
       "then it goes in the middle of the main screen")
 
+// MARK: - When a window is fitted
+
+let needs = WindowFit.Needs(content: CGSize(width: 480, height: 310), chrome: chrome, visible: visible)
+var taller = needs
+taller.content.height = 510
+var elsewhere = needs
+elsewhere.visible = small
+
+func timing(_ cause: WindowFit.Cause, _ new: WindowFit.Needs, after fitted: WindowFit.Needs? = needs, mouse: Bool = false) -> WindowFit.Timing {
+    WindowFit.timing(for: cause, needs: new, fitted: fitted, mouseIsDown: mouse)
+}
+
+for mouse in [false, true] {
+    check(timing(.laidOut, needs, mouse: mouse) == .no,
+          "laid out with the same needs (setup's clock, a toggle, a step of the Width slider): the window stays where the user put it")
+    check(timing(.screenChanged, needs, mouse: mouse) == .no, "a screen changed, but not the part this window is on: it stays")
+    check(timing(.tabSelected, needs, mouse: mouse) == .no, "another tab of the same size: it stays")
+    check(timing(.tabSelected, taller, mouse: mouse) == .now, "a tab of another size: at once, even if the click isn't over")
+    check(timing(.showing, needs, mouse: mouse) == .now, "opened or brought forward: all of it shows again")
+}
+check(timing(.laidOut, taller) == .now, "a line appeared: fitted now")
+check(timing(.laidOut, taller, mouse: true) == .afterMouseUp, "a line appeared while the window or a slider is dragged: once the button is up")
+check(timing(.screenChanged, elsewhere) == .now, "the display's resolution changed: now")
+check(timing(.screenChanged, elsewhere, mouse: true) == .afterMouseUp, "dragged to another screen: once the button is up")
+check(timing(.laidOut, elsewhere, mouse: true) == .afterMouseUp, "and a layout on the way there waits too")
+check(timing(.laidOut, needs, after: nil) == .now, "never fitted yet: now")
+
 if failures > 0 {
     print("\(failures) window fit check(s) failed")
     exit(1)

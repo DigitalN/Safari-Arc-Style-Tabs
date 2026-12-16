@@ -16,6 +16,8 @@ func dots(accessibility: Bool = true, extensionEnabled: Bool? = true, sync: Bool
 }
 
 check(SettingsTab.allCases.map(\.title) == ["General", "Sidebar", "Tabs", "Profiles", "Sync"], "the tabs, in order, General first")
+check(SettingsTab.sync.accessibilityLabel(hasDot: true) == "Sync, needs attention", "VoiceOver reads that a tab with a dot needs attention")
+check(SettingsTab.sync.accessibilityLabel(hasDot: false) == "Sync", "and only its name without one")
 check(dots().isEmpty, "everything on and working: no dots")
 
 // MARK: - General

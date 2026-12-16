@@ -12,6 +12,45 @@ nonisolated struct ScreenArea: Equatable {
 }
 
 nonisolated enum WindowFit {
+    /// What a window's size and place follow from. Fitted once for these, it stays where the user puts it, even partly
+    /// below the screen's edge or over the Dock, until one of them changes.
+    struct Needs: Equatable {
+        /// The size at which everything in it shows without scrolling.
+        var content: CGSize
+        /// The height of its title bar and toolbar.
+        var chrome: CGFloat
+        /// The visible frame of the screen it's on.
+        var visible: CGRect
+    }
+
+    /// Why a window might need fitting.
+    enum Cause {
+        /// It's opening or being brought forward: all of it should show.
+        case showing
+        /// The user selected another tab.
+        case tabSelected
+        /// Its content was laid out, which happens for any change in it, most of which don't change the size it needs.
+        case laidOut
+        /// It's on another screen, or a screen changed.
+        case screenChanged
+    }
+
+    enum Timing {
+        case no, now
+        /// Once the mouse button is up: resized or moved before that, the window would slip from under a drag of it, or
+        /// of a slider in it.
+        case afterMouseUp
+    }
+
+    /// Whether to fit a window that needs `needs`, last fitted for `fitted`.
+    static func timing(for cause: Cause, needs: Needs, fitted: Needs?, mouseIsDown: Bool) -> Timing {
+        if cause == .showing { return .now }
+        guard needs != fitted else { return .no }
+        // Selecting a tab is a click of its own, and the tab should come up at its size.
+        if cause == .tabSelected { return .now }
+        return mouseIsDown ? .afterMouseUp : .now
+    }
+
     /// The window's new frame on a screen whose visible frame is `visible`.
     ///
     /// - `frame`: where the window is now.

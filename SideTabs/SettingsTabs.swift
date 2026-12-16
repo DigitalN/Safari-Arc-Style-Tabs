@@ -4,7 +4,7 @@ import SwiftUI
 /// The Settings window's content: the tabs across its top, in its toolbar as in Safari's own Settings, and the selected
 /// one's settings under them. The window (FittedWindow) resizes to fit the selected tab.
 final class SettingsTabs: NSTabViewController, IdealSizeReporting {
-    var onIdealSize: ((NSSize) -> Void)?
+    var onIdealSize: ((NSSize, WindowFit.Cause) -> Void)?
 
     private let sync: Sync
     private let status: SettingsStatus
@@ -30,9 +30,9 @@ final class SettingsTabs: NSTabViewController, IdealSizeReporting {
         // The title stays "Side Tabs Settings": Safari's Settings has tabs with the same names.
         canPropagateSelectedChildViewControllerTitle = false
         for (tab, content) in zip(SettingsTab.allCases, contents) {
-            content.onIdealSize = { [weak self] size in
+            content.onIdealSize = { [weak self] size, cause in
                 guard let self, selected === content else { return }
-                onIdealSize?(size)
+                onIdealSize?(size, cause)
             }
             let item = NSTabViewItem(viewController: content)
             item.identifier = tab.rawValue
@@ -46,15 +46,19 @@ final class SettingsTabs: NSTabViewController, IdealSizeReporting {
     @available(*, unavailable)
     required init?(coder: NSCoder) { nil }
 
+    isolated deinit {
+        tokens.forEach(NotificationCenter.default.removeObserver)
+    }
+
     private var selected: (NSViewController & IdealSizeReporting)? {
         contents.indices.contains(selectedTabViewItemIndex) ? contents[selectedTabViewItemIndex] : nil
     }
 
-    func reportIdealSize() { selected?.reportIdealSize() }
+    func reportIdealSize(because cause: WindowFit.Cause) { selected?.reportIdealSize(because: cause) }
 
     override func tabView(_ tabView: NSTabView, didSelect tabViewItem: NSTabViewItem?) {
         super.tabView(tabView, didSelect: tabViewItem)
-        reportIdealSize()
+        reportIdealSize(because: .tabSelected)
     }
 
     // MARK: - Opening and closing
@@ -70,6 +74,8 @@ final class SettingsTabs: NSTabViewController, IdealSizeReporting {
     /// Once the window shows, or has been brought forward.
     func didShow() {
         status.windowIsOpen(view.window?.isVisible == true)
+        // The toolbar may have made its buttons only now.
+        nameTabs()
     }
 
     /// Follows `window`, which shows this: what's read outside Side Tabs is read only while it's open.
@@ -107,6 +113,21 @@ final class SettingsTabs: NSTabViewController, IdealSizeReporting {
         for item in view.window?.toolbar?.items ?? [] {
             showDot(on: item)
         }
+        nameTabs()
+    }
+
+    /// What VoiceOver reads for each tab: a badge adds nothing to it by itself. A toolbar item has no accessibility label
+    /// of its own, so it's set on the button the toolbar shows for it, found by its title, which stays the visible name.
+    private func nameTabs() {
+        let toolbars = Self.elements(in: view.window?.accessibilityChildren()).filter { $0.accessibilityRole() == .toolbar }
+        for button in toolbars.flatMap({ Self.elements(in: $0.accessibilityChildren()) }) {
+            guard let tab = SettingsTab.allCases.first(where: { $0.title == button.accessibilityTitle() }) else { continue }
+            button.setAccessibilityLabel(tab.accessibilityLabel(hasDot: dots.contains(tab)))
+        }
+    }
+
+    private static func elements(in children: [Any]?) -> [any NSAccessibilityProtocol] {
+        (children ?? []).compactMap { $0 as? any NSAccessibilityProtocol }
     }
 
     private func showDot(on item: NSToolbarItem) {
