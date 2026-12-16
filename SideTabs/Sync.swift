@@ -1,12 +1,15 @@
+import CryptoKit
 import Foundation
+import IOKit
 import Observation
 import os
 import SystemConfiguration
 
 // Sync (docs/adr/0001-sync-through-a-folder.md): keeps the Profile's lists in the Side Tabs folder and combines in what
 // other Macs save there. Each pass reads the folder off the main thread (SyncFolder), combines on the main thread where
-// the lists are (SyncLists), gives the store what changed, and writes this Mac's file if its lists changed. A pass runs
-// at launch, after each save of the lists here, within a moment of a file in the folder changing, and every so often.
+// the lists are (SyncLists), gives the store what changed, and then writes this Mac's file, off the main thread again,
+// if its lists changed. A pass runs at launch, after each save of the lists here, within a moment of a file in the folder
+// changing, and every so often.
 //
 // What's kept where:
 // - The folder: one file per Mac (decision 19).
@@ -14,6 +17,15 @@ import SystemConfiguration
 //   what changed here (decision 6), and the file it writes to the folder. It's kept while the folder can't be reached,
 //   so changes made meanwhile keep the time they were made (decision 10).
 // - The app's defaults: the setting, the folder, this Mac's id and file name, and which folder it last wrote to.
+//
+// Nothing here looks inside Documents before setup's Documents step is answered (decision 13): not a read, not even
+// whether a file is there, so macOS's question never comes early.
+//
+// iCloud Drive and NSFileCoordinator: Side Tabs doesn't coordinate. Each Mac writes only its own file, always by an
+// atomic rename, so no reader ever sees half a file and no two writers meet; nothing else edits these files, so there's
+// no file presenter to tell. iCloud Drive (a File Provider since macOS 14) picks up the rename by itself, and a file it
+// hasn't downloaded is downloaded as it's read, on this queue. A file that can't be read yet counts as pending and is
+// read again at the next pass.
 
 @Observable
 final class Sync {
@@ -23,9 +35,16 @@ final class Sync {
         /// Waiting for Documents access, asked in setup (decision 13).
         case needsAccess
         case on
+        /// Joining waits for other Macs' files iCloud Drive hasn't downloaded yet, or that can't be read yet.
+        case waiting
         /// The folder can't be reached: changes stay on this Mac until it's back (decision 10).
         case unreachable
-        /// This Mac's file has gone from the folder (decision 17).
+        /// The folder can be read but not written (a read-only share, a view-only shared folder).
+        case readOnly
+        /// The backup before combining couldn't be made, so nothing was combined.
+        case backupFailed
+        /// This Mac's file has gone from the folder (decision 17). Nothing is written there again until another folder,
+        /// or this one, is chosen with Change….
         case moved
     }
 
@@ -47,13 +66,16 @@ final class Sync {
         }
         switch status {
         case .unreachable: return "Can't reach the folder. Changes stay on this Mac until it's back."
+        case .readOnly: return "Can't save in the folder. Changes stay on this Mac until Side Tabs can."
+        case .backupFailed: return "Couldn't back up your lists before combining them with the folder's, so nothing was combined."
+        case .waiting: return "Waiting for your other Macs' files in the folder to download."
         case .moved: return "Your Favorites and Pinned aren't in this folder anymore. Choose where they are now, or turn off Sync."
         case .needsAccess: return "Waiting for access to Documents."
         case .off, .on: return nil
         }
     }
 
-    var folderDisplay: String { SyncFolder.displayPath(folder) }
+    var folderDisplay: String { SyncFolder.displayPath(folder, home: home) }
 
     /// Whether setup still has to ask for Documents access (decision 13): Sync is on, its folder is in Documents, and
     /// nobody's answered yet.
@@ -76,19 +98,25 @@ final class Sync {
     @ObservationIgnored private let support: URL
     @ObservationIgnored private let home: URL
     @ObservationIgnored private let macName: String
+    /// A hash of this Mac's hardware id (`deviceID`).
+    @ObservationIgnored private let device: String
     @ObservationIgnored private let io = DispatchQueue(label: "com.digitaln.sidetabs.sync", qos: .utility)
     @ObservationIgnored private let log = Logger(subsystem: "com.digitaln.sidetabs", category: "sync")
     /// This Mac's lists as it last combined them (decision 6). Nil until loaded.
     @ObservationIgnored private var base: SyncRecord?
     /// The lists as the last pass left them, to tell a change here from a save that changed nothing.
     @ObservationIgnored private var lastLists: BookmarkLists?
+    /// A pass (its read, its combining and its write) is under way. Nothing else touches the folder meanwhile.
     @ObservationIgnored private var passRunning = false
     @ObservationIgnored private var passPending = false
     @ObservationIgnored private var passWork: DispatchWorkItem?
+    /// A Change… asked for while a pass ran: it runs once the pass is done (finding 7 of the review).
+    @ObservationIgnored private var pendingChange: (folder: URL, done: () -> Void)?
     @ObservationIgnored private var lastFingerprint: [String]?
     /// The profiles' names the last pass matched with: a profile whose id becomes known can match another Mac's.
     @ObservationIgnored private var lastNames: [String: String]?
     @ObservationIgnored private var watcher: DispatchSourceFileSystemObject?
+    @ObservationIgnored private var watchedFolder: URL?
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var started = false
 
@@ -99,23 +127,37 @@ final class Sync {
         static let documentsAsked = "syncDocumentsAsked"
         static let offReason = "syncOffReason"
         static let mac = "syncMac"
+        /// `deviceID` when `mac` was made or last checked: another value means the defaults came from another Mac.
+        static let device = "syncDevice"
         static let fileName = "syncFileName"
         /// The folder this Mac last wrote its file to: set once it has joined that folder.
         static let joined = "syncJoinedFolder"
-        /// The folder the question about this Mac's file going was last asked for.
+        /// The folder the question about this Mac's file going was asked for. Nothing is written there again until
+        /// it's chosen with Change….
         static let movedAsked = "syncMovedAsked"
+        /// The Macs whose files this Mac has combined since it joined the folder.
+        static let knownMacs = "syncKnownMacs"
+        /// The folder the last backup before joining was made for, so a join that keeps failing backs up once.
+        static let joinBackup = "syncJoinBackup"
+
+        static let all = [enabled, folder, documentsAsked, offReason, mac, device, fileName, joined, movedAsked, knownMacs, joinBackup]
     }
+
+    /// Every key Sync keeps in the app's defaults, for the live-test cleanup in DEVELOPMENT.md.
+    static var defaultsKeys: [String] { Key.all }
 
     /// How often the folder is looked at besides when it says it changed.
     static let lookEvery: TimeInterval = 15
 
     init(store: TabStore, defaults: UserDefaults = .standard, support: URL = Sync.defaultSupport,
-         home: URL = FileManager.default.homeDirectoryForCurrentUser, macName: String = Sync.computerName) {
+         home: URL = FileManager.default.homeDirectoryForCurrentUser, macName: String = Sync.computerName,
+         device: String = Sync.deviceID) {
         self.store = store
         self.defaults = defaults
         self.support = support
         self.home = home
         self.macName = macName
+        self.device = device
         defaults.register(defaults: [Key.enabled: true])
         isEnabled = defaults.bool(forKey: Key.enabled)
         folder = defaults.string(forKey: Key.folder).map { URL(filePath: $0, directoryHint: .isDirectory) } ?? SyncFolder.defaultFolder(home: home)
@@ -125,6 +167,17 @@ final class Sync {
     /// The Mac's name, as Sharing in System Settings has it, for naming its file when first made.
     static var computerName: String {
         (SCDynamicStoreCopyComputerName(nil, nil) as String?) ?? "Mac"
+    }
+
+    /// A hash of the Mac's hardware id (IOPlatformUUID), which Migration Assistant and Time Machine don't carry to
+    /// another Mac. Only the hash is kept or written.
+    static var deviceID: String {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPlatformExpertDevice"))
+        defer { IOObjectRelease(service) }
+        let uuid = IORegistryEntryCreateCFProperty(service, "IOPlatformUUID" as CFString, kCFAllocatorDefault, 0)?
+            .takeRetainedValue() as? String ?? ""
+        let digest = SHA256.hash(data: Data("side-tabs-sync-device\(uuid)".utf8))
+        return digest.prefix(12).map { String(format: "%02x", $0) }.joined()
     }
 
     static var defaultSupport: URL {
@@ -140,8 +193,19 @@ final class Sync {
 
     private var mac: UUID {
         if let saved = defaults.string(forKey: Key.mac).flatMap(UUID.init(uuidString:)) { return saved }
+        return newMacID()
+    }
+
+    /// A new id for this Mac: its file is a new one, and it joins the folder again.
+    @discardableResult
+    private func newMacID() -> UUID {
         let made = UUID()
         defaults.set(made.uuidString, forKey: Key.mac)
+        defaults.set(device, forKey: Key.device)
+        defaults.removeObject(forKey: Key.fileName)
+        defaults.removeObject(forKey: Key.knownMacs)
+        joinedFolder = nil
+        base = nil
         return made
     }
 
@@ -150,7 +214,17 @@ final class Sync {
         set { defaults.set(newValue, forKey: Key.joined) }
     }
 
-    private var isJoined: Bool { joinedFolder == folder.standardizedFileURL.path(percentEncoded: false) }
+    nonisolated private static func path(_ url: URL) -> String { url.standardizedFileURL.path(percentEncoded: false) }
+
+    private var isJoined: Bool { joinedFolder == Self.path(folder) }
+
+    /// The folder this Mac was told its file had gone from: nothing is made or written there (decision 17).
+    private var isMovedAway: Bool { defaults.string(forKey: Key.movedAsked) == Self.path(folder) }
+
+    private var knownMacs: Set<UUID> {
+        get { Set((defaults.stringArray(forKey: Key.knownMacs) ?? []).compactMap(UUID.init(uuidString:))) }
+        set { defaults.set(newValue.map(\.uuidString).sorted(), forKey: Key.knownMacs) }
+    }
 
     private func emptyRecord() -> SyncRecord { SyncRecord(mac: mac, macName: macName) }
 
@@ -160,12 +234,26 @@ final class Sync {
     func start() {
         guard !started else { return }
         started = true
-        let loaded = SavedFile.load(SyncRecord.self, from: recordURL, rollingBackup: true).value
-        // A record of another Mac's id (copied over from another Mac's Application Support) isn't this Mac's base.
-        base = loaded.flatMap { $0.mac == mac ? $0 : nil }
-        if base == nil {
-            // Without the base, every item here would look just changed and win over other Macs' newer edits: join the
-            // folder again instead, keeping its arrangement (decision 9).
+        // Defaults from another Mac (Migration Assistant, a Time Machine restore): a new id, so the two Macs don't share
+        // one file (finding 4).
+        if defaults.string(forKey: Key.mac) != nil, let saved = defaults.string(forKey: Key.device), saved != device {
+            log.notice("this Mac's settings came from another Mac: it gets its own file")
+            newMacID()
+        } else if defaults.string(forKey: Key.device) == nil {
+            defaults.set(device, forKey: Key.device)
+        }
+        let (loaded, report) = SavedFile.load(SyncRecord.self, from: recordURL, rollingBackup: true)
+        // A record of another Mac's id isn't this Mac's base, and one read in part would make what it lost look like new
+        // edits here (finding 12).
+        base = loaded.flatMap { $0.mac == mac && !report.lostAnything ? $0 : nil }
+        let localLost = !store.bookmarkLists.hasLists && base?.hasLists == true
+        if base == nil || !store.listsLoadedWhole || localLost {
+            // Without the base, every item here would look just changed and win over other Macs' newer edits; and lists
+            // that weren't loaded whole would look like deletions (finding 1). Join the folder again instead, keeping its
+            // arrangement (decision 9).
+            if joinedFolder != nil {
+                log.notice("joining the folder again: \(self.base == nil ? "no record of the last combine" : "the lists weren't read whole", privacy: .public)")
+            }
             joinedFolder = nil
         }
         resume()
@@ -182,6 +270,9 @@ final class Sync {
             log.notice("waiting for setup to ask for Documents access")
             return
         }
+        if status == .needsAccess || status == .off {
+            status = .on
+        }
         startWatching()
         requestPass(after: 0)
     }
@@ -189,11 +280,11 @@ final class Sync {
     /// Setup's Documents step (decision 13): reaching the folder makes macOS ask, once. Declined, Sync turns off and
     /// Settings says why (decision 16).
     func askForDocumentsAccess(then done: @escaping () -> Void = {}) {
-        let folder = folder
+        let folder = folder, home = home
         let documents = home.appending(path: "Documents", directoryHint: .isDirectory)
         io.async { [weak self] in
             // Documents itself, so the question comes even before the Side Tabs folder is there.
-            let reach = SyncFolder.reach(SyncFolder.isInDocuments(folder, home: documents.deletingLastPathComponent()) ? documents : folder)
+            let reach = SyncFolder.reach(SyncFolder.isInDocuments(folder, home: home) ? documents : folder)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.documentsAsked = true
@@ -217,7 +308,8 @@ final class Sync {
     // MARK: Settings
 
     /// The toggle (decision 21). Off: this Mac keeps its lists, and the folder's files are left alone (decision 15). On
-    /// again: the folder's lists and this Mac's are combined as when first joining (decision 9).
+    /// again: the folder's lists and this Mac's are combined as when first joining (decision 9). A folder this Mac was
+    /// told its file had gone from stays alone until a folder is chosen with Change… (decision 17).
     func setEnabled(_ on: Bool) {
         guard on != isEnabled || (on && offReason != nil) else { return }
         isEnabled = on
@@ -249,17 +341,31 @@ final class Sync {
 
     /// **Change…** (decision 11): the lists move to `new`. If `new` already has Side Tabs files, this Mac's are combined
     /// with them as when first joining (decision 9), unless one of them is this Mac's own, which it carries on from. The
-    /// old folder is deleted if nothing's left in it (decision 18). With Sync off, it's only where Sync will go.
+    /// old folder is deleted if nothing's left in it (decision 18). With Sync off, it's only where Sync will go. Choosing
+    /// the folder this Mac was told its file had gone from means using it again. Waits for a pass under way.
     func changeFolder(to new: URL, then done: @escaping () -> Void = {}) {
         let new = new.standardizedFileURL
-        guard new.path(percentEncoded: false) != folder.standardizedFileURL.path(percentEncoded: false) else {
-            if isEnabled { requestPass(after: 0) }
+        if passRunning {
+            pendingChange = (new, done)
+            return
+        }
+        defaults.removeObject(forKey: Key.movedAsked)
+        guard Self.path(new) != Self.path(folder) else {
+            if isEnabled {
+                status = .on
+                resume()
+            }
             done()
             return
         }
-        guard isEnabled else {
+        // With Sync off, or before setup has asked for Documents access (nothing looks in Documents until then), it's only
+        // where Sync will go.
+        guard isEnabled, !needsDocumentsStep else {
             setFolder(new)
             joinedFolder = nil
+            if isEnabled {
+                resume()
+            }
             done()
             return
         }
@@ -284,13 +390,14 @@ final class Sync {
                 carriesOn = SyncFolder.scan(new, mac: mac, ownName: ownName).own != nil
                 SyncFolder.deleteIfEmpty(old)
             }
+            let ownNow = carriesOn ? SyncFolder.scan(new, mac: mac, ownName: ownName).own?.name : nil
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.log.notice("folder changed: \(moved) files moved; \(carriesOn ? "carrying on" : "joining", privacy: .public)")
                 self.setFolder(new)
-                self.joinedFolder = carriesOn ? new.path(percentEncoded: false) : nil
-                if let own = newScan.own?.name, carriesOn {
-                    self.defaults.set(own, forKey: Key.fileName)
+                self.joinedFolder = carriesOn ? Self.path(new) : nil
+                if let ownNow {
+                    self.defaults.set(ownNow, forKey: Key.fileName)
                 }
                 self.passRunning = false
                 self.status = .on
@@ -308,7 +415,7 @@ final class Sync {
 
     private func setFolder(_ new: URL) {
         folder = new
-        if new.path(percentEncoded: false) == SyncFolder.defaultFolder(home: home).standardizedFileURL.path(percentEncoded: false) {
+        if Self.path(new) == Self.path(SyncFolder.defaultFolder(home: home)) {
             defaults.removeObject(forKey: Key.folder)
         } else {
             defaults.set(new.path(percentEncoded: false), forKey: Key.folder)
@@ -324,13 +431,22 @@ final class Sync {
         requestPass(after: 0.2)
     }
 
-    /// At quit: this Mac's changes since the last pass are written now, without reading the folder. What other Macs
-    /// saved meanwhile is combined at the next launch.
+    /// At quit: this Mac's changes since the last pass are written now, without reading the other Macs' files. What
+    /// they saved meanwhile is combined at the next launch. Only over this Mac's own file where it still is: one moved
+    /// away moments ago isn't made again (finding 11).
     func saveBeforeQuitting() {
-        guard isEnabled, status == .on || status == .unreachable, store.bookmarkLists != lastLists else { return }
+        guard isEnabled, status == .on || status == .unreachable || status == .readOnly, isJoined, !passRunning,
+              store.bookmarkLists != lastLists else { return }
         let record = stampHere()
-        guard status == .on, isJoined, let name = defaults.string(forKey: Key.fileName) else { return }
-        try? write(record, named: name, unreadable: nil)
+        guard status == .on, let name = defaults.string(forKey: Key.fileName) else { return }
+        let folder = folder, mac = mac, support = support, time = now()
+        var saved = record
+        saved.savedAt = time
+        saved.device = device
+        io.sync {
+            guard SyncFolder.scan(folder, mac: mac, ownName: name).own?.name == name, let data = try? saved.encoded() else { return }
+            try? SyncFolder.writeOwn(data, named: name, in: folder, unreadable: nil, support: support, at: time)
+        }
     }
 
     /// This Mac's changes since the last pass, stamped into its record and saved in Application Support.
@@ -341,15 +457,18 @@ final class Sync {
         return record
     }
 
+    /// Keeps `record` as this Mac's base, and saves it in Application Support, on the io queue.
     private func commit(_ record: SyncRecord, lists: BookmarkLists) {
         lastLists = lists
         guard base.map({ !$0.sameLists(as: record) }) ?? true else { return }
         base = record
         var saved = record
         saved.savedAt = now()
-        if let data = try? saved.encoded() {
+        saved.device = device
+        let url = recordURL, log = log
+        io.async {
             do {
-                try SavedFile.write(data, to: recordURL)
+                try SavedFile.write(saved.encoded(), to: url)
             } catch {
                 log.error("synced-lists.json couldn't be saved (error \((error as NSError).code))")
             }
@@ -371,8 +490,13 @@ final class Sync {
         runPass()
     }
 
+    /// For the checks: the look every `lookEvery` seconds, now.
+    func lookNow() {
+        look()
+    }
+
     /// For the checks: whether a pass is asked for or under way.
-    var isBusy: Bool { passRunning || passWork != nil }
+    var isBusy: Bool { passRunning || passWork != nil || pendingChange != nil }
 
     /// For the checks: waits for the reads and writes asked for so far.
     func waitForFiles() {
@@ -388,90 +512,139 @@ final class Sync {
         }
         passRunning = true
         let folder = folder, mac = mac, ownName = defaults.string(forKey: Key.fileName), joined = isJoined
+        let movedAway = isMovedAway, known = knownMacs
         let localHasLists = store.bookmarkLists.hasLists
         let state = store.stateFileURL, support = support, time = now()
+        let backedUpFor = defaults.string(forKey: Key.joinBackup)
         io.async { [weak self] in
             var scan = SyncFolder.scan(folder, mac: mac, ownName: ownName)
-            var backedUp = true
-            if !joined {
-                // Joining: the folder is made if it isn't there yet.
-                if scan.reach == .missing {
-                    try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                    scan = SyncFolder.scan(folder, mac: mac, ownName: ownName)
-                }
-                // Both have lists: both are backed up first (decisions 9 and 12).
-                if scan.reach == .reachable, localHasLists, scan.folderHasLists {
-                    do {
-                        try SyncFolder.backUpBeforeJoining(state: state, folder: folder, into: support, at: time)
-                    } catch {
-                        backedUp = false
-                    }
+            var backup = Backup.notNeeded
+            // Joining: the folder is made if it isn't there yet, unless this Mac was told its file went from it.
+            if !joined, !movedAway, scan.reach == .missing {
+                try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                scan = SyncFolder.scan(folder, mac: mac, ownName: ownName)
+            }
+            // Both have lists: both are backed up first (decisions 9 and 12). When joining, and when a Mac's file is read
+            // for the first time since (its sites may be this Mac's under other ids). Once per folder while a join keeps
+            // failing (finding 8).
+            let newcomerHasLists = scan.others.contains { !known.contains($0.mac) && $0.hasLists }
+            let joining = !joined && scan.folderHasLists && scan.pending == 0
+            if scan.reach == .reachable, scan.writable, !movedAway, localHasLists,
+               joining && backedUpFor != Self.path(folder) || joined && newcomerHasLists {
+                do {
+                    try SyncFolder.backUpBeforeJoining(state: state, folder: folder, into: support, at: time)
+                    backup = .made
+                } catch {
+                    backup = .failed
                 }
             }
             DispatchQueue.main.async {
-                self?.finishPass(scan, folder: folder, joined: joined, backedUp: backedUp)
+                self?.finishPass(scan, folder: folder, joined: joined, backup: backup)
             }
         }
     }
 
-    private func finishPass(_ scan: SyncFolder.Scan, folder: URL, joined: Bool, backedUp: Bool) {
+    private enum Backup {
+        case notNeeded, made, failed
+    }
+
+    /// Ends a pass: runs a Change… or another pass asked for meanwhile.
+    private func endPass() {
         passRunning = false
-        defer {
-            if passPending {
-                passPending = false
-                requestPass(after: 0)
-            }
+        if let change = pendingChange {
+            pendingChange = nil
+            changeFolder(to: change.folder, then: change.done)
+        } else if passPending {
+            passPending = false
+            requestPass(after: 0)
         }
-        // Turned off, or moved to another folder, meanwhile.
-        guard isEnabled, folder == self.folder, joined == isJoined else { return }
+    }
+
+    private func finishPass(_ scan: SyncFolder.Scan, folder: URL, joined: Bool, backup: Backup) {
+        // Turned off, moved to another folder, or a Change… waiting: nothing from this pass is kept or written.
+        guard isEnabled, folder == self.folder, joined == isJoined, pendingChange == nil else {
+            endPass()
+            return
+        }
         lastFingerprint = scan.fingerprint
         let local = store.bookmarkLists
         let names = profileNames()
         lastNames = names
         let match = SyncProfileMatch(names: names)
 
+        func stop(_ new: Status, stamp: Bool) {
+            if status != new {
+                log.notice("sync: \(String(describing: new), privacy: .public) (\(String(describing: scan.reach), privacy: .public))")
+            }
+            status = new
+            if stamp, joined {
+                stampHere()
+            }
+            endPass()
+        }
+
         if scan.reach == .denied, SyncFolder.isInDocuments(folder, home: home) {
             turnOff(because: .documentsDeclined)
+            endPass()
+            return
+        }
+        if let other = scan.own?.record?.device, other != device {
+            // Another Mac writes this Mac's file: they share an id, from Migration Assistant or a Time Machine restore
+            // before this check was kept in the defaults (finding 4). This Mac takes a new one and joins again.
+            log.notice("another Mac has this Mac's id: this Mac gets its own file")
+            newMacID()
+            passPending = true
+            endPass()
+            return
+        }
+        if isMovedAway {
+            // Asked already: nothing is made or written here (decision 17), even with Sync turned off and on again.
+            stop(.moved, stamp: true)
             return
         }
         if SyncFolder.ownFileVanished(joined: joined, reach: scan.reach, ownPresent: scan.own != nil) {
-            if status != .moved {
-                log.notice("this Mac's file has gone from the folder; it isn't made again there")
-            }
-            status = .moved
-            stampHere()
-            if defaults.string(forKey: Key.movedAsked) != folder.path(percentEncoded: false) {
-                defaults.set(folder.path(percentEncoded: false), forKey: Key.movedAsked)
-                onFileMoved?(folder)
-            }
+            defaults.set(Self.path(folder), forKey: Key.movedAsked)
+            stop(.moved, stamp: true)
+            onFileMoved?(folder)
             return
         }
         guard scan.reach == .reachable else {
-            if status != .unreachable {
-                log.notice("can't reach the folder (\(String(describing: scan.reach), privacy: .public)); changes stay on this Mac")
-            }
-            status = .unreachable
-            if joined {
-                stampHere()
-            }
+            stop(.unreachable, stamp: true)
             return
         }
-        guard backedUp else {
-            log.error("couldn't back up before joining the folder; nothing combined")
-            status = .unreachable
+        guard scan.writable else {
+            stop(.readOnly, stamp: true)
             return
+        }
+        guard backup != .failed else {
+            log.error("couldn't back up before combining; nothing combined")
+            stop(.backupFailed, stamp: true)
+            return
+        }
+        if backup == .made, !joined {
+            defaults.set(Self.path(folder), forKey: Key.joinBackup)
         }
 
         let result: SyncLists.Result
+        let others = scan.others.map(\.mac)
         if joined {
-            result = SyncLists.combine(local: local, base: base ?? emptyRecord(), others: scan.others, match: match, now: now())
+            let newcomers = Set(others).subtracting(knownMacs)
+            result = SyncLists.combine(local: local, base: base ?? emptyRecord(), others: scan.others, newcomers: newcomers, match: match, now: now())
+            if !newcomers.isEmpty {
+                log.notice("read \(newcomers.count) Macs' files for the first time")
+            }
         } else {
+            // A file that may be another Mac's isn't readable yet: joining without it would give this Mac's items new ids
+            // beside that Mac's (finding 2). Wait for it.
+            guard scan.pending == 0 else {
+                stop(.waiting, stamp: false)
+                return
+            }
             result = SyncLists.join(local: local, others: scan.folderRecords, mac: mac, macName: macName, match: match, now: now())
             log.notice("joined the folder: \(scan.others.count) other Macs' files, \(result.record.items.count) entries in all")
         }
         if result.lists != local {
             store.applySyncedLists(result.lists)
-            log.notice("lists changed by other Macs: \(result.lists.all.count) favorites and pinned items now")
         }
         commit(result.record, lists: store.bookmarkLists)
         if scan.unreadable > 0 {
@@ -479,31 +652,55 @@ final class Sync {
         }
 
         let name = SyncFolder.fileName(macName: macName, current: defaults.string(forKey: Key.fileName), scan: scan)
-        let needsWrite = scan.own?.record.map { !$0.sameLists(as: result.record) } ?? true
-        defaults.set(name, forKey: Key.fileName)
-        if needsWrite {
-            do {
-                try write(result.record, named: name, unreadable: scan.own?.record == nil ? scan.own?.data : nil)
-            } catch {
-                log.error("this Mac's file couldn't be written (error \((error as NSError).code))")
-                status = .unreachable
-                return
+        let needsWrite = scan.own?.record.map { !$0.sameLists(as: result.record) || $0.device != device } ?? true
+        var record = result.record
+        record.savedAt = now()
+        record.device = device
+        let unreadable = scan.own?.record == nil ? scan.own?.data : nil
+        let support = support, time = now()
+        // Written off the main thread (finding 10); the pass ends once it's written.
+        io.async { [weak self] in
+            var failure: Int?
+            if needsWrite {
+                do {
+                    try SyncFolder.writeOwn(record.encoded(), named: name, in: folder, unreadable: unreadable, support: support, at: time)
+                } catch {
+                    failure = (error as NSError).code
+                }
+            }
+            let print = SyncFolder.fingerprint(folder)
+            DispatchQueue.main.async {
+                self?.finishWrite(folder: folder, name: name, others: others, joined: joined, failure: failure, fingerprint: print)
             }
         }
-        joinedFolder = folder.standardizedFileURL.path(percentEncoded: false)
+    }
+
+    private func finishWrite(folder: URL, name: String, others: [UUID], joined: Bool, failure: Int?, fingerprint: [String]?) {
+        guard folder == self.folder, isEnabled else {
+            endPass()
+            return
+        }
+        if let failure {
+            log.error("this Mac's file couldn't be written (error \(failure))")
+            status = .readOnly
+            endPass()
+            return
+        }
+        lastFingerprint = fingerprint
+        defaults.set(name, forKey: Key.fileName)
+        if joined {
+            knownMacs = knownMacs.union(others)
+        } else {
+            knownMacs = Set(others)
+            defaults.removeObject(forKey: Key.joinBackup)
+        }
+        joinedFolder = Self.path(folder)
         if status != .on {
             log.notice("syncing")
         }
         status = .on
         startWatching()
-    }
-
-    private func write(_ record: SyncRecord, named name: String, unreadable: Data?) throws {
-        var record = record
-        record.savedAt = now()
-        let data = try record.encoded()
-        try SyncFolder.writeOwn(data, named: name, in: folder, unreadable: unreadable, support: support, at: now())
-        lastFingerprint = SyncFolder.fingerprint(folder)
+        endPass()
     }
 
     // MARK: Watching the folder (decision 7)
@@ -516,6 +713,9 @@ final class Sync {
             timer.tolerance = 5
             RunLoop.main.add(timer, forMode: .common)
             self.timer = timer
+        }
+        if watcher != nil, watchedFolder.map(Self.path) != Self.path(folder) {
+            stopWatchingFolder()
         }
         guard watcher == nil else { return }
         let descriptor = open(folder.path(percentEncoded: false), O_EVTONLY)
@@ -534,11 +734,13 @@ final class Sync {
         source.setCancelHandler { close(descriptor) }
         source.resume()
         watcher = source
+        watchedFolder = folder
     }
 
     private func stopWatchingFolder() {
         watcher?.cancel()
         watcher = nil
+        watchedFolder = nil
     }
 
     private func stopWatching() {
@@ -547,10 +749,13 @@ final class Sync {
         timer = nil
     }
 
-    /// Every `lookEvery` seconds: a pass if anything in the folder changed, or while it can't be reached or this Mac's
-    /// file is gone.
+    /// Every `lookEvery` seconds: a pass if anything in the folder changed, a profile's id became known, or while the
+    /// folder can't be used.
     private func look() {
         guard isEnabled, !passRunning, !needsDocumentsStep else { return }
+        if isMovedAway {
+            return
+        }
         if watcher == nil { startWatching() }
         if let lastNames, profileNames() != lastNames {
             requestPass(after: 0)

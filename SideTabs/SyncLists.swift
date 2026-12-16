@@ -83,6 +83,9 @@ nonisolated struct SyncRecord: Equatable, Sendable {
     var mac: UUID
     /// The Mac's name when the file was first made. Only shown, never matched.
     var macName: String
+    /// A hash of the hardware the file was last written on (`Sync.deviceID`), so two Macs that got the same `mac` from
+    /// Migration Assistant or a Time Machine restore can tell (finding 4 of the review). Never the hardware id itself.
+    var device: String?
     var savedAt: Date?
     var profiles: [SyncProfileName]
     var items: [SyncItem]
@@ -121,7 +124,7 @@ nonisolated struct SyncRecord: Equatable, Sendable {
 
 extension SyncRecord: Codable {
     private enum CodingKeys: String, CodingKey {
-        case format, mac, macName, savedAt, profiles, items, deleted
+        case format, mac, macName, device, savedAt, profiles, items, deleted
     }
 
     /// Read key by key and entry by entry (#59): an entry this build can't read is left out and noted, never the whole
@@ -131,6 +134,7 @@ extension SyncRecord: Codable {
         mac = try container.decode(UUID.self, forKey: .mac)
         let report = decoder.savedFileReport
         macName = container.lenient(String.self, forKey: .macName, report: report) ?? ""
+        device = container.lenient(String.self, forKey: .device, report: report)
         savedAt = container.lenient(Date.self, forKey: .savedAt, report: report)
         profiles = container.lenientList(SyncProfileName.self, forKey: .profiles, report: report) ?? []
         items = container.lenientList(SyncItem.self, forKey: .items, report: report) ?? []
@@ -145,6 +149,7 @@ extension SyncRecord: Codable {
         try container.encode(Self.currentFormat, forKey: .format)
         try container.encode(mac, forKey: .mac)
         try container.encode(macName, forKey: .macName)
+        try container.encodeIfPresent(device, forKey: .device)
         try container.encodeIfPresent(savedAt, forKey: .savedAt)
         try container.encode(profiles, forKey: .profiles)
         try container.encode(items, forKey: .items)
@@ -562,11 +567,76 @@ enum SyncLists {
 
     /// Combines this Mac's lists with what other Macs saved (decision 6): this Mac's changes since `base` are stamped,
     /// every record is matched to this Mac's profiles, and each entry takes its latest content and place.
-    static func combine(local: BookmarkLists, base: SyncRecord, others: [SyncRecord], match: SyncProfileMatch, now: Date) -> Result {
+    ///
+    /// `newcomers`: Macs whose files this Mac reads for the first time since it joined the folder. One of them may have
+    /// joined before this Mac's file reached it (or this Mac before its file arrived), and then both have the same sites
+    /// under different ids. Their entries this Mac doesn't know are matched to its own by address (a Pinned folder by name,
+    /// level by level), as when joining (decision 9), and of each pair the one with the lower id is kept, which every Mac
+    /// works out the same way.
+    static func combine(local: BookmarkLists, base: SyncRecord, others: [SyncRecord], newcomers: Set<UUID> = [],
+                        match: SyncProfileMatch, now: Date) -> Result {
         let mine = match.translated(stamp(local, base: base, names: match.names, now: now))
         let theirs = others.map(match.translated)
-        let merged = merge([mine] + theirs, mac: base.mac, macName: base.macName, names: match.names)
+        var merged = merge([mine] + theirs.filter { !newcomers.contains($0.mac) }, mac: base.mac, macName: base.macName, names: match.names)
+        for record in theirs.filter({ newcomers.contains($0.mac) }).sorted(by: { $0.mac.uuidString < $1.mac.uuidString }) {
+            let found = duplicates(in: record, against: merged)
+            let deletions = SyncRecord(mac: record.mac, macName: record.macName, deleted: found.deleted)
+            merged = merge([merged, record, deletions], mac: base.mac, macName: base.macName, names: match.names)
+            guard !found.reparent.isEmpty else { continue }
+            // What was in a folder that lost goes into the one kept, as a move made now, so every Mac's file agrees.
+            merged.items = merged.items.map { item in
+                guard let parent = item.parent, let kept = found.reparent[parent] else { return item }
+                var item = item
+                item.parent = kept
+                item.movedAt = max(item.movedAt, now)
+                return item
+            }
+        }
         return settle(merged, open: openFolders(in: local), names: match.names, now: now)
+    }
+
+    /// The entries of a Mac's file read for the first time that duplicate `known` (see `combine`): which of each pair is
+    /// deleted, as of its own last change, and which folders' contents go to the folder kept.
+    static func duplicates(in newcomer: SyncRecord, against known: SyncRecord) -> (deleted: [String: Date], reparent: [UUID: UUID]) {
+        let knownIds = Set(known.items.map(\.id))
+        let newIds = Set(newcomer.items.map(\.id))
+        let unknown = newcomer.items.filter { !knownIds.contains($0.id) && known.deleted[$0.id.uuidString] == nil }
+        let candidates = known.items.filter { !newIds.contains($0.id) }
+        var deleted: [String: Date] = [:]
+        var reparent: [UUID: UUID] = [:]
+        func ordered(_ items: [SyncItem]) -> [SyncItem] {
+            items.sorted { ($0.list.rawValue, $0.order, $0.id.uuidString) < ($1.list.rawValue, $1.order, $1.id.uuidString) }
+        }
+        func pair(_ a: SyncItem, _ b: SyncItem) {
+            let (kept, lost) = a.id.uuidString < b.id.uuidString ? (a, b) : (b, a)
+            deleted[lost.id.uuidString] = max(deleted[lost.id.uuidString] ?? .distantPast, lost.lastChange)
+            if lost.kind == .folder {
+                reparent[lost.id] = kept.id
+            }
+        }
+        func pairFolders(_ profile: String, known knownParent: UUID?, new newParent: UUID?) {
+            var mine = ordered(candidates.filter { $0.kind == .folder && $0.list == .pinned && $0.profile == profile && $0.parent == knownParent })
+            for folder in ordered(unknown.filter { $0.kind == .folder && $0.list == .pinned && $0.profile == profile && $0.parent == newParent }) {
+                guard let index = mine.firstIndex(where: { SyncProfileMatch.sameName($0.title, folder.title) }) else { continue }
+                let match = mine.remove(at: index)
+                pair(match, folder)
+                pairFolders(profile, known: match.id, new: folder.id)
+            }
+        }
+        for profile in Set(unknown.map(\.profile)).sorted() {
+            pairFolders(profile, known: nil, new: nil)
+        }
+        var pool: [String: [SyncItem]] = [:]
+        for item in ordered(candidates.filter { $0.kind == .bookmark }) {
+            pool[item.profile + "\u{1}" + (item.url ?? "").comparableURL, default: []].append(item)
+        }
+        for item in ordered(unknown.filter { $0.kind == .bookmark }) {
+            let key = item.profile + "\u{1}" + (item.url ?? "").comparableURL
+            guard var matches = pool[key], !matches.isEmpty else { continue }
+            pair(matches.removeFirst(), item)
+            pool[key] = matches
+        }
+        return (deleted, reparent)
     }
 
     /// The lists `merged` shows, and the record of them: entries that had to move to be shown (a folder gone, a loop)
@@ -598,12 +668,14 @@ enum SyncLists {
             while !taken.insert(id).inserted { id = UUID() }
             return id
         }
+        func isDeleted(_ id: UUID) -> Bool { merged.deleted[id.uuidString] != nil }
         let profiles = Set(local.favorites.keys).union(local.pinned.keys).sorted { $0.rawValue < $1.rawValue }
         for profile in profiles {
             let addresses = Set(lists.shown(in: profile).map { $0.url.comparableURL })
             let ids = Set(lists.shown(in: profile).map(\.id))
+            // An id the folder has deleted isn't only this Mac's: it stays deleted (decision 6), so it isn't added.
             func isTheirs(_ bookmark: Bookmark) -> Bool {
-                ids.contains(bookmark.id) || addresses.contains(bookmark.url.comparableURL)
+                ids.contains(bookmark.id) || addresses.contains(bookmark.url.comparableURL) || isDeleted(bookmark.id)
             }
             var newFavorites: [Bookmark] = []
             for favorite in local.items(in: .favorites(profile)) where !isTheirs(favorite) {
@@ -624,6 +696,11 @@ enum SyncLists {
                         guard !isTheirs(bookmark) else { continue }
                         bookmark.id = fresh(bookmark.id)
                         append.append(.bookmark(bookmark))
+                    case .folder(let folder) where isDeleted(folder.id):
+                        // A folder the folder has deleted: what only this Mac had inside it goes at this level.
+                        let inner = onlyHere(folder.children, into: theirLevel)
+                        append += inner.append
+                        intoFolders += inner.intoFolders
                     case .folder(let folder):
                         let theirFolder = theirLevel.allFolders.first { $0.id == folder.id }
                             ?? theirLevel.compactMap { node -> PinnedFolder? in

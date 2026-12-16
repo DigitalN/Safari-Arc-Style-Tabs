@@ -508,11 +508,9 @@ enum SyncFolderPicker {
         panel.allowsMultipleSelection = false
         panel.prompt = "Choose"
         panel.message = message
-        var start = folder
-        while !FileManager.default.fileExists(atPath: start.path(percentEncoded: false)), start.pathComponents.count > 1 {
-            start = start.deletingLastPathComponent()
-        }
-        panel.directoryURL = start
+        // Opens where the folder is. The panel itself looks (it runs outside Side Tabs), so nothing here touches
+        // Documents before setup asks for it (decision 13); one that isn't there opens the panel at its usual place.
+        panel.directoryURL = folder
         NSApp.activate()
         return panel.runModal() == .OK ? panel.url : nil
     }

@@ -369,6 +369,9 @@ check(!SyncFolder.ownFileVanished(joined: true, reach: .unreachable, ownPresent:
 check(!SyncFolder.ownFileVanished(joined: true, reach: .denied, ownPresent: false), "nor one macOS doesn't let Side Tabs into")
 check(!SyncFolder.ownFileVanished(joined: false, reach: .reachable, ownPresent: false), "a folder this Mac hasn't written to yet: no question")
 check(!SyncFolder.ownFileVanished(joined: true, reach: .reachable, ownPresent: true), "this Mac's file there: no question")
+// Finding 9: a drive picked whole, unmounted, is waited for: /Volumes is there, but the drive isn't moved.
+check(SyncFolder.reach(URL(filePath: "/Volumes/No Such Drive \(UUID().uuidString)")) == .unreachable, "an unmounted drive can't be reached, not moved")
+check(SyncFolder.reach(root.appending(path: "no such folder")) == .missing, "a folder gone from one that's there is missing")
 
 // MARK: - Passes against folders
 
@@ -384,29 +387,42 @@ func settle(_ sync: Sync, at seconds: TimeInterval = 0.05) {
     sync.waitForFiles()
 }
 
+/// One clock for every made-up Mac, so "later" means the same on all of them.
+var sharedClock = t(0)
+
 final class TestMac {
     let store: TabStore
     let sync: Sync
     let support: URL
     let defaults: UserDefaults
     let suite: String
+    let device: String
     var moved: [URL] = []
-    var clock = t(0)
+    var names: [String: String]
+    var clock: Date {
+        get { sharedClock }
+        set { sharedClock = newValue }
+    }
 
-    init(_ name: String, folder: URL?, home: URL = root.appending(path: "home"), lists: BookmarkLists? = nil, names: [String: String] = [:], start: Bool = true) {
-        support = root.appending(path: "support-\(name)-\(UUID().uuidString)")
-        try! FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
-        store = TabStore(stateURL: support.appending(path: "state.json"))
+    /// `support` and `suite`: another launch of a Mac made before (its Application Support and its defaults), or a copy
+    /// of them. `device`: the hardware's hash; the same Mac keeps it, a clone gets another.
+    init(_ name: String, folder: URL?, home: URL = root.appending(path: "home"), lists: BookmarkLists? = nil, names: [String: String] = [:],
+         start: Bool = true, support: URL? = nil, suite: String? = nil, device: String? = nil) {
+        self.support = support ?? root.appending(path: "support-\(name)-\(UUID().uuidString)")
+        try! FileManager.default.createDirectory(at: self.support, withIntermediateDirectories: true)
+        store = TabStore(stateURL: self.support.appending(path: "state.json"))
         if let lists {
             store.importIntoLists { $0 = lists }
         }
-        suite = "side-tabs-sync-checks-\(UUID().uuidString)"
-        defaults = UserDefaults(suiteName: suite)!
+        self.suite = suite ?? "side-tabs-sync-checks-\(UUID().uuidString)"
+        defaults = UserDefaults(suiteName: self.suite)!
         if let folder {
             defaults.set(folder.path(percentEncoded: false), forKey: "SyncFolder")
         }
-        sync = Sync(store: store, defaults: defaults, support: support, home: home, macName: name)
-        sync.profileNames = { names }
+        self.device = device ?? "device-\(UUID().uuidString.prefix(8))"
+        self.names = names
+        sync = Sync(store: store, defaults: defaults, support: self.support, home: home, macName: name, device: self.device)
+        sync.profileNames = { [unowned self] in self.names }
         sync.onFileMoved = { [unowned self] in moved.append($0) }
         sync.now = { [unowned self] in clock }
         store.onSave = { [unowned self] in sync.listsSaved() }
@@ -432,7 +448,49 @@ final class TestMac {
     func finish() {
         defaults.removePersistentDomain(forName: suite)
     }
+
+    /// This Mac quit and started again, as `name`: its Application Support and its defaults copied for the new launch
+    /// (`meanwhile` can change the copy first), and this launch turned off so it writes nothing more. `device`: another
+    /// to make a clone, as Migration Assistant or a Time Machine restore would.
+    /// `whileQuit` runs once this launch is off and before the next starts, for other Macs' changes meanwhile.
+    func relaunch(as name: String = "MacBook Air", device: String? = nil, names: [String: String]? = nil, whileQuit: () -> Void = {},
+                  meanwhile: (_ support: URL, _ defaults: UserDefaults) -> Void = { _, _ in }) -> TestMac {
+        settle(sync)
+        store.save()
+        let newSupport = root.appending(path: "support-\(name)-\(UUID().uuidString)")
+        try! FileManager.default.copyItem(at: support, to: newSupport)
+        let newSuite = "side-tabs-sync-checks-\(UUID().uuidString)"
+        let copied = UserDefaults(suiteName: newSuite)!
+        copied.setPersistentDomain(defaults.persistentDomain(forName: suite) ?? [:], forName: newSuite)
+        meanwhile(newSupport, copied)
+        store.onSave = nil
+        sync.setEnabled(false)
+        finish()
+        whileQuit()
+        // Starting again takes a moment.
+        clock = clock.addingTimeInterval(1)
+        return TestMac(name, folder: nil, names: names ?? self.names, support: newSupport, suite: newSuite, device: device ?? self.device)
+    }
 }
+
+/// The titles in this Mac's file in `folder`, in no particular order.
+func titlesInFile(_ name: String, in folder: URL) -> [String] {
+    guard let data = try? Data(contentsOf: folder.appending(path: name)), let record = SyncFolder.decode(data) else { return [] }
+    return record.items.map(\.title).sorted()
+}
+
+func count(_ title: String, in lists: BookmarkLists) -> Int {
+    lists.all.filter { $0.title == title }.count + lists.pinned.values.flatMap(\.allFolders).filter { $0.name == title }.count
+}
+
+func makeFolder(_ path: String) -> URL {
+    let folder = root.appending(path: path)
+    try! FileManager.default.createDirectory(at: folder.deletingLastPathComponent(), withIntermediateDirectories: true)
+    return folder
+}
+
+let mailAndWork = lists(favorites: ["default": [bookmark("Mail", "https://mail.example")]],
+                        pinned: ["default": [folder("Work", open: true, [.bookmark(bookmark("Jira", "https://jira.example"))])]])
 
 func files(in folder: URL) -> [String] {
     ((try? FileManager.default.contentsOfDirectory(atPath: folder.path(percentEncoded: false))) ?? []).filter { !$0.hasPrefix(".") }.sorted()
@@ -544,7 +602,8 @@ do {
     let backups = files(in: a.support)
     check(backups.contains { $0.hasPrefix("state before Sync") }, "state.json is backed up before joining: \(backups)")
     check(backups.contains { $0.hasPrefix("Side Tabs folder before Sync") }, "and so are the folder's files")
-    check(shape(a.store.bookmarkLists).hasSuffix("Offline | Work[Jira]") || shape(a.store.bookmarkLists).contains("Offline"), "what only this Mac had is kept: \(shape(a.store.bookmarkLists))")
+    check(shape(a.store.bookmarkLists) == "Mail, Maps, News, Weather, Calendar, Offline | Work[Jira]",
+          "the folder's arrangement stays, and what only this Mac had goes at the end: \(shape(a.store.bookmarkLists))")
     b.pass()
     check(shape(b.store.bookmarkLists) == shape(a.store.bookmarkLists), "and reaches the other Mac: \(shape(b.store.bookmarkLists))")
 
@@ -592,6 +651,301 @@ do {
     check(declined.sync.problem == "Turned off: Side Tabs wasn't allowed into Documents.", "and Settings says why: \(declined.sync.problem ?? "nothing")")
     chmod(documents2.path(percentEncoded: false), 0o755)
     declined.finish()
+}
+
+// Finding 1: a state.json that's missing or can't be read loses nothing on any Mac. Its lists come back from the folder.
+do {
+    let shared = makeFolder("F1/Side Tabs")
+    let a = TestMac("MacBook Air", folder: shared, lists: mailAndWork)
+    let b = TestMac("iMac", folder: shared)
+    let missing = a.relaunch { support, _ in try! FileManager.default.removeItem(at: support.appending(path: "state.json")) }
+    check(shape(missing.store.bookmarkLists) == "Mail | Work[Jira]", "state.json gone: the lists come back from the folder: \(shape(missing.store.bookmarkLists))")
+    b.pass()
+    check(shape(b.store.bookmarkLists) == "Mail | Work[Jira]", "and nothing is deleted on the other Mac: \(shape(b.store.bookmarkLists))")
+    let broken = missing.relaunch { support, _ in try! Data("{ broken".utf8).write(to: support.appending(path: "state.json")) }
+    check(shape(broken.store.bookmarkLists) == "Mail | Work[Jira]", "state.json unreadable: the same: \(shape(broken.store.bookmarkLists))")
+    b.pass()
+    check(shape(b.store.bookmarkLists) == "Mail | Work[Jira]", "and nothing is deleted on the other Mac: \(shape(b.store.bookmarkLists))")
+    // Finding 12: a synced-lists.json read in part isn't taken as the last combine. Here the entry it lost would look like
+    // an edit made just now, winning over the other Mac's rename.
+    let mail = id("Mail", in: broken.store.bookmarkLists).uuidString
+    let partial = broken.relaunch(whileQuit: { b.change { $0.update(id("Mail", in: $0)) { $0.title = "Webmail" } } }) { support, _ in
+        let url = support.appending(path: "synced-lists.json")
+        var text = String(data: try! Data(contentsOf: url), encoding: .utf8)!
+        text = text.replacingOccurrences(of: "\"\(mail)\"", with: "\"not an id\"")
+        try! Data(text.utf8).write(to: url)
+    }
+    check(shape(partial.store.bookmarkLists) == "Webmail | Work[Jira]", "a record read in part: the other Mac's newer rename wins: \(shape(partial.store.bookmarkLists))")
+    b.pass()
+    check(shape(b.store.bookmarkLists) == "Webmail | Work[Jira]", "on both Macs: \(shape(b.store.bookmarkLists))")
+    partial.finish()
+    b.finish()
+}
+
+// Finding 2: joining while another Mac's file can't be read yet waits for it, so shared items aren't doubled.
+do {
+    let shared = makeFolder("F2/Side Tabs")
+    let a = TestMac("MacBook Air", folder: shared, lists: mailAndWork)
+    let aFile = shared.appending(path: "MacBook Air.json").path(percentEncoded: false)
+    chmod(aFile, 0)
+    let b = TestMac("iMac", folder: shared, lists: lists(favorites: ["default": [bookmark("Mail", "https://mail.example"), bookmark("Maps", "https://maps.example")]]))
+    check(b.sync.status == .waiting, "a Mac's file not readable yet: joining waits: \(b.sync.status)")
+    check(b.sync.problem == "Waiting for your other Macs' files in the folder to download.", "and Settings says so")
+    check(files(in: shared) == ["MacBook Air.json"], "nothing is written meanwhile: \(files(in: shared))")
+    chmod(aFile, 0o644)
+    b.pass()
+    check(b.sync.status == .on, "once it can be read, the join goes ahead: \(b.sync.status)")
+    check(shape(b.store.bookmarkLists) == "Mail, Maps | Work[Jira]", "with nothing doubled: \(shape(b.store.bookmarkLists))")
+    check(files(in: b.support).contains { $0.hasPrefix("state before Sync") }, "and backed up first")
+    a.pass()
+    check(shape(a.store.bookmarkLists) == "Mail, Maps | Work[Jira]", "on both Macs: \(shape(a.store.bookmarkLists))")
+    a.finish()
+    b.finish()
+
+    // Two Macs that each joined a folder of their own before the other's file arrived (iCloud Drive slow to bring it, or
+    // two folders put together): the first time a Mac's file is read, an item both have at one address, or a folder
+    // both have by name, is kept once. Both Macs' lists are backed up first.
+    let first = makeFolder("F2b/Side Tabs"), second = makeFolder("F2c/Side Tabs")
+    let c = TestMac("MacBook Air", folder: first, lists: mailAndWork)
+    let d = TestMac("iMac", folder: second, lists: lists(
+        favorites: ["default": [bookmark("Mail", "https://mail.example"), bookmark("Maps", "https://maps.example")]],
+        pinned: ["default": [folder("Work", [.bookmark(bookmark("Wiki", "https://wiki.example"))])]]))
+    let backupsBefore = files(in: c.support).filter { $0.hasPrefix("state before Sync") }.count
+    try! FileManager.default.copyItem(at: second.appending(path: "iMac.json"), to: first.appending(path: "iMac.json"))
+    c.pass()
+    let lists = c.store.bookmarkLists
+    check(count("Mail", in: lists) == 1 && count("Work", in: lists) == 1, "what both had is kept once: \(shape(lists))")
+    check(count("Maps", in: lists) == 1 && count("Jira", in: lists) == 1 && count("Wiki", in: lists) == 1, "and nothing is lost: \(shape(lists))")
+    check(shape(lists).contains("Work[") && shape(lists).contains("Jira") && shape(lists).hasSuffix("]"), "the folder keeps both Macs' items: \(shape(lists))")
+    check(files(in: c.support).filter { $0.hasPrefix("state before Sync") }.count == backupsBefore + 1, "backed up first: \(files(in: c.support))")
+    try! FileManager.default.removeItem(at: second.appending(path: "iMac.json"))
+    try! FileManager.default.moveItem(at: first.appending(path: "iMac.json"), to: second.appending(path: "iMac.json"))
+    c.pass()
+    check(shape(c.store.bookmarkLists) == shape(lists), "a pass later doesn't change them again: \(shape(c.store.bookmarkLists))")
+    c.finish()
+    d.finish()
+}
+
+// Finding 3: an id the folder has deleted never comes back when Sync is turned on again.
+do {
+    let shared = makeFolder("F3/Side Tabs")
+    // News first, so that adding it back at the end would count as a move, later than the deletion.
+    let a = TestMac("MacBook Air", folder: shared, lists: lists(favorites: ["default": [
+        bookmark("News", "https://news.example"), bookmark("Mail", "https://mail.example"), bookmark("Maps", "https://maps.example")]]))
+    let b = TestMac("iMac", folder: shared)
+    check(shape(b.store.bookmarkLists) == "News, Mail, Maps | ", "the second Mac has them all: \(shape(b.store.bookmarkLists))")
+    b.sync.setEnabled(false)
+    a.change { _ = $0.remove(id("News", in: $0)) }
+    b.sync.setEnabled(true)
+    settle(b.sync, at: 0.2)
+    check(shape(b.store.bookmarkLists) == "Mail, Maps | ", "turned on again, what the folder deleted stays deleted: \(shape(b.store.bookmarkLists))")
+    a.pass()
+    check(shape(a.store.bookmarkLists) == "Mail, Maps | ", "and doesn't come back on the other Mac: \(shape(a.store.bookmarkLists))")
+    // The same when the record of the last combine is lost, for what was deleted since.
+    let relaunched = b.relaunch(as: "iMac", whileQuit: { a.change { _ = $0.remove(id("Mail", in: $0)) } }) { support, _ in
+        try! FileManager.default.removeItem(at: support.appending(path: "synced-lists.json"))
+    }
+    check(shape(relaunched.store.bookmarkLists) == "Maps | ", "joined again without its record, a deletion stays: \(shape(relaunched.store.bookmarkLists))")
+    a.pass()
+    check(shape(a.store.bookmarkLists) == "Maps | ", "on both Macs: \(shape(a.store.bookmarkLists))")
+    a.finish()
+    relaunched.finish()
+}
+
+// Finding 4: a Mac set up from another's backup (same Mac id in its settings) gets its own id and file.
+do {
+    let shared = makeFolder("F4/Side Tabs")
+    let a = TestMac("MacBook Air", folder: shared, lists: mailAndWork)
+    let aMac = a.defaults.string(forKey: "syncMac")
+    // Migration Assistant: the defaults and Application Support copied to a Mac with other hardware and the same name.
+    let clone = TestMac("MacBook Air", folder: nil, support: { () -> URL in
+        let copy = root.appending(path: "support-clone-\(UUID().uuidString)")
+        try! FileManager.default.copyItem(at: a.support, to: copy)
+        return copy
+    }(), suite: { () -> String in
+        let name = "side-tabs-sync-checks-\(UUID().uuidString)"
+        UserDefaults(suiteName: name)!.setPersistentDomain(a.defaults.persistentDomain(forName: a.suite)!, forName: name)
+        return name
+    }(), device: "other hardware")
+    check(clone.defaults.string(forKey: "syncMac") != aMac, "the copy gets an id of its own")
+    check(files(in: shared).count == 2, "and a file of its own: \(files(in: shared))")
+    clone.change { $0.insert(bookmark("Maps", "https://maps.example"), into: .favorites(.defaultProfile)) }
+    a.pass()
+    check(shape(a.store.bookmarkLists) == "Mail, Maps | Work[Jira]", "the two Macs sync with each other: \(shape(a.store.bookmarkLists))")
+    a.change { _ = $0.remove(id("Mail", in: $0)) }
+    clone.pass()
+    check(shape(clone.store.bookmarkLists) == "Maps | Work[Jira]", "both ways: \(shape(clone.store.bookmarkLists))")
+
+    // Copied before this build kept the hardware in the defaults: the file says which Mac wrote it.
+    let older = TestMac("MacBook Air", folder: nil, support: { () -> URL in
+        let copy = root.appending(path: "support-older-\(UUID().uuidString)")
+        try! FileManager.default.copyItem(at: a.support, to: copy)
+        return copy
+    }(), suite: { () -> String in
+        let name = "side-tabs-sync-checks-\(UUID().uuidString)"
+        var domain = a.defaults.persistentDomain(forName: a.suite)!
+        domain["syncDevice"] = nil
+        UserDefaults(suiteName: name)!.setPersistentDomain(domain, forName: name)
+        return name
+    }(), device: "third hardware")
+    older.pass()
+    check(older.defaults.string(forKey: "syncMac") != aMac && older.defaults.string(forKey: "syncMac") != clone.defaults.string(forKey: "syncMac"),
+          "a copy from before is noticed from the file, and gets its own id")
+    check(files(in: shared).count == 3, "and its own file: \(files(in: shared))")
+    check(shape(older.store.bookmarkLists) == "Maps | Work[Jira]", "with the lists: \(shape(older.store.bookmarkLists))")
+    a.pass()
+    check(shape(a.store.bookmarkLists) == "Maps | Work[Jira]", "and the first Mac's lists as they were: \(shape(a.store.bookmarkLists))")
+    check(a.sync.status == .on && a.moved.isEmpty, "the first Mac carries on")
+    a.finish()
+    clone.finish()
+    older.finish()
+}
+
+// Finding 5: Change… moves only Side Tabs files. Another app's .json doesn't make a folder one with lists.
+do {
+    let old = makeFolder("F5/Side Tabs")
+    let a = TestMac("MacBook Air", folder: old, lists: mailAndWork)
+    let b = TestMac("iMac", folder: old)
+    let new = makeFolder("F5 new/Side Tabs")
+    try! FileManager.default.createDirectory(at: new, withIntermediateDirectories: true)
+    try! Data("{\"name\": \"app\"}".utf8).write(to: new.appending(path: "package.json"))
+    b.sync.changeFolder(to: new)
+    settle(b.sync, at: 0.2)
+    check(files(in: new) == ["MacBook Air.json", "iMac.json", "package.json"], "every Mac's file moves past another app's file: \(files(in: new))")
+    check(!FileManager.default.fileExists(atPath: old.path(percentEncoded: false)), "and the old folder is deleted")
+    // Another app's file in the old folder stays there, and so does the folder.
+    try! Data("{}".utf8).write(to: new.appending(path: "settings.json"))
+    let third = makeFolder("F5 third/Side Tabs")
+    b.sync.changeFolder(to: third)
+    settle(b.sync, at: 0.2)
+    check(files(in: third) == ["MacBook Air.json", "iMac.json"], "only Side Tabs files move: \(files(in: third))")
+    check(files(in: new) == ["package.json", "settings.json"], "another app's files stay, with their folder: \(files(in: new))")
+    a.finish()
+    b.finish()
+}
+
+// Finding 6: Turn Off Sync after the question, then Sync on again: the folder it went from isn't made again.
+do {
+    let old = makeFolder("F6/Side Tabs")
+    let a = TestMac("MacBook Air", folder: old, lists: mailAndWork)
+    let b = TestMac("iMac", folder: old)
+    b.sync.changeFolder(to: makeFolder("F6 new/Side Tabs"))
+    settle(b.sync, at: 0.2)
+    a.pass()
+    check(a.moved.count == 1, "asked where the folder went")
+    a.sync.turnOffAfterMove()
+    a.sync.setEnabled(true)
+    settle(a.sync, at: 0.2)
+    check(!FileManager.default.fileExists(atPath: old.path(percentEncoded: false)), "on again, the old folder isn't made again")
+    check(a.sync.status == .moved && a.moved.count == 1, "it says the lists aren't there, without asking again: \(a.sync.status)")
+    a.finish()
+    b.finish()
+}
+
+// Finding 7: Change… while a pass is under way waits for it, so the pass doesn't write to the old folder.
+do {
+    let old = makeFolder("F7/Side Tabs")
+    let a = TestMac("MacBook Air", folder: old, lists: mailAndWork)
+    let b = TestMac("iMac", folder: old)
+    let new = makeFolder("F7 new/Side Tabs")
+    b.store.importIntoLists { $0.insert(bookmark("Maps", "https://maps.example"), into: .favorites(.defaultProfile)) }
+    b.sync.passNow()
+    b.sync.changeFolder(to: new)
+    settle(b.sync, at: 0.3)
+    check(!FileManager.default.fileExists(atPath: old.path(percentEncoded: false)), "the old folder is gone, not made again by the pass: \(files(in: old))")
+    check(files(in: new) == ["MacBook Air.json", "iMac.json"], "every file is in the new one: \(files(in: new))")
+    check(titlesInFile("iMac.json", in: new).contains("Maps"), "with the change made during the pass")
+    check(b.sync.status == .on, "and the Mac syncs there: \(b.sync.status)")
+    a.finish()
+    b.finish()
+}
+
+// Finding 8: a folder Side Tabs can't write to says so, and makes one backup at most, not one each pass.
+do {
+    let shared = makeFolder("F8/Side Tabs")
+    let a = TestMac("MacBook Air", folder: shared, lists: mailAndWork)
+    chmod(shared.path(percentEncoded: false), 0o555)
+    let b = TestMac("iMac", folder: shared, lists: lists(favorites: ["default": [bookmark("Maps", "https://maps.example")]]))
+    for _ in 0..<3 { b.pass() }
+    check(b.sync.status == .readOnly, "a read-only folder: \(b.sync.status)")
+    check(b.sync.problem == "Can't save in the folder. Changes stay on this Mac until Side Tabs can.", "Settings says so: \(b.sync.problem ?? "nothing")")
+    check(!files(in: b.support).contains { $0.hasPrefix("state before Sync") }, "and nothing is backed up while it can't join: \(files(in: b.support))")
+    // A Mac that had joined: its changes wait.
+    a.change { $0.insert(bookmark("News", "https://news.example"), into: .favorites(.defaultProfile)) }
+    check(a.sync.status == .readOnly, "a joined Mac says so too: \(a.sync.status)")
+    chmod(shared.path(percentEncoded: false), 0o755)
+    b.pass()
+    a.pass()
+    b.pass()
+    check(b.sync.status == .on && a.sync.status == .on, "writable again, both sync")
+    check(files(in: b.support).filter { $0.hasPrefix("state before Sync") }.count == 1, "with one backup: \(files(in: b.support))")
+    // News and Maps were each put at the end on their own Mac, so either may come first.
+    check(["Mail, News, Maps | Work[Jira]", "Mail, Maps, News | Work[Jira]"].contains(shape(b.store.bookmarkLists)), "and every change: \(shape(b.store.bookmarkLists))")
+    a.finish()
+    b.finish()
+}
+
+// Change… into a folder that already has other Macs' files: joined as at first launch, and the old folder emptied.
+do {
+    let shared = makeFolder("Gap1/Side Tabs")
+    let a = TestMac("MacBook Air", folder: shared, lists: mailAndWork)
+    let b = TestMac("iMac", folder: shared)
+    let alone = makeFolder("Gap1 alone/Side Tabs")
+    let c = TestMac("Mac mini", folder: alone, lists: lists(favorites: ["default": [bookmark("Mail", "https://mail.example"), bookmark("Notes", "https://notes.example")]]))
+    c.sync.changeFolder(to: shared)
+    settle(c.sync, at: 0.2)
+    check(c.sync.status == .on, "the Mac syncs in the folder chosen: \(c.sync.status)")
+    check(shape(c.store.bookmarkLists) == "Mail, Notes | Work[Jira]", "the folder's arrangement, with what only this Mac had at the end: \(shape(c.store.bookmarkLists))")
+    check(files(in: shared) == ["Mac mini.json", "MacBook Air.json", "iMac.json"], "its file is there: \(files(in: shared))")
+    check(!FileManager.default.fileExists(atPath: alone.path(percentEncoded: false)), "and the folder it left is deleted, empty")
+    check(files(in: c.support).contains { $0.hasPrefix("state before Sync") }, "backed up first")
+    a.pass()
+    check(shape(a.store.bookmarkLists) == "Mail, Notes | Work[Jira]", "the other Macs get its items: \(shape(a.store.bookmarkLists))")
+    a.finish()
+    b.finish()
+    c.finish()
+}
+
+// Quitting: changes since the last pass are written, but not over a file that has moved away.
+do {
+    let shared = makeFolder("Gap2/Side Tabs")
+    let a = TestMac("MacBook Air", folder: shared, lists: mailAndWork)
+    let b = TestMac("iMac", folder: shared)
+    settle(a.sync)
+    a.store.importIntoLists { $0.insert(bookmark("Maps", "https://maps.example"), into: .favorites(.defaultProfile)) }
+    a.sync.saveBeforeQuitting()
+    check(titlesInFile("MacBook Air.json", in: shared).contains("Maps"), "a change just before quitting is written at once")
+    settle(a.sync)
+    b.change { $0.insert(bookmark("Notes", "https://notes.example"), into: .favorites(.defaultProfile)) }
+    // Another app's file keeps the old folder there after the move.
+    try! Data("{}".utf8).write(to: shared.appending(path: "notes.json"))
+    let new = makeFolder("Gap2 new/Side Tabs")
+    b.sync.changeFolder(to: new)
+    settle(b.sync, at: 0.2)
+    a.store.importIntoLists { $0.insert(bookmark("News", "https://news.example"), into: .favorites(.defaultProfile)) }
+    a.sync.saveBeforeQuitting()
+    check(files(in: shared) == ["notes.json"], "quitting after another Mac moved the folder doesn't make the file again there: \(files(in: shared))")
+    check(!titlesInFile("MacBook Air.json", in: new).contains("News"), "nor write into the moved file")
+    a.finish()
+    b.finish()
+}
+
+// Learning a profile's id after joining: the lists kept under the other Mac's id move to this Mac's own.
+do {
+    let shared = makeFolder("Gap3/Side Tabs")
+    let a = TestMac("MacBook Air", folder: shared, lists: lists(favorites: ["work-a": [bookmark("Jira", "https://jira.example")]]), names: ["work-a": "Work"])
+    let b = TestMac("iMac", folder: shared)
+    check(shape(b.store.bookmarkLists, "work-a") == "Jira | ", "a profile this Mac hasn't seen keeps its lists under its own id: \(shape(b.store.bookmarkLists, "work-a"))")
+    b.names = ["work-b": "Work"]
+    b.sync.lookNow()
+    settle(b.sync, at: 0.2)
+    check(shape(b.store.bookmarkLists, "work-b") == "Jira | ", "seen later with the same name, it gets them: \(shape(b.store.bookmarkLists, "work-b"))")
+    check(shape(b.store.bookmarkLists, "work-a") == " | ", "and they're there only once: \(shape(b.store.bookmarkLists, "work-a"))")
+    b.change { $0.insert(bookmark("Wiki", "https://wiki.example"), into: .favorites(ProfileKey(rawValue: "work-b"))) }
+    a.pass()
+    check(shape(a.store.bookmarkLists, "work-a") == "Jira, Wiki | ", "and changes there reach the other Mac's profile: \(shape(a.store.bookmarkLists, "work-a"))")
+    a.finish()
+    b.finish()
 }
 
 try? FileManager.default.removeItem(at: root)

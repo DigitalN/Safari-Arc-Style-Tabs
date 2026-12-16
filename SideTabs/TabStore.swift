@@ -3297,6 +3297,10 @@ final class TabStore {
 
     // MARK: - Sync
 
+    /// Whether this launch read state.json whole. When it didn't (no file, or one it couldn't read in full), the lists
+    /// may be missing items that weren't deleted, so Sync doesn't take what's missing as deleted (Sync.start).
+    @ObservationIgnored private(set) var listsLoadedWhole = false
+
     /// Told after each save, so Sync (Sync.swift) can send changes to the lists to the Side Tabs folder.
     @ObservationIgnored var onSave: (() -> Void)?
 
@@ -3336,7 +3340,9 @@ final class TabStore {
     /// Reads state.json leniently, and copies it to state.json.bak when nothing was dropped; a file that couldn't be
     /// read whole is copied aside before the first save over it (`SavedFile`, #59).
     private func load() {
-        guard let state = SavedFile.load(SavedState.self, from: stateURL, rollingBackup: true).value else { return }
+        let (read, report) = SavedFile.load(SavedState.self, from: stateURL, rollingBackup: true)
+        listsLoadedWhole = read != nil && !report.lostAnything
+        guard let state = read else { return }
         cleanup.restore(state.cleanup)
         bookmarkLists = BookmarkLists(favorites: state.favorites, bookmarks: state.bookmarks, pinned: state.pinned ?? [:], pinnedTree: state.pinnedTree)
         orphanNames = state.orphanNames

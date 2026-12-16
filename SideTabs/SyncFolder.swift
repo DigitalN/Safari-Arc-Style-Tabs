@@ -34,8 +34,13 @@ nonisolated enum SyncFolder {
         /// The names of the other Macs' files, so this Mac's file doesn't take one.
         var otherNames: Set<String> = []
         var own: OwnFile?
-        /// Files that look like Side Tabs' but can't be read at all, or haven't been downloaded yet.
-        var unreadable = 0
+        /// Other files that may be Side Tabs' but can't be read yet: iCloud Drive hasn't downloaded them, or macOS doesn't
+        /// let Side Tabs read them. Joining waits for them (finding 2 of the review).
+        var pending = 0
+        /// Other Side Tabs files (JSON with a Mac id) that can't be read at all. Left alone.
+        var broken = 0
+        /// Whether a file can be written in the folder.
+        var writable = true
         /// Names, sizes and dates of the files, to tell whether anything changed since.
         var fingerprint: [String] = []
 
@@ -44,8 +49,10 @@ nonisolated enum SyncFolder {
         /// keeps (decision 9).
         var folderRecords: [SyncRecord] { others + (own?.record.map { [$0] } ?? []) }
         var folderHasLists: Bool { folderRecords.contains(where: \.hasLists) }
-        /// Whether there's any Side Tabs file at all, this Mac's or another's.
-        var hasFiles: Bool { own != nil || !others.isEmpty || unreadable > 0 }
+        var unreadable: Int { pending + broken }
+        /// Whether there's any Side Tabs file at all, this Mac's or another's. Other files, like a `package.json`, don't
+        /// count.
+        var hasFiles: Bool { own != nil || !others.isEmpty || pending > 0 || broken > 0 }
     }
 
     /// The suffix iCloud Drive gives a file it hasn't downloaded: `.MacBook Air.json.icloud`.
@@ -83,7 +90,11 @@ nonisolated enum SyncFolder {
         if error.domain == NSCocoaErrorDomain && (error.code == CocoaError.fileReadNoSuchFile.rawValue || error.code == CocoaError.fileNoSuchFile.rawValue)
             || posix == Int(ENOENT) {
             var isFolder: ObjCBool = false
-            let parent = folder.deletingLastPathComponent().path(percentEncoded: false)
+            let parent = folder.deletingLastPathComponent().standardizedFileURL.path(percentEncoded: false)
+            // A volume picked as the folder is unmounted, not moved: it's waited for (decision 10).
+            if ["/", "/Volumes", "/Volumes/"].contains(parent) {
+                return .unreachable
+            }
             return FileManager.default.fileExists(atPath: parent, isDirectory: &isFolder) && isFolder.boolValue ? .missing : .unreachable
         }
         return .unreachable
@@ -112,7 +123,7 @@ nonisolated enum SyncFolder {
                 if name == ownName {
                     scan.own = OwnFile(name: name, record: nil, data: nil)
                 } else {
-                    scan.unreadable += 1
+                    scan.pending += 1
                     scan.otherNames.insert(name)
                 }
                 continue
@@ -123,7 +134,7 @@ nonisolated enum SyncFolder {
                 if entry == ownName {
                     scan.own = OwnFile(name: entry, record: nil, data: nil)
                 } else {
-                    scan.unreadable += 1
+                    scan.pending += 1
                     scan.otherNames.insert(entry)
                 }
                 continue
@@ -132,9 +143,11 @@ nonisolated enum SyncFolder {
                 if entry == ownName {
                     scan.own = OwnFile(name: entry, record: nil, data: data)
                 } else {
-                    // Not a Side Tabs file, or one that can't be read at all: left alone, and its name isn't taken.
-                    scan.unreadable += 1
+                    // Left alone either way, and its name isn't taken.
                     scan.otherNames.insert(entry)
+                    if looksLikeSideTabs(data) {
+                        scan.broken += 1
+                    }
                 }
                 continue
             }
@@ -148,7 +161,14 @@ nonisolated enum SyncFolder {
                 scan.otherNames.insert(entry)
             }
         }
+        scan.writable = files.isWritableFile(atPath: folder.path(percentEncoded: false))
         return scan
+    }
+
+    /// Whether the data is a JSON object with a Mac id: a Side Tabs file, even if this build can't read it.
+    static func looksLikeSideTabs(_ data: Data) -> Bool {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+        return object["mac"] != nil
     }
 
     /// A Side Tabs file's record, read entry by entry; nil when it isn't one (no Mac id) or isn't JSON.
@@ -283,8 +303,9 @@ nonisolated enum SyncFolder {
             }
             guard !entry.hasPrefix("."), entry.hasSuffix(".json") else { return nil }
             if entry == ownName { return entry }
-            guard let data = try? Data(contentsOf: folder.appending(path: entry)), decode(data) != nil else { return nil }
-            return entry
+            // A file that can't be read is moved too: it may be another Mac's that isn't downloaded yet.
+            guard let data = try? Data(contentsOf: folder.appending(path: entry)) else { return entry }
+            return looksLikeSideTabs(data) ? entry : nil
         }
     }
 
@@ -333,21 +354,15 @@ nonisolated enum SyncFolder {
 
     // MARK: Showing it
 
-    /// The folder as Settings shows it: `Documents › Side Tabs`, `iCloud Drive › Side Tabs`, or from the disk's name for
-    /// a folder outside the home folder.
+    /// The folder as Settings shows it: `Documents › Side Tabs`, `iCloud Drive › Side Tabs`, or the whole path for a
+    /// folder outside the home folder. It never looks at the disk, so Settings and setup can show it before macOS has
+    /// been asked about Documents.
     static func displayPath(_ folder: URL, home: URL = FileManager.default.homeDirectoryForCurrentUser) -> String {
-        let files = FileManager.default
         let path = folder.standardizedFileURL.path(percentEncoded: false)
         let homePath = home.standardizedFileURL.path(percentEncoded: false)
         let cloud = homePath + (homePath.hasSuffix("/") ? "" : "/") + "Library/Mobile Documents/com~apple~CloudDocs"
         func parts(under root: String, first: String?) -> [String] {
-            var names: [String] = first.map { [$0] } ?? []
-            var current = root
-            for component in path.dropFirst(root.count).split(separator: "/") {
-                current += (current.hasSuffix("/") ? "" : "/") + component
-                names.append(files.fileExists(atPath: current) ? files.displayName(atPath: current) : String(component))
-            }
-            return names
+            (first.map { [$0] } ?? []) + path.dropFirst(root.count).split(separator: "/").map(String.init)
         }
         let names: [String]
         if path == cloud || path.hasPrefix(cloud + "/") {
@@ -355,7 +370,7 @@ nonisolated enum SyncFolder {
         } else if path.hasPrefix(homePath.hasSuffix("/") ? homePath : homePath + "/") {
             names = parts(under: homePath, first: nil)
         } else {
-            names = files.componentsToDisplay(forPath: path) ?? path.split(separator: "/").map(String.init)
+            names = path.split(separator: "/").map(String.init)
         }
         return names.joined(separator: " › ")
     }
