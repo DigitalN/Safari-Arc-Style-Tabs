@@ -65,31 +65,38 @@ struct WelcomeView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 14) {
-                Image(nsImage: NSApp.applicationIconImage)
-                    .resizable()
-                    .frame(width: 56, height: 56)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Welcome to Side Tabs")
-                        .font(.title2.bold())
-                    Text("Your Safari tabs, in a sidebar. Setup takes about a minute.")
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .padding(24)
+            // Scrolls only on a screen too short for all of it (FittedWindow); the buttons below always show.
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(spacing: 14) {
+                        Image(nsImage: NSApp.applicationIconImage)
+                            .resizable()
+                            .frame(width: 56, height: 56)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Welcome to Side Tabs")
+                                .font(.title2.bold())
+                            Text("Your Safari tabs, in a sidebar. Setup takes about a minute.")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(24)
 
-            if let current = currentStep {
-                VStack(spacing: 8) {
-                    accessibilityStep(state(of: 0, current: current))
-                    extensionStep(state(of: 1, current: current))
-                    websiteStep(state(of: 2, current: current))
-                    syncStep(state(of: 3, current: current))
+                    if let current = currentStep {
+                        VStack(spacing: 8) {
+                            accessibilityStep(state(of: 0, current: current))
+                            extensionStep(state(of: 1, current: current))
+                            websiteStep(state(of: 2, current: current))
+                            syncStep(state(of: 3, current: current))
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 20)
+                    } else {
+                        finished
+                    }
                 }
-                .padding(.horizontal, 16)
-                .padding(.bottom, 20)
-            } else {
-                finished
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .scrollBounceBehavior(.basedOnSize)
 
             Divider()
 
@@ -302,257 +309,6 @@ private struct SetupTip: View {
                 .frame(width: 20)
             Text(text)
                 .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-}
-
-struct SettingsView: View {
-    /// The app's one updater, the menu bar menu's too, so the two show the same state at the same moment.
-    let updater: Updater
-
-    @Environment(AppSettings.self) private var settings
-    /// The Mac's "Minimize windows into application icon" option. Read when Settings opens and each
-    /// time it comes back to the front, so the recommendation goes away once the option is turned on
-    /// in System Settings.
-    @State private var minimizesIntoApplicationIcon = DockMinimizeOption.readMinimizesIntoApplicationIcon()
-    /// Whether Arc's sidebar file is there, for Import from Arc… (#87). Looked for at the same times.
-    @State private var arcFileExists = ArcFile.exists()
-
-    var body: some View {
-        @Bindable var settings = settings
-        Form {
-            Section("Sidebar") {
-                Toggle("Show sidebar", isOn: $settings.sidebarVisible)
-                Toggle(isOn: $settings.hidesAutomatically) {
-                    Text("Hide sidebar automatically")
-                    Text("Safari keeps its whole window. The sidebar slides out when you point at the window's left edge or click the Side Tabs button.")
-                }
-                LabeledContent("Width") {
-                    HStack {
-                        Slider(value: $settings.width, in: AppSettings.widthRange, step: 10)
-                        Text("\(Int(settings.width)) pt")
-                            .monospacedDigit()
-                            .foregroundStyle(.secondary)
-                            .frame(width: 52, alignment: .trailing)
-                    }
-                }
-                Picker("Close buttons", selection: $settings.closeButtonMode) {
-                    Text("Current tab and on hover").tag(AppSettings.CloseButtonMode.hover)
-                    Text("Every tab").tag(AppSettings.CloseButtonMode.always)
-                }
-                Toggle("Show Favorites and Pinned", isOn: $settings.showBookmarks)
-                Toggle("Close folders when Safari opens", isOn: $settings.closesFoldersWhenSafariOpens)
-            }
-
-            Section("Tabs") {
-                Toggle(isOn: $settings.closesUnviewedTabs) {
-                    Text("Close tabs I haven't looked at")
-                    Text("Closed tabs are listed at the bottom left of the sidebar, where you can reopen them. Tabs of favorites and pinned items, tabs pinned in Safari, tabs playing sound and private windows stay open.")
-                }
-                Picker("Close after", selection: $settings.unviewedTabInterval) {
-                    ForEach(CleanupInterval.allCases) { interval in
-                        Text(interval.label).tag(interval)
-                    }
-                }
-                .disabled(!settings.closesUnviewedTabs)
-            }
-
-            // Shown even with one profile, where it does nothing, so Settings doesn't change with
-            // what Safari reports.
-            Section("Profiles") {
-                ProfileOrderList()
-                Toggle(isOn: $settings.minimizesOtherProfiles) {
-                    Text("Minimize other profiles' windows")
-                    Text("When you switch profiles, the other profiles' windows are minimized, so Mission Control shows only the profile you're using. Private and full-screen windows stay open.")
-                }
-                if DockMinimizeOption.recommends(
-                    minimizesOtherProfiles: settings.minimizesOtherProfiles,
-                    minimizesIntoApplicationIcon: minimizesIntoApplicationIcon
-                ) {
-                    LabeledContent {
-                        Button("Open Desktop & Dock") {
-                            if let url = DockMinimizeOption.settingsURL {
-                                NSWorkspace.shared.open(url)
-                            }
-                        }
-                    } label: {
-                        Text("Turn on “Minimize windows into application icon” so these windows don't fill the Dock. The Scale effect makes switching quicker.")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            }
-
-            Section("Sync") {
-                SyncSettings()
-            }
-
-            Section("General") {
-                Toggle("Open at login", isOn: Binding(
-                    get: { settings.launchAtLoginStatus() },
-                    set: { settings.launchAtLogin = $0 }
-                ))
-                Toggle(isOn: $settings.updatesAutomatically) {
-                    Text("Update automatically")
-                    Text("Checks GitHub when Safari starts and installs new versions when you're not using your Mac.")
-                }
-                // The menu bar menu's control, beside the same version line (#70). While the updater is
-                // busy it's a button that can't be clicked, as the menu greys its item out.
-                LabeledContent("Side Tabs \(Updater.currentVersion)") {
-                    let update = UpdateControl(updater.status)
-                    Button(update.title) { updater.checkNow() }
-                        .disabled(!update.isButton)
-                }
-                ArcImportButton(fileExists: arcFileExists)
-            }
-
-            Section {
-                PermissionRow()
-            } header: {
-                Text("Permissions")
-            }
-        }
-        .formStyle(.grouped)
-        .frame(width: 480)
-        .fixedSize(horizontal: false, vertical: true)
-        .background(WindowBecameKey {
-            minimizesIntoApplicationIcon = DockMinimizeOption.readMinimizesIntoApplicationIcon()
-            arcFileExists = ArcFile.exists()
-        })
-    }
-}
-
-/// Calls `action` each time the window showing this view becomes key: when it opens, and each time it
-/// comes back to the front, say from System Settings. The window is kept when it closes, so SwiftUI's
-/// `onAppear` alone wouldn't see it open again.
-private struct WindowBecameKey: NSViewRepresentable {
-    let action: () -> Void
-
-    func makeNSView(context: Context) -> Watcher { Watcher(action: action) }
-
-    func updateNSView(_ watcher: Watcher, context: Context) { watcher.action = action }
-
-    final class Watcher: NSView {
-        var action: () -> Void
-        private var token: NSObjectProtocol?
-
-        init(action: @escaping () -> Void) {
-            self.action = action
-            super.init(frame: .zero)
-        }
-
-        required init?(coder: NSCoder) { nil }
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            if let token {
-                NotificationCenter.default.removeObserver(token)
-            }
-            token = nil
-            guard let window else { return }
-            token = NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.action() }
-            }
-        }
-
-        /// Clicks go to the settings in front of it.
-        override func hitTest(_ point: NSPoint) -> NSView? { nil }
-    }
-}
-
-/// Settings → Sync (decision 21): the toggle, the Side Tabs folder with Change…, and a line only when something's wrong.
-private struct SyncSettings: View {
-    @Environment(Sync.self) private var sync
-
-    var body: some View {
-        Toggle(isOn: Binding(get: { sync.isEnabled }, set: { sync.setEnabled($0) })) {
-            Text("Sync Favorites and Pinned")
-            Text("Your other Macs that use the same folder show the same lists.")
-        }
-        LabeledContent("Folder") {
-            HStack {
-                Text(sync.folderDisplay)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Button("Change…") {
-                    if let chosen = SyncFolderPicker.choose(startingAt: sync.folder, message: "Choose a folder for your Favorites and Pinned. They move there from the folder they're in now.") {
-                        sync.changeFolder(to: chosen)
-                    }
-                }
-            }
-        }
-        if let problem = sync.problem {
-            LabeledContent {
-                if sync.status == .needsAccess && sync.isEnabled {
-                    Button("Allow Access…") { sync.askForDocumentsAccess() }
-                } else if !sync.isEnabled {
-                    Button("Open Privacy & Security") { SyncFolderPicker.openFilesAndFoldersSettings() }
-                }
-            } label: {
-                Text(problem)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
-        }
-    }
-}
-
-/// Picking the Side Tabs folder: Settings' Change…, and the question when this Mac's file has gone (decision 17).
-enum SyncFolderPicker {
-    static func choose(startingAt folder: URL, message: String) -> URL? {
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.canCreateDirectories = true
-        panel.allowsMultipleSelection = false
-        panel.prompt = "Choose"
-        panel.message = message
-        // Opens where the folder is. The panel itself looks (it runs outside Side Tabs), so nothing here touches
-        // Documents before setup asks for it (decision 13); one that isn't there opens the panel at its usual place.
-        panel.directoryURL = folder
-        NSApp.activate()
-        return panel.runModal() == .OK ? panel.url : nil
-    }
-
-    /// Privacy & Security → Files & Folders, where Documents access can be given after it was declined.
-    static func openFilesAndFoldersSettings() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders") {
-            NSWorkspace.shared.open(url)
-        }
-    }
-}
-
-private struct PermissionRow: View {
-    @State private var accessibility = Permissions.accessibilityGranted
-    @State private var extensionEnabled = false
-    /// The Settings window is kept when it closes, so the checks below go by whether it's open (#83).
-    @State private var windowIsOpen = false
-
-    var body: some View {
-        Group {
-            LabeledContent("Accessibility") {
-                if accessibility {
-                    Label("Allowed", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
-                } else {
-                    Button("Grant Access…") { Permissions.requestAccessibility() }
-                }
-            }
-            LabeledContent("Safari extension") {
-                if extensionEnabled {
-                    Label("On", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
-                } else {
-                    Button("Open Safari Extensions") { Permissions.openExtensionSettings() }
-                }
-            }
-        }
-        .onWindowVisibilityChange { windowIsOpen = $0.isOpen }
-        .task(id: windowIsOpen) {
-            while windowIsOpen && !Task.isCancelled {
-                accessibility = Permissions.accessibilityGranted
-                extensionEnabled = await Permissions.extensionEnabled()
-                try? await Task.sleep(for: .seconds(2))
-            }
         }
     }
 }

@@ -164,7 +164,8 @@ struct ArcImportWindow: View {
                 SkippedSection(sidebar: sidebar)
             }
             .formStyle(.grouped)
-            .frame(minHeight: 240, idealHeight: 420, maxHeight: 520)
+            // Shorter only where the screen is (FittedWindow); the buttons below always show.
+            .frame(idealHeight: 240, maxHeight: 520)
 
             Divider()
             HStack(spacing: 8) {

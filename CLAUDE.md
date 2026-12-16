@@ -90,6 +90,11 @@ Don't undo these without asking:
   (`SidebarDrag`), not system drag and drop.
 - Onboarding happens in the app, one step at a time, with no instructions in the README
   or in text files. The only text in the disk image is the first-launch Open Anyway hint.
+- Settings has tabs across its top: General, Sidebar, Tabs, Profiles, Sync. It always opens
+  on General, and its title is always "Side Tabs Settings", because Safari's own Settings has
+  tabs with the same names. A tab shows a dot when something in it needs the user, never for
+  something they chose to turn off. New settings go in the tab they belong to.
+- No Side Tabs window is ever taller than the screen it's on. What doesn't fit scrolls.
 - The disk image's background stays light. Finder draws icon names in black over a
   background picture, even in dark mode.
 

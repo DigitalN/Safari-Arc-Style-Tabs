@@ -2,8 +2,10 @@ import AppKit
 import SwiftUI
 
 /// Where the window showing a view is. Side Tabs keeps its windows when they close or hide (the sidebar's panel is
-/// ordered out, Settings and Setup are kept for next time), so their views never disappear, and `onDisappear` and
-/// `.task` can't tell. Spinners and anything that repeats go by this instead (#83).
+/// ordered out, Settings and Setup are kept for next time), so closing one doesn't make its views disappear, and
+/// `onDisappear` and `.task` can't tell. Spinners and anything that repeats go by this instead (#83). A tab's view in
+/// Settings does leave the window when another tab is selected, so what has to go on whichever tab shows is in
+/// SettingsStatus.
 struct WindowVisibility: Equatable {
     /// Ordered in: open, though perhaps covered by other windows.
     var isOpen = false
