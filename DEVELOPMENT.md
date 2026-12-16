@@ -365,10 +365,11 @@ weighed are in `docs/adr/0001-sync-through-a-folder.md`.
 - **Profiles** match by Safari's profile id (`ProfileKey`). An id that isn't a profile on this Mac matches the one
   profile here with the same name; otherwise its lists are kept as they are, under its own id, and never dropped.
 - **Turning Sync off and on.** Off, nothing is written to the folder, but changes to the lists are still stamped into
-  `synced-lists.json` with the time they were made, unpins and deletions included. On again with the same folder and
-  that record, they're combined item by item with what the other Macs did meanwhile, as changes made offline are: the
-  later edit wins, and another Mac's later deletion still applies. Without the record, or with another folder, it's a
-  join, as below.
+  `synced-lists.json` with the time they were made, unpins and deletions included; the same when Sync turns itself off
+  because Documents access was taken away. On again with that record, in the same folder or one that holds this Mac's
+  own file (another Mac moved it there with Change…, and this Mac picked it with Sync off), they're combined item by
+  item with what the other Macs did meanwhile, as changes made offline are: the later edit wins, and another Mac's later
+  deletion still applies. Without the record, or with a folder this Mac's file isn't in, it's a join, as below.
 - **Joining a folder that has lists** while this Mac has its own (first launch, Sync turned back on without its record
   or with another folder, a folder picked that has lists, or a launch where state.json or `synced-lists.json` couldn't
   be read whole): the folder's arrangement
@@ -382,15 +383,19 @@ weighed are in `docs/adr/0001-sync-through-a-folder.md`.
   are in Application Support too. A join that can't finish backs up once per folder, not at each try.
 - **When the folder can't be reached** (a drive unplugged, access taken away), changes keep their time in
   `synced-lists.json` and go to the folder when it's back. Settings says so, and likewise when the folder can be read
-  but not written to. A folder that is a volume (a drive picked whole) is waited for when it's unmounted. When this Mac's own file has gone from a
+  but not written to, or this Mac's file can't be written over (locked in Finder, a full disk): then it tries again after
+  1, 2, 4 and 8 seconds and at each 15-second look, not at each change in the folder, and a Mac's file read for the first
+  time is backed up for once. A folder that is a volume (a drive picked whole) is waited for when it's unmounted. When this Mac's own file has gone from a
   folder it wrote to, or the folder has gone while the folder it was in is still there, another Mac most likely moved it
   with **Change…**: Side Tabs asks once where it went, and never makes the file again there, not even with Sync turned
   off and on again or at quit; only choosing a folder with Change… ends it. Another Mac's file going never asks
-  anything.
-- **Change…** moves every Mac's Side Tabs file to the new folder and deletes the old one if nothing's left in it (other
-  apps' files stay, and so does their folder). A folder that already has Side Tabs files is joined as above, unless one
-  of them is this Mac's own, which it carries on with; this Mac's file then leaves the old folder. Other apps' files in
-  the new folder don't count. Change… during a pass waits for the pass to end.
+  anything. Choosing the same folder in that question writes this Mac's file there again from its record.
+- **Change…** to the folder already in use, under any spelling (iCloud Drive's Documents is a link to the home's
+  Documents), moves and removes nothing. Otherwise it moves every Mac's Side Tabs file to the new folder and deletes the
+  old one if nothing's left in it (other apps' files stay, and so does their folder). A folder that already has Side
+  Tabs files is joined as above, unless one of them is this Mac's own, which it carries on with; this Mac's file then
+  leaves the old folder. Other apps' files in the new folder don't count. Change… during a pass waits for the pass to
+  end.
 - **Documents access.** macOS asks before Side Tabs can use Documents, so setup has a step for it, and copies set up
   before Sync open setup at that step once. Nothing looks in Documents before that step is answered, not even to see
   whether a file is there, so macOS never asks early. Declined, Sync turns off and Settings says why.
@@ -403,7 +408,8 @@ weighed are in `docs/adr/0001-sync-through-a-folder.md`.
   Documents/Side Tabs), `syncDocumentsAsked`, `syncOffReason` (why Sync turned itself off), `syncMac` (this Mac's id),
   `syncDevice` (the hardware it was made on), `syncFileName`, `syncJoinedFolder` (the folder it last wrote its file
   to), `syncMovedAsked` (the folder it asked about), `syncKnownMacs` (the Macs whose files it has read) and
-  `syncJoinBackup` (the folder a join that hasn't finished was backed up for). The log's `sync` category says what each pass decided, by counts and states, never a path or
+  `syncJoinBackup` (the folder a join that hasn't finished was backed up for) and `syncNewcomerBackup` (the folder and
+  the Macs read for the first time that the last backup was for). The log's `sync` category says what each pass decided, by counts and states, never a path or
   a file's name, which carry the user's and the Mac's names.
 
 ### Trying Sync on the maintainer's Mac
@@ -430,18 +436,25 @@ Then put files from made-up "other Macs" in it (copy a Mac's file, give it a new
 an entry) and watch `/usr/bin/log stream --info --predicate 'subsystem == "com.digitaln.sidetabs" AND category == "sync"'`.
 Afterwards, quit the test build (not Safari) and put everything back as it was: Application Support whole (which
 takes away `synced-lists.json`, its `.bak`, and the `state before Sync …` and `Side Tabs folder before Sync …` copies),
-and the defaults whole (which takes away `SyncFolder` and every `sync…` key the test build wrote):
+and the defaults whole (which takes away `SyncFolder` and every `sync…` key the test build wrote). Run it as one
+block: it sets `B` again, since a shell doesn't keep it between commands, and changes nothing unless both backups are
+there:
 
 ```bash
-osascript -e 'tell application id "com.digitaln.sidetabs" to quit'
-rm -rf ~/Library/Application\ Support/Side\ Tabs
-ditto "$B/Side Tabs" ~/Library/Application\ Support/Side\ Tabs
-defaults delete com.digitaln.sidetabs
-defaults import com.digitaln.sidetabs "$B/defaults.plist"
-defaults read com.digitaln.sidetabs | grep -i sync
+B=~/Desktop/"Side Tabs before Sync test"
+if [ -n "$(ls -A "$B/Side Tabs" 2>/dev/null)" ] && [ -s "$B/defaults.plist" ]; then
+  osascript -e 'tell application id "com.digitaln.sidetabs" to quit'
+  rm -rf ~/Library/Application\ Support/Side\ Tabs
+  ditto "$B/Side Tabs" ~/Library/Application\ Support/Side\ Tabs
+  defaults delete com.digitaln.sidetabs
+  defaults import com.digitaln.sidetabs "$B/defaults.plist"
+  defaults read com.digitaln.sidetabs | grep -i sync
+else
+  echo "The backups aren't both in $B, so nothing was put back."
+fi
 ```
 
-The last line should show nothing. Then delete the test folder and `$B`, and put the release back as below, which
+The `grep` line should show nothing. Then delete the test folder and `$B`, and put the release back as below, which
 starts it again.
 
 ### Trying Sync on two Macs

@@ -69,6 +69,17 @@ nonisolated enum SyncFolder {
         return path == documents || path.hasPrefix(documents.hasSuffix("/") ? documents : documents + "/")
     }
 
+    /// Whether two spellings name the same folder: the same path once links are followed (iCloud Drive's Documents is a
+    /// link to the home's), or the same item on disk (S5).
+    static func sameFolder(_ a: URL, _ b: URL) -> Bool {
+        func path(_ url: URL) -> String { url.standardizedFileURL.path(percentEncoded: false) }
+        if path(a) == path(b) || path(a.resolvingSymlinksInPath()) == path(b.resolvingSymlinksInPath()) { return true }
+        let key: Set<URLResourceKey> = [.fileResourceIdentifierKey]
+        guard let first = try? a.resourceValues(forKeys: key).fileResourceIdentifier,
+              let second = try? b.resourceValues(forKeys: key).fileResourceIdentifier else { return false }
+        return first.isEqual(second)
+    }
+
     // MARK: Reading
 
     static func reach(_ folder: URL) -> Reach {

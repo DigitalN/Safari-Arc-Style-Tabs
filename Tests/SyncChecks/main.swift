@@ -387,6 +387,17 @@ func settle(_ sync: Sync, at seconds: TimeInterval = 0.05) {
     sync.waitForFiles()
 }
 
+/// Every made-up Mac's defaults suite, so none is left in ~/Library/Preferences when the checks end.
+var madeSuites: Set<String> = []
+
+/// Empties a suite and deletes the file macOS keeps it in.
+func removeSuite(_ suite: String) {
+    UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+    CFPreferencesAppSynchronize(suite as CFString)
+    let file = FileManager.default.homeDirectoryForCurrentUser.appending(path: "Library/Preferences/\(suite).plist")
+    try? FileManager.default.removeItem(at: file)
+}
+
 /// One clock for every made-up Mac, so "later" means the same on all of them.
 var sharedClock = t(0)
 
@@ -416,6 +427,7 @@ final class TestMac {
         }
         self.suite = suite ?? "side-tabs-sync-checks-\(UUID().uuidString)"
         defaults = UserDefaults(suiteName: self.suite)!
+        madeSuites.insert(self.suite)
         if let folder {
             defaults.set(folder.path(percentEncoded: false), forKey: "SyncFolder")
         }
@@ -446,7 +458,7 @@ final class TestMac {
     }
 
     func finish() {
-        defaults.removePersistentDomain(forName: suite)
+        removeSuite(suite)
     }
 
     /// This Mac quit and started again, as `name`: its Application Support and its defaults copied for the new launch
@@ -1011,30 +1023,209 @@ do {
     let relaunched = a.relaunch { support, _ in
         try! FileManager.default.removeItem(at: support.appending(path: "synced-lists.json"))
     }
+    // Changed again after the relaunch, still off: without a record there's nothing to stamp this into, so it isn't.
+    relaunched.change { $0.update(jira) { $0.title = "Jira (no record, after)" } }
     relaunched.clock = relaunched.clock.addingTimeInterval(60)
     relaunched.sync.setEnabled(true)
     settle(relaunched.sync, at: 0.2)
     check(shape(relaunched.store.bookmarkLists) == " | Work[Jira (off, later)]", "without the record, the folder's arrangement wins: \(shape(relaunched.store.bookmarkLists))")
     check(files(in: relaunched.support).contains { $0.hasPrefix("state before Sync") }, "backed up first")
 
-    // 4b. Another folder: the same.
+    // 4b. Another folder, one this Mac's file isn't in: the same.
     relaunched.sync.setEnabled(false)
     let other = makeFolder("Q28 other/Side Tabs")
-    b.sync.changeFolder(to: other)
-    settle(b.sync, at: 0.2)
+    let c = TestMac("Mac mini", folder: other, lists: lists(pinned: ["default": [folder("Work", [.bookmark(bookmark("Jira (Mac mini)", "https://jira.example"))])]]))
     relaunched.sync.changeFolder(to: other)
     relaunched.change { $0.update(jira) { $0.title = "Jira (other folder)" } }
     let backups = files(in: relaunched.support).filter { $0.hasPrefix("state before Sync") }.count
     relaunched.clock = relaunched.clock.addingTimeInterval(60)
     relaunched.sync.setEnabled(true)
     settle(relaunched.sync, at: 0.2)
-    check(shape(relaunched.store.bookmarkLists) == " | Work[Jira (off, later)]", "with another folder, the folder's arrangement wins: \(shape(relaunched.store.bookmarkLists))")
+    check(shape(relaunched.store.bookmarkLists) == " | Work[Jira (Mac mini)]", "with another folder, the folder's arrangement wins: \(shape(relaunched.store.bookmarkLists))")
     check(files(in: relaunched.support).filter { $0.hasPrefix("state before Sync") }.count == backups + 1, "backed up first: \(files(in: relaunched.support))")
     relaunched.finish()
     b.finish()
+    c.finish()
+}
+
+// S1: Change… with Sync off, to the folder another Mac moved the files to: the changes made while off are combined, not
+// undone by a join.
+do {
+    let shared = makeFolder("S1/Side Tabs")
+    let a = TestMac("MacBook Air", folder: shared, lists: lists(favorites: ["default": [bookmark("News", "https://news.example"), bookmark("Mail", "https://mail.example")]]))
+    let b = TestMac("iMac", folder: shared)
+    let news = id("News", in: a.store.bookmarkLists), mail = id("Mail", in: a.store.bookmarkLists)
+    let new = makeFolder("S1 new/Side Tabs")
+    b.sync.changeFolder(to: new)
+    settle(b.sync, at: 0.2)
+    a.pass()
+    check(a.moved.count == 1, "asked where the folder went")
+    a.sync.turnOffAfterMove()
+    a.change { _ = $0.remove(news) }
+    a.change { $0.update(mail) { $0.title = "Inbox" } }
+    a.sync.changeFolder(to: new)
+    settle(a.sync, at: 0.2)
+    a.clock = a.clock.addingTimeInterval(60)
+    a.sync.setEnabled(true)
+    settle(a.sync, at: 0.3)
+    check(shape(a.store.bookmarkLists) == "Inbox | ", "Change… while off, then on: the changes made while off stay: \(shape(a.store.bookmarkLists))")
+    b.pass()
+    check(shape(b.store.bookmarkLists) == "Inbox | ", "and reach the other Mac: \(shape(b.store.bookmarkLists))")
+    a.finish()
+    b.finish()
+}
+
+// S1: Change… to another folder and back, both with Sync off. Changes made while away are stamped too, so another Mac's
+// later edit still wins over them.
+do {
+    let shared = makeFolder("S1b/Side Tabs")
+    let a = TestMac("MacBook Air", folder: shared, lists: lists(favorites: ["default": [bookmark("News", "https://news.example"), bookmark("Mail", "https://mail.example")]]))
+    let b = TestMac("iMac", folder: shared)
+    let news = id("News", in: a.store.bookmarkLists), mail = id("Mail", in: a.store.bookmarkLists)
+    a.sync.setEnabled(false)
+    a.change { _ = $0.remove(news) }
+    a.sync.changeFolder(to: makeFolder("S1b other/Side Tabs"))
+    a.change { $0.update(mail) { $0.title = "Mail (away, earlier)" } }
+    b.change { $0.update(mail) { $0.title = "Mail (iMac, later)" } }
+    a.sync.changeFolder(to: shared)
+    a.clock = a.clock.addingTimeInterval(60)
+    a.sync.setEnabled(true)
+    settle(a.sync, at: 0.3)
+    check(shape(a.store.bookmarkLists) == "Mail (iMac, later) | ", "away and back while off: combined, the later edit wins: \(shape(a.store.bookmarkLists))")
+    b.pass()
+    check(shape(b.store.bookmarkLists) == "Mail (iMac, later) | ", "on both Macs: \(shape(b.store.bookmarkLists))")
+    a.finish()
+    b.finish()
+}
+
+// L10: a change not yet passed when Sync is turned off keeps the time it was made, so a later edit on another Mac wins.
+do {
+    let shared = makeFolder("L10/Side Tabs")
+    let a = TestMac("MacBook Air", folder: shared, lists: lists(favorites: ["default": [bookmark("Maps", "https://maps.example")]]))
+    let b = TestMac("iMac", folder: shared)
+    let maps = id("Maps", in: a.store.bookmarkLists)
+    a.clock = a.clock.addingTimeInterval(1)
+    a.store.importIntoLists { $0.update(maps) { $0.title = "Maps (before off)" } }
+    a.sync.setEnabled(false)
+    b.change { $0.update(maps) { $0.title = "Maps (iMac, later)" } }
+    a.clock = a.clock.addingTimeInterval(60)
+    a.sync.setEnabled(true)
+    settle(a.sync, at: 0.3)
+    check(shape(a.store.bookmarkLists) == "Maps (iMac, later) | ", "a change made just before turning off keeps its time: \(shape(a.store.bookmarkLists))")
+    a.finish()
+    b.finish()
+}
+
+// L1: Documents access taken away after joining turns Sync off; changes meanwhile are combined when it's back.
+do {
+    let home = root.appending(path: "home-L1")
+    let documents = home.appending(path: "Documents")
+    try! FileManager.default.createDirectory(at: documents, withIntermediateDirectories: true)
+    let shared = documents.appending(path: "Side Tabs")
+    let a = TestMac("MacBook Air", folder: nil, home: home, lists: lists(favorites: ["default": [bookmark("News", "https://news.example"), bookmark("Mail", "https://mail.example")]]))
+    a.sync.askForDocumentsAccess()
+    settle(a.sync, at: 0.3)
+    let b = TestMac("iMac", folder: nil, home: home)
+    b.sync.askForDocumentsAccess()
+    settle(b.sync, at: 0.3)
+    let news = id("News", in: a.store.bookmarkLists), mail = id("Mail", in: a.store.bookmarkLists)
+    chmod(shared.path(percentEncoded: false), 0)
+    // Renamed just before the pass that finds access gone: stamped as Sync turns off, so a later edit elsewhere wins.
+    a.clock = a.clock.addingTimeInterval(1)
+    a.store.importIntoLists { $0.update(news) { $0.title = "News (before off)" } }
+    a.pass()
+    check(!a.sync.isEnabled && a.sync.problem == "Turned off: Side Tabs wasn't allowed into Documents.", "access taken away: Sync turns off")
+    chmod(shared.path(percentEncoded: false), 0o755)
+    b.change { $0.update(news) { $0.title = "News (iMac, later)" } }
+    a.change { $0.update(mail) { $0.title = "Inbox" } }
+    a.clock = a.clock.addingTimeInterval(60)
+    a.sync.setEnabled(true)
+    settle(a.sync, at: 0.3)
+    check(shape(a.store.bookmarkLists) == "News (iMac, later), Inbox | ", "access back, Sync on: the changes made meanwhile stay: \(shape(a.store.bookmarkLists))")
+    b.pass()
+    check(shape(b.store.bookmarkLists) == "News (iMac, later), Inbox | ", "and reach the other Mac: \(shape(b.store.bookmarkLists))")
+    a.change { _ = $0.remove(news) }
+    b.pass()
+    check(shape(b.store.bookmarkLists) == "Inbox | ", "and Sync carries on: \(shape(b.store.bookmarkLists))")
+    a.finish()
+    b.finish()
+}
+
+// S2: this Mac's file gone from the folder, and the same folder chosen in "Did you move…": it's written again, and the
+// question isn't asked again.
+do {
+    let shared = makeFolder("S2/Side Tabs")
+    let a = TestMac("MacBook Air", folder: shared, lists: mailAndWork)
+    let b = TestMac("iMac", folder: shared)
+    try! FileManager.default.removeItem(at: shared.appending(path: "MacBook Air.json"))
+    a.pass()
+    check(a.moved.count == 1 && a.sync.status == .moved, "asked where the folder went")
+    a.sync.changeFolder(to: shared)
+    settle(a.sync, at: 0.3)
+    a.pass()
+    check(a.moved.count == 1 && a.sync.status == .on, "the same folder chosen: no question again: asked \(a.moved.count), \(a.sync.status)")
+    check(files(in: shared) == ["MacBook Air.json", "iMac.json"], "and this Mac's file is written again: \(files(in: shared))")
+    check(titlesInFile("MacBook Air.json", in: shared) == ["Jira", "Mail", "Work"], "from its record")
+    a.finish()
+    b.finish()
+}
+
+// S5: Change… to the same folder by another spelling (iCloud Drive's Documents is a link to the home's) removes nothing.
+for alone in [false, true] {
+    let base = root.appending(path: "S5-\(alone)")
+    let documents = base.appending(path: "Documents")
+    let real = documents.appending(path: "Side Tabs")
+    try! FileManager.default.createDirectory(at: documents, withIntermediateDirectories: true)
+    let cloud = base.appending(path: "CloudDocs")
+    try! FileManager.default.createDirectory(at: cloud, withIntermediateDirectories: true)
+    try! FileManager.default.createSymbolicLink(at: cloud.appending(path: "Documents"), withDestinationURL: documents)
+    let a = TestMac("MacBook Air", folder: real, lists: mailAndWork)
+    let b: TestMac? = alone ? nil : TestMac("iMac", folder: real)
+    let before = files(in: real)
+    a.sync.changeFolder(to: cloud.appending(path: "Documents/Side Tabs"))
+    settle(a.sync, at: 0.3)
+    a.pass()
+    check(files(in: real) == before, "\(alone ? "one Mac" : "two Macs"): the same folder by another spelling keeps its files: \(files(in: real))")
+    check(a.moved.isEmpty && a.sync.status == .on, "and nothing is asked: asked \(a.moved.count), \(a.sync.status)")
+    a.finish()
+    b?.finish()
+}
+
+// S4: this Mac's file can't be written over (locked in Finder) and a new Mac's file is there: one backup, and passes
+// back off instead of following each of the folder's events.
+do {
+    let shared = makeFolder("S4/Side Tabs")
+    let a = TestMac("MacBook Air", folder: shared, lists: mailAndWork)
+    let elsewhere = makeFolder("S4 elsewhere/Side Tabs")
+    let c = TestMac("Mac mini", folder: elsewhere, lists: lists(favorites: ["default": [bookmark("Notes", "https://notes.example")]]))
+    let own = shared.appending(path: "MacBook Air.json").path(percentEncoded: false)
+    chflags(own, UInt32(UF_IMMUTABLE))
+    var calls = 0
+    let clock = a.sync.now
+    a.sync.now = { calls += 1; return clock() }
+    let backups = files(in: a.support).filter { $0.hasPrefix("state before Sync") }.count
+    try! FileManager.default.copyItem(at: elsewhere.appending(path: "Mac mini.json"), to: shared.appending(path: "Mac mini.json"))
+    // Something else in the folder keeps changing meanwhile (another app's file, iCloud Drive's own).
+    var writes = 0
+    let busy = Timer(timeInterval: 0.8, repeats: true) { _ in
+        writes += 1
+        try? Data("\(writes)".utf8).write(to: shared.appending(path: "notes.txt"), options: .atomic)
+    }
+    RunLoop.main.add(busy, forMode: .common)
+    RunLoop.main.run(until: Date().addingTimeInterval(6))
+    busy.invalidate()
+    a.sync.waitForFiles()
+    check(a.sync.status == .readOnly, "a file that can't be written over: \(a.sync.status)")
+    let made = files(in: a.support).filter { $0.hasPrefix("state before Sync") }.count - backups
+    check(made == 1, "one backup for the new Mac, not one each pass: \(made)")
+    check(calls < 25, "passes back off: \(calls) clock reads in 6 seconds")
+    chflags(own, 0)
+    a.finish()
+    c.finish()
 }
 
 try? FileManager.default.removeItem(at: root)
+madeSuites.forEach(removeSuite)
 
 if failures == 0 {
     print("sync checks passed")
