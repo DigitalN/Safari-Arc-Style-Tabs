@@ -523,9 +523,9 @@ func settle(_ sync: Sync, at seconds: TimeInterval = 0.05) {
 /// Every made-up Mac's defaults suite, so none is left in ~/Library/Preferences when the checks end.
 var madeSuites: Set<String> = []
 
-/// Deletes the file macOS keeps a suite in. Written out first and then deleted, not emptied: emptying it leaves a write
-/// pending that can bring the file back, empty, after the checks end.
+/// Empties a suite and deletes the file macOS keeps it in.
 func removeSuite(_ suite: String) {
+    UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
     CFPreferencesAppSynchronize(suite as CFString)
     let file = FileManager.default.homeDirectoryForCurrentUser.appending(path: "Library/Preferences/\(suite).plist")
     try? FileManager.default.removeItem(at: file)
