@@ -63,6 +63,7 @@ and how it follows Safari's profiles as they're added, deleted and renamed; swip
 halfway-or-flick rule, the ends, what the incoming page shows, which window comes forward, and what the sidebar shows
 after the fingers lift);
 what Check for Updates… shows in each of the updater's states, in the menu and in Settings;
+how tall Side Tabs' own windows may be on their screen and where they go as they grow; which of Settings' tabs show a dot;
 what a command that doesn't reach the extension puts back, and when the extension Safari runs is another
 copy's and the app registers its own), a check that no log line carries a window or tab title or a page's
 URL, that commands only go to the extension one way, and a compile check of the app's sources. The store checks also
@@ -306,6 +307,15 @@ separate window that the app keeps attached to Safari's window:
   - `Updater` checks GitHub for new releases, verifies the download's code signature
     against the app's own team, and swaps it in at a quiet moment. `UpdateControl` is what
     Check for Updates… shows for each of its states, in the menu bar menu and in Settings.
+  - Settings is `SettingsTabs`, an `NSTabViewController` whose tabs are in the window's toolbar, with one SwiftUI view per
+    tab (`Views/SettingsViews`). Only the selected tab's view is in the window, so what's read outside Side Tabs while
+    it's open (the permissions, every 2 seconds; the Dock's option and Arc's file, as the window becomes key) is kept in
+    `SettingsStatus`, which the dots need whichever tab shows. `SettingsTab` says which tabs have a dot. Closed and opened
+    again, it's on General.
+  - `FittedWindow` is the window of Settings, setup and the import from Arc. It's as tall as its content would like, up to
+    its screen's visible frame, and the content scrolls the rest; `WindowFit` has the rules. Content goes in through
+    `FittedContent`, and has to be able to be shorter than it would like: a `Form` or a `ScrollView`, with no
+    `fixedSize`.
   - `Views/` is the SwiftUI sidebar, setup window and settings. `SidebarDrag` handles
     reordering with its own drag gesture rather than system drag and drop, including dragging
     into folders and the folders that spring open on the way.

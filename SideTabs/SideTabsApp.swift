@@ -45,10 +45,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private lazy var safariProfiles = SafariProfiles(tracker: tracker, store: store, settings: settings)
     /// Swiping left or right on the sidebar to switch profiles (#72).
     private lazy var sidebarSwipe = SidebarSwipe(profiles: safariProfiles, store: store)
-    private var welcomeWindow: NSWindow?
-    private var settingsWindow: NSWindow?
+    private var welcomeWindow: FittedWindow?
+    private var settingsWindow: FittedWindow?
+    private var settingsTabs: SettingsTabs?
     /// Import from Arc (#87), and what it shows. A new one each time it's opened after closing.
-    private var arcImportWindow: NSWindow?
+    private var arcImportWindow: FittedWindow?
     private var arcImport: ArcImportModel?
     /// Side Tabs' own windows, any of which keeps Safari from being brought forward while it shows.
     private var ownWindows: [NSWindow?] { [welcomeWindow, settingsWindow, arcImportWindow] }
@@ -306,13 +307,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func showSettings() {
         if settingsWindow == nil {
-            settingsWindow = makeWindow(title: "Side Tabs Settings", content: SettingsView(updater: updater)
-                .environment(settings)
-                .environment(safariProfiles)
-                .environment(sync)
-                .environment(\.showArcImport, ShowArcImportAction { [weak self] in self?.showArcImport() }))
+            let tabs = SettingsTabs(sync: sync, status: SettingsStatus(), updater: updater) { tab in
+                tab
+                    .environment(settings)
+                    .environment(safariProfiles)
+                    .environment(\.showArcImport, ShowArcImportAction { [weak self] in self?.showArcImport() })
+            }
+            let window = FittedWindow(title: "Side Tabs Settings", content: tabs)
+            window.toolbarStyle = .preference
+            window.delegate = self
+            tabs.follow(window)
+            settingsTabs = tabs
+            settingsWindow = window
         }
+        settingsTabs?.willShow()
         present(settingsWindow)
+        settingsTabs?.didShow()
     }
 
     /// Import from Arc (#87), in front of Safari as Settings is. Arc's file is read once as it opens, off the main
@@ -388,13 +398,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         dock?.bringSafariForward()
     }
 
-    private func makeWindow<Content: View>(title: String, content: Content) -> NSWindow {
-        let window = NSWindow(contentViewController: NSHostingController(rootView: content))
-        window.title = title
-        window.styleMask = [.titled, .closable]
-        window.isReleasedWhenClosed = false
+    private func makeWindow<Content: View>(title: String, content: Content) -> FittedWindow {
+        let window = FittedWindow(title: title, content: FittedContent(rootView: content))
         window.delegate = self
-        window.center()
         return window
     }
 
@@ -418,7 +424,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// macOS may refuse to make Side Tabs the active app, e.g. right after it restarts itself
     /// while System Settings is in front. Then `makeKeyAndOrderFront` leaves the window
     /// behind the active app, so also order it front regardless; clicking it activates us.
-    private func present(_ window: NSWindow?) {
+    private func present(_ window: FittedWindow?) {
+        window?.fit()
         presentingOwnWindow = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
             self?.presentingOwnWindow = false

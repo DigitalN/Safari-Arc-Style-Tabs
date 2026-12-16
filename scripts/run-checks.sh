@@ -128,6 +128,23 @@ echo "== dock recommendation"
 swiftc -o "$WORK/dock-recommendation-checks" Tests/DockRecommendationChecks/main.swift SideTabs/DockMinimizeOption.swift
 "$WORK/dock-recommendation-checks"
 
+# How tall Side Tabs' own windows may be and where they go on their screen: never taller than its visible frame, never
+# past its bottom edge because they grew, and back on a screen when theirs is gone.
+echo "== fitting windows to the screen"
+swiftc -o "$WORK/window-fit-checks" Tests/WindowFitChecks/main.swift SideTabs/WindowFit.swift
+"$WORK/window-fit-checks"
+
+# The tabs across the top of Settings: their order, and when each shows a dot. Sync's states are the app's own
+# (Sync.Status), so this compiles Sync too, but makes none.
+echo "== Settings' tabs"
+swiftc -o "$WORK/settings-tab-checks" \
+    Tests/SettingsTabChecks/main.swift SideTabs/SettingsTab.swift SideTabs/SyncLists.swift SideTabs/SyncFolder.swift SideTabs/Sync.swift \
+    SideTabs/TabStore.swift SideTabs/Models.swift SideTabs/TabBarMatcher.swift \
+    SideTabs/BookmarkTabs.swift Shared/Bridge.swift SideTabs/TabCleanup.swift SideTabs/FavoritesReveal.swift \
+    SideTabs/BookmarkLists.swift SideTabs/PinnedTree.swift SideTabs/ProfileKey.swift SideTabs/SwitchPreviewRules.swift SideTabs/CopySilence.swift \
+    SideTabs/ExtensionCopyCheck.swift SideTabs/TabAudio.swift SideTabs/FoldersOnSafariLaunch.swift SideTabs/SavedFile.swift
+"$WORK/settings-tab-checks"
+
 # What Check for Updates… shows in each of the updater's states, in the menu bar menu and Settings → General
 # (#70), and which states can be clicked.
 echo "== update control"
