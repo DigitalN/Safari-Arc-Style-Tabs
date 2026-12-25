@@ -42,6 +42,46 @@ nonisolated enum DockedPanelRules {
     }
 }
 
+/// Where Safari's window goes to make room for the docked sidebar, and to have it back. AX coordinates, like `visible`,
+/// the screen's part without the menu bar and the Dock.
+nonisolated enum SafariRoom {
+    /// Nil if the window is already clear of the sidebar.
+    static func making(for frame: CGRect, visible: CGRect, sidebar: CGFloat, minimumWidth: CGFloat) -> CGRect? {
+        let left = visible.minX + sidebar
+        guard frame.minX < left - 0.5 else { return nil }
+        let width = max(min(frame.width, visible.maxX - left), minimumWidth)
+        return CGRect(x: left, y: frame.minY, width: width, height: frame.height)
+    }
+
+    /// Nil if the window isn't right against a sidebar `inset` wide at the screen's edge: the user put it where it is.
+    static func givingBack(from frame: CGRect, visible: CGRect, inset: CGFloat) -> CGRect? {
+        guard abs(frame.minX - (visible.minX + inset)) < 2 else { return nil }
+        return CGRect(x: visible.minX, y: frame.minY, width: frame.maxX - visible.minX, height: frame.height)
+    }
+}
+
+/// The frame Side Tabs last asked Safari's window to take, until Safari has taken it, 0.1 seconds or so later (#112).
+/// The window's last read still says where it was. Turned off before then, the sidebar would find a window that isn't
+/// beside it and leave it alone, and then Safari would move over for a sidebar that's gone.
+nonisolated struct FrameOnItsWay: Equatable {
+    private(set) var frame: CGRect?
+    private var writes = 0
+
+    /// Safari is being asked for `frame`. Returns the write, for `landed`.
+    mutating func asked(for frame: CGRect) -> Int {
+        self.frame = frame
+        writes += 1
+        return writes
+    }
+
+    /// The write is over, and the window has been read again. A later one is still on its way.
+    mutating func landed(_ write: Int) {
+        if write == writes {
+            frame = nil
+        }
+    }
+}
+
 /// What ordering the panel behind Safari's window takes on one layout.
 nonisolated enum PanelOrdering: Equatable {
     /// Order it behind Safari's window: it isn't on screen.

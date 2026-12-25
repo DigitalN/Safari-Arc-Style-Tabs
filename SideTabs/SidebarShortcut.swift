@@ -15,6 +15,8 @@ final class SidebarShortcut {
     private var hotKey: EventHotKeyRef?
     private var registered: KeyShortcut?
     private var activationObserver: NSObjectProtocol?
+    private var menus = MenuPresses()
+    private var menuObservers: [NSObjectProtocol] = []
     private let log = Logger(subsystem: SideTabsBridge.appBundleIdentifier, category: "shortcut")
 
     /// "STab", which tells the app's shortcut from any other.
@@ -35,8 +37,9 @@ final class SidebarShortcut {
                                     MemoryLayout<EventHotKeyID>.size, nil, &id) == noErr,
                   id.signature == SidebarShortcut.id.signature, id.id == SidebarShortcut.id.id else { return OSStatus(eventNotHandledErr) }
             let shortcut = Unmanaged<SidebarShortcut>.fromOpaque(context).takeUnretainedValue()
+            let time = GetEventTime(event)
             // Carbon calls this on the main thread.
-            MainActor.assumeIsolated { shortcut.pressed() }
+            MainActor.assumeIsolated { shortcut.pressed(at: time) }
             return noErr
         }, 1, &pressed, Unmanaged.passUnretained(self).toOpaque(), &handler)
         if status != noErr {
@@ -49,6 +52,15 @@ final class SidebarShortcut {
             let safariInFront = app?.bundleIdentifier == SafariTracker.safariBundleID
             MainActor.assumeIsolated { self?.register(safariInFront: safariInFront) }
         }
+        // Menus post these on the main thread. With no queue they're heard at once, before a press the menu held back.
+        menuObservers = [
+            NotificationCenter.default.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil, queue: nil) { [weak self] _ in
+                MainActor.assumeIsolated { self?.menus.opened() }
+            },
+            NotificationCenter.default.addObserver(forName: NSMenu.didEndTrackingNotification, object: nil, queue: nil) { [weak self] _ in
+                MainActor.assumeIsolated { self?.menus.closed(at: GetCurrentEventTime()) }
+            },
+        ]
         followSetting()
     }
 
@@ -95,9 +107,9 @@ final class SidebarShortcut {
         }
     }
 
-    private func pressed() {
+    private func pressed(at time: EventTime) {
         // Another app may have come to the front since the keys were pressed.
-        guard safariIsInFront else { return }
+        guard safariIsInFront, !menus.includes(time) else { return }
         onPress()
     }
 }

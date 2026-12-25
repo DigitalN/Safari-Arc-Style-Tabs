@@ -287,11 +287,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// The shortcut set in Settings: what the toolbar button does, except where that button couldn't be clicked
     /// (`SidebarShortcutRules.acts`). A rename in progress ends first, keeping what's typed, as a click there ends it.
     private func sidebarShortcutPressed() {
-        guard let dock, SidebarShortcutRules.acts(
-            sidebarOn: settings.sidebarVisible, hasPlace: dock.hasPlace, midGesture: dock.isMidGesture
-        ) else { return }
-        store.renameClick(at: nil)
-        toggleSidebar()
+        let wasOn = settings.sidebarVisible
+        dock?.findPlace { [weak self] hasPlace in
+            // Finding it can wait on Safari: by now the sidebar may have been turned on, or another app be in front.
+            guard let self, settings.sidebarVisible == wasOn, tracker.isSafariFrontmost,
+                  SidebarShortcutRules.acts(hasPlace: hasPlace, dragging: NSEvent.pressedMouseButtons != 0) else { return }
+            store.renameClick(at: nil)
+            toggleSidebar()
+        }
     }
 
     func showWelcome() {

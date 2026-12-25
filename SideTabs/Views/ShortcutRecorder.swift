@@ -30,7 +30,7 @@ struct ShortcutRecorderRow: View {
             Text(caption)
         }
         .onAppear { recorder.readSystemKeys() }
-        .onDisappear { recorder.stop() }
+        .onDisappear { recorder.end() }
     }
 
     private var caption: String {
@@ -54,6 +54,9 @@ final class ShortcutRecorder {
     private(set) var systemKeys: [KeyShortcut.SystemKeys] = []
     /// A click on the button stops the recording itself, so it isn't also a click elsewhere.
     @ObservationIgnored var pointerIsOverButton = false
+    @ObservationIgnored private var keys = RecorderKeys()
+    @ObservationIgnored private var record: ((KeyShortcut) -> Void)?
+    /// While recording, and after it until the last key typed is let go (`RecorderKeys`).
     @ObservationIgnored private var monitor: Any?
     @ObservationIgnored private var resignObserver: NSObjectProtocol?
 
@@ -64,16 +67,13 @@ final class ShortcutRecorder {
     func start(_ record: @escaping (KeyShortcut) -> Void) {
         guard !isRecording else { return }
         isRecording = true
+        self.record = record
         problem = nil
         readSystemKeys()
-        monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] event in
-            guard let self else { return event }
-            guard event.type == .keyDown else {
-                if !pointerIsOverButton { stop() }
-                return event
+        if monitor == nil {
+            monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] event in
+                self?.isKept(event) == true ? nil : event
             }
-            typed(event, record)
-            return nil
         }
         // Another window or app: what's typed there isn't for here.
         resignObserver = NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification, object: nil, queue: .main) { [weak self] _ in
@@ -84,15 +84,47 @@ final class ShortcutRecorder {
     func stop() {
         guard isRecording else { return }
         isRecording = false
+        record = nil
         problem = nil
-        monitor.map(NSEvent.removeMonitor)
-        monitor = nil
         resignObserver.map(NotificationCenter.default.removeObserver)
         resignObserver = nil
+        stopWatchingIfDone()
     }
 
-    private func typed(_ event: NSEvent, _ record: (KeyShortcut) -> Void) {
-        guard !event.isARepeat else { return }
+    /// The button is gone: stops, whatever is held down.
+    func end() {
+        stop()
+        keys = RecorderKeys()
+        stopWatchingIfDone()
+    }
+
+    private func stopWatchingIfDone() {
+        guard !isRecording, keys.held == nil else { return }
+        monitor.map(NSEvent.removeMonitor)
+        monitor = nil
+    }
+
+    /// Whether `event` is the recorder's, not the window's.
+    private func isKept(_ event: NSEvent) -> Bool {
+        defer { stopWatchingIfDone() }
+        switch event.type {
+        case .keyDown:
+            switch keys.down(Int(event.keyCode), isRepeat: event.isARepeat, isRecording: isRecording) {
+            case .typed: typed(event)
+            case .kept: break
+            case .passed: return false
+            }
+            return true
+        case .keyUp:
+            keys.up(Int(event.keyCode))
+            return false
+        default:
+            if !pointerIsOverButton { stop() }
+            return false
+        }
+    }
+
+    private func typed(_ event: NSEvent) {
         let shortcut = KeyShortcut(keyCode: Int(event.keyCode), modifiers: event.modifierFlags)
         if shortcut.isEscape {
             stop()
@@ -103,7 +135,8 @@ final class ShortcutRecorder {
             NSSound.beep()
             return
         }
+        let record = record
         stop()
-        record(shortcut)
+        record?(shortcut)
     }
 }

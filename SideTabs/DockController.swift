@@ -509,13 +509,10 @@ final class DockController {
     /// new window at the left edge with the size of an earlier one, so narrowing it would make
     /// each new window narrower than the one before.
     private func makeRoom(for window: AXUIElement) {
-        guard mode == .docked, let frame = tracker.frame(of: window), !tracker.isFullScreen(window) else { return }
+        guard mode == .docked, let frame = tracker.frameOnceMoved(of: window), !tracker.isFullScreen(window) else { return }
         let visible = screen(containing: frame).visibleFrame.flippedScreenCoordinates
-        let left = visible.minX + settings.width
-        guard frame.minX < left - 0.5 else { return }
+        guard let target = SafariRoom.making(for: frame, visible: visible, sidebar: settings.width, minimumWidth: minimumSafariWidth) else { return }
 
-        let width = max(min(frame.width, visible.maxX - left), minimumSafariWidth)
-        let target = CGRect(x: left, y: frame.minY, width: width, height: frame.height)
         // The write waits on Safari, so it's made off the main thread; the sidebar follows once
         // the window reports where it ended up.
         tracker.setFrame(target, of: window) { [weak self] result in
@@ -548,11 +545,11 @@ final class DockController {
     func restoreSafariFrame(waiting: Bool = false, then completion: (() -> Void)? = nil) {
         guard let inset = appliedInset,
               let window = tracker.window,
-              let frame = tracker.frame(of: window),
+              // Not where it was last read: Safari may still be making room.
+              let frame = tracker.frameOnceMoved(of: window),
               !tracker.isFullScreen(window) else { return }
         let visible = screen(containing: frame).visibleFrame.flippedScreenCoordinates
-        guard abs(frame.minX - (visible.minX + inset)) < 2 else { return }
-        let target = CGRect(x: visible.minX, y: frame.minY, width: frame.maxX - visible.minX, height: frame.height)
+        guard let target = SafariRoom.givingBack(from: frame, visible: visible, inset: inset) else { return }
         if waiting {
             tracker.setFrameAndWait(target, of: window)
         } else {
@@ -658,19 +655,38 @@ final class DockController {
         }
     }
 
-    /// Whether the sidebar is beside Safari's window, or waiting at its edge or the screen's.
-    var hasPlace: Bool { mode != .hidden }
+    /// Whether the sidebar is beside Safari's window, or waiting at its edge or the screen's; when it's off, whether it
+    /// would be if it were turned on. While it's off nothing looks again at Safari's windows (HealthCheck.swift), so
+    /// unless the last read has a window for it, they're read first and `completion` runs when the answer is in.
+    func findPlace(then completion: @escaping (Bool) -> Void) {
+        if settings.sidebarVisible {
+            completion(mode != .hidden)
+        } else if hasPlaceOnceOn {
+            completion(true)
+        } else {
+            tracker.attachIfNeeded(readingWindow: false)
+            tracker.refreshWindow { [weak self] _ in completion(self?.hasPlaceOnceOn ?? false) }
+        }
+    }
 
-    /// A drag or a menu is in progress, in the sidebar or in Safari.
-    var isMidGesture: Bool {
-        RunLoop.current.currentMode == .eventTracking || NSEvent.pressedMouseButtons != 0
+    /// None of what `update` hides the sidebar for, other than its being off.
+    private var hasPlaceOnceOn: Bool {
+        guard tracker.isTrusted, let app = tracker.app, !app.isTerminated, !app.isHidden,
+              let window = tracker.window, tracker.frame(of: window) != nil else { return false }
+        return tracker.isOnActiveSpace(window)
+    }
+
+    /// Whether the docked window is on a Space being shown. The overlay never comes out over another Space or a
+    /// full-screen video, even in the moment before the dock hears about the switch.
+    private var windowIsOnShownSpace: Bool {
+        tracker.window.map { tracker.isOnActiveSpace($0) } ?? false
     }
 
     /// The toolbar button / shortcut while there's an overlay: slide the sidebar out or put it away.
     func toggleOverlay() {
         guard case .overlay = mode else { return }
         let pointerOnStrip = overlayLayout?.strip.contains(NSEvent.mouseLocation) ?? false
-        perform(overlayReveal.toggle(pointerOnStrip: pointerOnStrip), because: "toolbar button or shortcut")
+        perform(overlayReveal.toggle(pointerOnStrip: pointerOnStrip, mayReveal: { windowIsOnShownSpace }), because: "toolbar button or shortcut")
         // From the menu bar item with another app in front (full screen), nothing watches the pointer to
         // put it away again: look now, as the old timer did on its next tick.
         if !tracker.isSafariFrontmost {
@@ -691,9 +707,7 @@ final class DockController {
             panel: panel.frame,
             safariInFront: safariInFront,
             holding: holding,
-            // Never over another Space or a full-screen video, even in the moment before the
-            // dock hears about the switch.
-            mayReveal: { tracker.window.map { tracker.isOnActiveSpace($0) } ?? false }
+            mayReveal: { windowIsOnShownSpace }
         )
         let reason = action == .reveal ? "pointer at the edge" : safariInFront ? "pointer left" : "Safari isn't in front"
         perform(action, because: "\(reason) (\(moment))")

@@ -5,8 +5,9 @@ import Foundation
 // (DockedPanelRules.swift, #85): when the panel's shadow is worked out again, when ordering it behind
 // Safari's window again can be skipped, and that a drag of Safari's window checks the order only once it
 // settles. And that the sidebar is back behind Safari's window within a frame of Safari bringing its windows
-// forward after a switch to it, not at the periodic look 1.2 s later. What the window server does with them
-// needs the running app.
+// forward after a switch to it, not at the periodic look 1.2 s later. And that Safari makes room for the sidebar and
+// has it back, however quickly the sidebar is turned on and off (#112). What the window server does with them needs
+// the running app.
 
 var failures = 0
 func check(_ condition: Bool, _ message: String, line: Int = #line) {
@@ -231,6 +232,81 @@ do {
     notDocked.start(now: 10)
     check(!notDocked.tick(now: 10.2, safariInFront: true, docked: false) && !notDocked.isRunning,
           "the sidebar isn't docked (hidden, turned off, or the overlay): nothing to keep behind Safari's window")
+}
+
+// MARK: - Making room for the sidebar and giving it back (#112)
+
+/// Safari's window as the dock sees it: `frame` is the last read, and a frame asked for lands later.
+struct StandInSafari {
+    var frame: CGRect
+    var onItsWay = FrameOnItsWay()
+    var asked: [(write: Int, frame: CGRect)] = []
+
+    /// `SafariTracker.frameOnceMoved`.
+    var frameOnceMoved: CGRect { onItsWay.frame ?? frame }
+
+    mutating func ask(for target: CGRect?) {
+        guard let target else { return }
+        asked.append((onItsWay.asked(for: target), target))
+    }
+
+    /// Safari takes the oldest frame asked for, and is read again.
+    mutating func land() {
+        let next = asked.removeFirst()
+        frame = next.frame
+        onItsWay.landed(next.write)
+    }
+
+    mutating func turnOn() { ask(for: SafariRoom.making(for: frameOnceMoved, visible: visible, sidebar: 240, minimumWidth: 480)) }
+    mutating func turnOff() { ask(for: SafariRoom.givingBack(from: frameOnceMoved, visible: visible, inset: 240)) }
+}
+
+let visible = CGRect(x: 0, y: 30, width: 1440, height: 870)
+
+do {
+    let whole = visible
+    let beside = CGRect(x: 240, y: 30, width: 1200, height: 870)
+    var safari = StandInSafari(frame: whole)
+    safari.turnOn()
+    safari.land()
+    check(safari.frame == beside && safari.onItsWay.frame == nil, "on: Safari makes room")
+    safari.turnOff()
+    safari.land()
+    check(safari.frame == whole, "off: it has its space back")
+
+    // The shortcut pressed twice, the second time before Safari has moved.
+    safari.turnOn()
+    safari.turnOff()
+    check(safari.asked.count == 2, "off before Safari has made room: it's asked to go back all the same")
+    safari.land()
+    check(safari.onItsWay.frame == whole, "the first frame landing doesn't end the second")
+    safari.land()
+    check(safari.frame == whole && safari.onItsWay.frame == nil, "so no gap is left beside it")
+
+    // And three times.
+    safari.turnOn()
+    safari.turnOff()
+    safari.turnOn()
+    while !safari.asked.isEmpty { safari.land() }
+    check(safari.frame == beside, "on, off and on again leaves room for the sidebar")
+
+    // Another layout while Safari is moving over doesn't ask again.
+    safari = StandInSafari(frame: whole)
+    safari.turnOn()
+    safari.turnOn()
+    check(safari.asked.count == 1, "room already being made isn't made twice")
+}
+
+do {
+    let apart = CGRect(x: 400, y: 100, width: 900, height: 700)
+    check(SafariRoom.making(for: apart, visible: visible, sidebar: 240, minimumWidth: 480) == nil, "a window clear of the sidebar stays where it is")
+    check(SafariRoom.givingBack(from: apart, visible: visible, inset: 240) == nil, "and isn't widened when the sidebar goes")
+    let small = CGRect(x: 10, y: 100, width: 900, height: 700)
+    check(SafariRoom.making(for: small, visible: visible, sidebar: 240, minimumWidth: 480) == CGRect(x: 240, y: 100, width: 900, height: 700),
+          "with space on the right the window moves over, and isn't narrowed")
+    let narrow = CGRect(x: 0, y: 0, width: 600, height: 700)
+    check(SafariRoom.making(for: narrow, visible: CGRect(x: 0, y: 0, width: 600, height: 700), sidebar: 240, minimumWidth: 480)?.width == 480,
+          "never narrower than Safari can be used at")
 }
 
 if failures == 0 {

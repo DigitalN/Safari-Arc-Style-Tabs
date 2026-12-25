@@ -223,12 +223,13 @@ nonisolated struct OverlayReveal: Equatable {
     }
 
     /// The toolbar button or its shortcut: bring the sidebar out, or put it away. `pointerOnStrip`: the pointer is on
-    /// the strip as it's put away (`waitsForPointerToLeave`).
-    mutating func toggle(pointerOnStrip: Bool = false) -> Action {
+    /// the strip as it's put away (`waitsForPointerToLeave`). `mayReveal`: as in `poll`, asked before it comes out.
+    mutating func toggle(pointerOnStrip: Bool = false, mayReveal: () -> Bool = { true }) -> Action {
         if isRevealed {
             waitsForPointerToLeave = pointerOnStrip
             return conceal()
         }
+        guard mayReveal() else { return .none }
         isPinned = true
         return reveal()
     }
@@ -247,17 +248,36 @@ nonisolated struct OverlayReveal: Equatable {
     }
 }
 
-/// What a press of the keyboard shortcut set in Settings (SidebarShortcut) does.
+/// When a press of the keyboard shortcut set in Settings (SidebarShortcut) does what the toolbar button does.
 nonisolated enum SidebarShortcutRules {
-    /// Whether a press shows or hides the sidebar, as the toolbar button does.
-    ///
-    /// - `sidebarOn`: *Show sidebar* is on.
-    /// - `hasPlace`: the sidebar is beside Safari's window, or waiting at its edge. On but without a place (a full-screen
-    ///   video, no Safari window), a press would turn it off with nothing to see, and it would be missing later. The
-    ///   toolbar button can't be clicked then.
-    /// - `midGesture`: a drag or a menu is in progress, which the sidebar stays out for.
-    static func acts(sidebarOn: Bool, hasPlace: Bool, midGesture: Bool) -> Bool {
-        !midGesture && (hasPlace || !sidebarOn)
+    /// - `hasPlace`: the sidebar is beside Safari's window or waiting at its edge, or would be if it were on. Without
+    ///   one (a full-screen video, no Safari window), a press would turn it on or off with nothing to see, and it would
+    ///   be there or missing later. The toolbar button can't be clicked then.
+    /// - `dragging`: a mouse button is down, in the sidebar or in Safari.
+    static func acts(hasPlace: Bool, dragging: Bool) -> Bool {
+        hasPlace && !dragging
+    }
+}
+
+/// Side Tabs' own menus (a row's, the profiles', the menu bar's), so a press of the shortcut while one is open does
+/// nothing. macOS can hold such a press back until the menu has closed, so it's told by when the keys went down.
+/// Safari's menus aren't known here, and a press while one is open acts.
+nonisolated struct MenuPresses: Equatable {
+    private var isOpen = false
+    private var closedAt: TimeInterval?
+
+    mutating func opened() {
+        isOpen = true
+    }
+
+    mutating func closed(at time: TimeInterval) {
+        isOpen = false
+        closedAt = time
+    }
+
+    /// Whether keys that went down at `time` did while a menu was open.
+    func includes(_ time: TimeInterval) -> Bool {
+        isOpen || closedAt.map { time <= $0 } ?? false
     }
 }
 

@@ -48,9 +48,10 @@ nonisolated struct KeyShortcut: Equatable {
     /// acts on, like ⌘Space, before any app sees them typed, and it also lists ones with no use that's known, like ⌃⌘S on
     /// macOS 27, which many apps show their sidebar with. Settings says so and leaves it to the user.
     func isListed(in systemKeys: [SystemKeys]) -> Bool {
-        // macOS lists arrows and F-keys with fn, which they always come with. With any other key, fn is one more
-        // modifier: fn-F isn't F.
-        let ignored = Self.functionKeys.keys.contains(keyCode) || Self.arrowsAndPaging.contains(keyCode) ? Self.carbonFn : 0
+        // macOS lists arrows, F-keys and the top row's special keys with fn, which they always come with. With any other
+        // key, fn is one more modifier: fn-F isn't F.
+        let comesWithFn = Self.functionKeys.keys.contains(keyCode) || Self.arrowsAndPaging.contains(keyCode) || Self.topRowKeys.keys.contains(keyCode)
+        let ignored = comesWithFn ? Self.carbonFn : 0
         return systemKeys.contains { $0.keyCode == keyCode && $0.carbonModifiers & ~ignored == carbonModifiers }
     }
 
@@ -94,7 +95,7 @@ nonisolated struct KeyShortcut: Equatable {
         if modifiers.contains(.option) { label += "⌥" }
         if modifiers.contains(.shift) { label += "⇧" }
         if modifiers.contains(.command) { label += "⌘" }
-        if let name = Self.functionKeys[keyCode] ?? Self.namedKeys[keyCode] {
+        if let name = Self.functionKeys[keyCode] ?? Self.namedKeys[keyCode] ?? Self.topRowKeys[keyCode] {
             return label + name
         }
         let typed = keyName.trimmingCharacters(in: .whitespacesAndNewlines.union(.controlCharacters))
@@ -121,10 +122,11 @@ nonisolated struct KeyShortcut: Equatable {
         ["key": keyCode, "modifiers": Int(modifiers.rawValue)]
     }
 
-    /// Nil for anything that isn't a shortcut `saved` could have written.
+    /// Nil for anything that isn't a shortcut `saved` could have written. Any key a keyboard event can carry is one: the top
+    /// row's special keys have numbers above the other keys' 127.
     init?(saved: Any?) {
         guard let saved = saved as? [String: Int], let key = saved["key"], let modifiers = saved["modifiers"],
-              (0...0x7F).contains(key), modifiers >= 0 else { return nil }
+              UInt16(exactly: key) != nil, modifiers >= 0 else { return nil }
         self.init(keyCode: key, modifiers: NSEvent.ModifierFlags(rawValue: UInt(modifiers)))
         guard problem == nil else { return nil }
     }
@@ -150,4 +152,42 @@ nonisolated struct KeyShortcut: Equatable {
         kVK_Delete: "⌫", kVK_ForwardDelete: "⌦", kVK_Return: "↩", kVK_ANSI_KeypadEnter: "⌅",
         kVK_Tab: "⇥", kVK_Escape: "⎋", kVK_Space: "Space",
     ]
+
+    /// What the top row's keys are when they aren't F-keys, on Apple's keyboards. Carbon has no names for them; macOS's own
+    /// shortcuts use these numbers. The sound and media keys never arrive as keys typed.
+    private static let topRowKeys: [Int: String] = [
+        131: "Launchpad", 144: "Brightness Up", 145: "Brightness Down", 160: "Mission Control",
+        176: "Dictation", 177: "Spotlight", 178: "Do Not Disturb",
+    ]
+}
+
+/// Which keys the recorder in Settings (ShortcutRecorder) keeps from the window. A key it took while recording stays its
+/// own until it's let go: held down, it goes on repeating after the recording has ended, and the window would beep at
+/// it, or close at a held ⌘W.
+nonisolated struct RecorderKeys: Equatable {
+    enum Press: Equatable {
+        /// Typed as the shortcut.
+        case typed
+        /// Not the shortcut, and not for the window either.
+        case kept
+        /// The window's.
+        case passed
+    }
+
+    /// The last key typed while recording, until it's let go.
+    private(set) var held: Int?
+
+    mutating func down(_ keyCode: Int, isRepeat: Bool, isRecording: Bool) -> Press {
+        if isRepeat {
+            return isRecording || keyCode == held ? .kept : .passed
+        }
+        held = isRecording ? keyCode : nil
+        return isRecording ? .typed : .passed
+    }
+
+    mutating func up(_ keyCode: Int) {
+        if keyCode == held {
+            held = nil
+        }
+    }
 }

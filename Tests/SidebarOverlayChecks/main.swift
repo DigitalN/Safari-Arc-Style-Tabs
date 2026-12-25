@@ -655,13 +655,34 @@ do {
 }
 
 do {
-    // When a press of the shortcut acts (#112).
-    check(SidebarShortcutRules.acts(sidebarOn: true, hasPlace: true, midGesture: false), "docked or an overlay: hides or slides")
-    check(SidebarShortcutRules.acts(sidebarOn: false, hasPlace: false, midGesture: false), "turned off: turns it on")
-    check(!SidebarShortcutRules.acts(sidebarOn: true, hasPlace: false, midGesture: false),
-          "on but nowhere to show, as during a full-screen video: it isn't turned off unseen")
-    check(!SidebarShortcutRules.acts(sidebarOn: true, hasPlace: true, midGesture: true), "not in the middle of a drag or a menu")
-    check(!SidebarShortcutRules.acts(sidebarOn: false, hasPlace: false, midGesture: true), "nor to turn it on")
+    // Never over another Space or a full-screen video, even while macOS is still switching to it (#112).
+    var reveal = OverlayReveal()
+    check(reveal.toggle(mayReveal: { false }) == .none && !reveal.isRevealed && !reveal.isPinned,
+          "the shortcut doesn't bring it out while Safari's window is on another Space")
+    check(reveal.toggle(mayReveal: { true }) == .reveal && reveal.isPinned, "back on Safari's Space it does")
+    check(reveal.toggle(mayReveal: { false }) == .conceal && !reveal.isRevealed, "out as the switch starts, it can always be put away")
+}
+
+do {
+    // When a press of the shortcut acts (#112), with the sidebar on or off.
+    check(SidebarShortcutRules.acts(hasPlace: true, dragging: false), "beside Safari or at an edge, or would be once on: it acts")
+    check(!SidebarShortcutRules.acts(hasPlace: false, dragging: false),
+          "nowhere to show, as during a full-screen video: it's turned neither on nor off unseen")
+    check(!SidebarShortcutRules.acts(hasPlace: true, dragging: true), "not in the middle of a drag")
+}
+
+do {
+    // Presses while one of Side Tabs' menus is open, whenever macOS delivers them.
+    var menus = MenuPresses()
+    check(!menus.includes(5), "no menu yet")
+    menus.opened()
+    check(menus.includes(10), "delivered while the menu is open")
+    menus.closed(at: 12)
+    check(menus.includes(11), "held back until it closed: the keys went down before that")
+    check(!menus.includes(12.5), "a press after it closed acts")
+    menus.opened()
+    menus.closed(at: 20)
+    check(menus.includes(19) && !menus.includes(21), "the same for the next menu")
 }
 
 // MARK: - Watching the pointer (#79)
