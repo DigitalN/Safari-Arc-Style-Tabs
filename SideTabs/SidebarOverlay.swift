@@ -154,6 +154,9 @@ nonisolated struct OverlayReveal: Equatable {
     private(set) var isPinned = false
     /// The pointer has been over the sidebar since it came out.
     private(set) var pointerVisited = false
+    /// Put away with the shortcut while the pointer was on the strip, as it is right after bringing the sidebar out: the
+    /// strip does nothing until the pointer has been off it, or its next small movement would bring the sidebar back (#112).
+    private(set) var waitsForPointerToLeave = false
 
     /// One look at the pointer.
     ///
@@ -171,10 +174,15 @@ nonisolated struct OverlayReveal: Equatable {
         mayReveal: () -> Bool = { true }
     ) -> Action {
         guard safariInFront else {
+            waitsForPointerToLeave = false
             return isRevealed ? conceal() : .none
         }
         guard isRevealed else {
-            return strip.contains(pointer) && mayReveal() ? reveal() : .none
+            guard strip.contains(pointer) else {
+                waitsForPointerToLeave = false
+                return .none
+            }
+            return !waitsForPointerToLeave && mayReveal() ? reveal() : .none
         }
         let inside = panel.insetBy(dx: -Self.margin, dy: -Self.margin).contains(pointer)
         if inside {
@@ -200,9 +208,10 @@ nonisolated struct OverlayReveal: Equatable {
 
     /// Whether a movement to `pointer` needs a look. While the sidebar is away only the strip can bring
     /// it out, so a movement anywhere else is passed over with this one rectangle check, before
-    /// anything else is read. Whenever this is false, `poll` with Safari in front would do nothing.
+    /// anything else is read. Except the first one off the strip after `waitsForPointerToLeave`. Whenever this
+    /// is false, `poll` with Safari in front would do nothing.
     func needsLook(at pointer: CGPoint, strip: RevealStrip) -> Bool {
-        isRevealed || strip.contains(pointer)
+        isRevealed || waitsForPointerToLeave || strip.contains(pointer)
     }
 
     /// After a press of the toolbar button, its shortcut or the menu bar item that turned the sidebar on (#91): whether
@@ -213,11 +222,14 @@ nonisolated struct OverlayReveal: Equatable {
         pressedWithSafariInFront && safariInFront
     }
 
-    /// The toolbar button or its shortcut: bring the sidebar out, or put it away.
-    mutating func toggle() -> Action {
+    /// The toolbar button or its shortcut: bring the sidebar out, or put it away. `pointerOnStrip`: the pointer is on
+    /// the strip as it's put away (`waitsForPointerToLeave`). `mayReveal`: as in `poll`, asked before it comes out.
+    mutating func toggle(pointerOnStrip: Bool = false, mayReveal: () -> Bool = { true }) -> Action {
         if isRevealed {
+            waitsForPointerToLeave = pointerOnStrip
             return conceal()
         }
+        guard mayReveal() else { return .none }
         isPinned = true
         return reveal()
     }
@@ -225,6 +237,7 @@ nonisolated struct OverlayReveal: Equatable {
     private mutating func reveal() -> Action {
         isRevealed = true
         pointerVisited = false
+        waitsForPointerToLeave = false
         return .reveal
     }
 
@@ -232,6 +245,39 @@ nonisolated struct OverlayReveal: Equatable {
         isRevealed = false
         isPinned = false
         return .conceal
+    }
+}
+
+/// When a press of the keyboard shortcut set in Settings (SidebarShortcut) does what the toolbar button does.
+nonisolated enum SidebarShortcutRules {
+    /// - `hasPlace`: the sidebar is beside Safari's window or waiting at its edge, or would be if it were on. Without
+    ///   one (a full-screen video, no Safari window), a press would turn it on or off with nothing to see, and it would
+    ///   be there or missing later. The toolbar button can't be clicked then.
+    /// - `dragging`: a mouse button is down, in the sidebar or in Safari.
+    static func acts(hasPlace: Bool, dragging: Bool) -> Bool {
+        hasPlace && !dragging
+    }
+}
+
+/// Side Tabs' own menus (a row's, the profiles', the menu bar's), so a press of the shortcut while one is open does
+/// nothing. macOS can hold such a press back until the menu has closed, so it's told by when the keys went down.
+/// Safari's menus aren't known here, and a press while one is open acts.
+nonisolated struct MenuPresses: Equatable {
+    private var isOpen = false
+    private var closedAt: TimeInterval?
+
+    mutating func opened() {
+        isOpen = true
+    }
+
+    mutating func closed(at time: TimeInterval) {
+        isOpen = false
+        closedAt = time
+    }
+
+    /// Whether keys that went down at `time` did while a menu was open.
+    func includes(_ time: TimeInterval) -> Bool {
+        isOpen || closedAt.map { time <= $0 } ?? false
     }
 }
 

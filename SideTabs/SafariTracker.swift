@@ -59,6 +59,9 @@ final class SafariTracker {
             }
         }
     }
+    /// The window `setFrame` last moved, and where to (`frameOnceMoved`).
+    private var movingWindow: AXUIElement?
+    private var frameOnItsWay = FrameOnItsWay()
     /// What was last read from `window`: its frame, title and so on. Always set right after `window`.
     private(set) var reading = WindowReading() {
         didSet {
@@ -449,6 +452,14 @@ final class SafariTracker {
         cachedReading(of: window)?.frame
     }
 
+    /// Where the docked window is, or where `setFrame` is moving it: what Side Tabs moves it from next.
+    func frameOnceMoved(of window: AXUIElement) -> CGRect? {
+        if let movingWindow, CFEqual(movingWindow, window), let frame = frameOnItsWay.frame {
+            return frame
+        }
+        return frame(of: window)
+    }
+
     func title(of window: AXUIElement) -> String? {
         cachedReading(of: window)?.title
     }
@@ -478,6 +489,9 @@ final class SafariTracker {
         let previous = reading
         let reader = windowReader
         let toolbarInWindows = readsToolbarInWindows
+        movingWindow = window
+        let write = frameOnItsWay.asked(for: frame)
+        // The queue is serial, so this frame comes after any asked for before it.
         reader.queue.async(qos: .userInitiated, flags: .enforceQoS) { [weak self] in
             let reading = reader.setFrame(frame, of: window, previous: previous, toolbarInWindows: toolbarInWindows)
             DispatchQueue.main.async {
@@ -485,6 +499,7 @@ final class SafariTracker {
                     if let self, let current = self.window, CFEqual(current, window) {
                         self.reading = reading
                     }
+                    self?.frameOnItsWay.landed(write)
                     completion?(reading.frame)
                 }
             }

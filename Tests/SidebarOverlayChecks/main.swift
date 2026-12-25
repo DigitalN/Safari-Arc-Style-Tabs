@@ -630,6 +630,61 @@ do {
     check(poll(&reveal, overPage) == .none && reveal.isRevealed, "brought out with the shortcut, it waits for a new visit")
 }
 
+do {
+    // Put away with the shortcut while the pointer is still on the strip that brought it out (#112): the toolbar button
+    // can't be clicked from there. Moving along the edge doesn't bring it back; leaving the edge and returning does.
+    var reveal = OverlayReveal()
+    let alongStrip = CGPoint(x: onStrip.x, y: onStrip.y + 40)
+    _ = poll(&reveal, onStrip)
+    check(reveal.toggle(pointerOnStrip: true) == .conceal, "the shortcut puts it away with the pointer on the strip")
+    check(poll(&reveal, onStrip) == .none && !reveal.isRevealed, "and it stays away while the pointer stays there")
+    check(poll(&reveal, alongStrip) == .none && !reveal.isRevealed, "and while it moves along the edge")
+    check(reveal.needsLook(at: overPage, strip: layout.strip), "the movement off the strip is looked at")
+    check(poll(&reveal, overPage) == .none && !reveal.waitsForPointerToLeave, "which ends the wait")
+    check(!reveal.needsLook(at: overPage, strip: layout.strip), "and movements over the page are passed over again")
+    check(poll(&reveal, onStrip) == .reveal, "back on the strip, it comes out")
+
+    _ = reveal.toggle(pointerOnStrip: true)
+    check(reveal.toggle(pointerOnStrip: true) == .reveal && !reveal.waitsForPointerToLeave, "the shortcut brings it out again without leaving the strip")
+    _ = reveal.toggle(pointerOnStrip: true)
+    check(poll(&reveal, onStrip, front: false) == .none && !reveal.waitsForPointerToLeave, "another app coming to the front ends the wait")
+    check(poll(&reveal, onStrip) == .reveal, "so back in Safari the strip works at once, as ever")
+
+    _ = reveal.toggle(pointerOnStrip: false)
+    check(poll(&reveal, onStrip) == .reveal, "put away with the pointer elsewhere, the strip works at once")
+}
+
+do {
+    // Never over another Space or a full-screen video, even while macOS is still switching to it (#112).
+    var reveal = OverlayReveal()
+    check(reveal.toggle(mayReveal: { false }) == .none && !reveal.isRevealed && !reveal.isPinned,
+          "the shortcut doesn't bring it out while Safari's window is on another Space")
+    check(reveal.toggle(mayReveal: { true }) == .reveal && reveal.isPinned, "back on Safari's Space it does")
+    check(reveal.toggle(mayReveal: { false }) == .conceal && !reveal.isRevealed, "out as the switch starts, it can always be put away")
+}
+
+do {
+    // When a press of the shortcut acts (#112), with the sidebar on or off.
+    check(SidebarShortcutRules.acts(hasPlace: true, dragging: false), "beside Safari or at an edge, or would be once on: it acts")
+    check(!SidebarShortcutRules.acts(hasPlace: false, dragging: false),
+          "nowhere to show, as during a full-screen video: it's turned neither on nor off unseen")
+    check(!SidebarShortcutRules.acts(hasPlace: true, dragging: true), "not in the middle of a drag")
+}
+
+do {
+    // Presses while one of Side Tabs' menus is open, whenever macOS delivers them.
+    var menus = MenuPresses()
+    check(!menus.includes(5), "no menu yet")
+    menus.opened()
+    check(menus.includes(10), "delivered while the menu is open")
+    menus.closed(at: 12)
+    check(menus.includes(11), "held back until it closed: the keys went down before that")
+    check(!menus.includes(12.5), "a press after it closed acts")
+    menus.opened()
+    menus.closed(at: 20)
+    check(menus.includes(19) && !menus.includes(21), "the same for the next menu")
+}
+
 // MARK: - Watching the pointer (#79)
 
 do {

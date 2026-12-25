@@ -88,6 +88,7 @@ private struct SidebarSettings: View {
                     Text("Hide sidebar automatically")
                     Text("Safari keeps its whole window. The sidebar slides out when you point at the window's left edge or click the Side Tabs button.")
                 }
+                ShortcutRecorderRow(shortcut: $settings.sidebarShortcut)
                 LabeledContent("Width") {
                     HStack {
                         Slider(value: $settings.width, in: AppSettings.widthRange, step: 10)

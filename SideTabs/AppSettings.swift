@@ -21,6 +21,17 @@ final class AppSettings {
         didSet { defaults.set(hidesAutomatically, forKey: "hidesSidebarAutomatically") }
     }
 
+    /// The keys that show or hide the sidebar while Safari is in front (#112, SidebarShortcut). None until the user sets them.
+    var sidebarShortcut: KeyShortcut? {
+        didSet {
+            if let sidebarShortcut {
+                defaults.set(sidebarShortcut.saved, forKey: "sidebarShortcut")
+            } else {
+                defaults.removeObject(forKey: "sidebarShortcut")
+            }
+        }
+    }
+
     var width: Double {
         didSet { defaults.set(width, forKey: "sidebarWidth") }
     }
@@ -111,6 +122,7 @@ final class AppSettings {
         ])
         sidebarVisible = defaults.bool(forKey: "sidebarVisible")
         hidesAutomatically = defaults.bool(forKey: "hidesSidebarAutomatically")
+        sidebarShortcut = KeyShortcut(saved: defaults.object(forKey: "sidebarShortcut"))
         width = defaults.double(forKey: "sidebarWidth").clamped(to: Self.widthRange)
         closeButtonMode = CloseButtonMode(rawValue: defaults.string(forKey: "closeButtonMode") ?? "") ?? .hover
         showBookmarks = defaults.bool(forKey: "showBookmarks")

@@ -45,13 +45,16 @@ docks to, and never Settings, against the same trees; what a press on a row turn
 middle click; which queued
 Accessibility requests are still wanted; which notifications the docked window is watched for; when the docked
 sidebar's shadow is worked out again and when it's ordered behind Safari's window again, including within a frame
-of Safari bringing its windows forward after a switch to it (⌘Tab, a hidden Safari, a busy one); when the sidebar looks
+of Safari bringing its windows forward after a switch to it (⌘Tab, a hidden Safari, a busy one); where Safari's window
+goes to make room for the sidebar and to have it back, however quickly the sidebar is turned on and off; when the sidebar looks
 again at Safari's window for changes macOS doesn't announce (only while it's on and Safari is in front), how often,
 and what each look reads;
 where the sidebar slides out over the page in full screen or when it hides automatically, below which
 of Safari's bars (against trees in `Tests/SidebarOverlayChecks/trees`), and what
 brings it out and puts it away, which pointer movements it needs to look at, and when it reads Safari's bars
-again (only while it's out, right after it comes out, and as the pointer nears the edge); which tabs cleanup closes, the clocks it keeps, its list of closed tabs
+again (only while it's out, right after it comes out, and as the pointer nears the edge); which keys can be the shortcut
+that shows or hides the sidebar, how they're shown and saved, which presses Settings keeps from its window while
+they're recorded, and when a press of it acts; which tabs cleanup closes, the clocks it keeps, its list of closed tabs
 and where they reopen; with *Minimize other profiles' windows* on, which windows a change of profile
 minimizes and brings back, which window a switch brings forward, the list of windows Side Tabs minimized
 and how it's matched after a restart, windows still on their way into or out of the Dock, when a sweep gives way to
@@ -226,7 +229,9 @@ separate window that the app keeps attached to Safari's window:
   - `SafariTracker` follows Safari's front window through the Accessibility API and
     brings Safari forward.
   - `DockController` positions the panel directly behind Safari's window, narrows Safari
-    to fit, and handles full screen. macOS announces Safari coming to the front before Safari
+    to fit, and handles full screen. Safari takes a moment to move, so turning the sidebar on or off goes by where
+    Safari's window is on its way to (`SafariTracker.frameOnceMoved`, #112), not where it was last read; otherwise turning it on
+    and off at once would leave a gap beside Safari. The Width slider still goes by the last read (#115). macOS announces Safari coming to the front before Safari
     brings its windows forward, so for a second after that the panel's order is checked every
     frame, from the window server's numbers alone (`PanelOrderingFollowUp`, #102); otherwise the app
     switched from would cover the sidebar until the next periodic look. In full screen, and in any window when *Hide sidebar
@@ -234,6 +239,15 @@ separate window that the app keeps attached to Safari's window:
     `SidebarOverlay` holds where it goes and when it comes out and goes away. It starts below
     the lowest of Safari's bars (toolbar, Favourites bar, tab bar, find bar), which `SafariBars`
     finds among the window's children.
+  - `SidebarShortcut` is the keyboard shortcut set in Settings → Sidebar (#112), none until the user records one
+    (`ShortcutRecorder`). It does what the toolbar button does (`AppDelegate.toggleSidebar`), except during a drag, while
+    one of Side Tabs' own menus is open (`MenuPresses`; Safari's menus aren't known to it), and while the sidebar has
+    nowhere to show, as during a full-screen video, when it would be turned on or off unseen (`SidebarShortcutRules`,
+    `DockController.findPlace`). It's a Carbon hot key (`RegisterEventHotKey`, which needs no permission), registered
+    only while Safari is in front, so other apps keep the keys; Safari never sees them. `KeyShortcut` holds the rules for
+    the keys. macOS's own list of shortcuts (`CopySymbolicHotKeys`) has some with no use that's known, like ⌃⌘S on macOS 27,
+    so keys on it get a note in Settings rather than a refusal. Put away with the pointer still on the left edge, the
+    sidebar waits for the pointer to leave the edge before it comes out there again (`OverlayReveal.waitsForPointerToLeave`).
   - `TabStore` holds tabs, bookmarks and custom names. A click, a close, a move or a mute
     changes the sidebar at once; if its command doesn't reach the extension, the window goes
     back to how its copy last reported it. `BookmarkLists` keeps each profile's Favorites and

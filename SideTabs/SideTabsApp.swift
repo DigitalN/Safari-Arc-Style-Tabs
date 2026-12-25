@@ -41,6 +41,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// Sleep, the screen locked and the like, when the extension's silence doesn't count (#45).
     private let holdWatcher = HoldWatcher()
     private var dock: DockController?
+    /// The keyboard shortcut set in Settings → Sidebar (#112).
+    private lazy var sidebarShortcut = SidebarShortcut(settings: settings) { [weak self] in self?.sidebarShortcutPressed() }
     /// The profile buttons in the bottom bar, and switching between profiles (#33).
     private lazy var safariProfiles = SafariProfiles(tracker: tracker, store: store, settings: settings)
     /// Swiping left or right on the sidebar to switch profiles (#72).
@@ -174,6 +176,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         dock.start()
+        sidebarShortcut.start()
         // Notices clicks on Safari's Dock icon while the minimize setting needs it (#42).
         safariProfiles.dockIconWatcher = SafariDockIconWatcher()
         safariProfiles.currentHolds = { [holdWatcher] in holdWatcher.holds }
@@ -278,6 +281,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 dock?.sidebarTurnedOnByPress()
             }
             settings.sidebarVisible.toggle()
+        }
+    }
+
+    /// The shortcut set in Settings: what the toolbar button does, except where that button couldn't be clicked
+    /// (`SidebarShortcutRules.acts`). A rename in progress ends first, keeping what's typed, as a click there ends it.
+    private func sidebarShortcutPressed() {
+        let wasOn = settings.sidebarVisible
+        dock?.findPlace { [weak self] hasPlace in
+            // Finding it can wait on Safari: by now the sidebar may have been turned on, or another app be in front.
+            guard let self, settings.sidebarVisible == wasOn, tracker.isSafariFrontmost,
+                  SidebarShortcutRules.acts(hasPlace: hasPlace, dragging: NSEvent.pressedMouseButtons != 0) else { return }
+            store.renameClick(at: nil)
+            toggleSidebar()
         }
     }
 

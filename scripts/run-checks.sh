@@ -55,7 +55,7 @@ echo "no paths or file names in Sync's log"
 echo "== tab cleanup"
 swiftc -o "$WORK/cleanup-checks" \
     Tests/TabCleanupChecks/main.swift SideTabs/TabCleanup.swift SideTabs/TabStore.swift SideTabs/Models.swift \
-    SideTabs/TabBarMatcher.swift SideTabs/AppSettings.swift SideTabs/BookmarkTabs.swift Shared/Bridge.swift \
+    SideTabs/TabBarMatcher.swift SideTabs/AppSettings.swift SideTabs/KeyShortcut.swift SideTabs/BookmarkTabs.swift Shared/Bridge.swift \
     SideTabs/BookmarkLists.swift SideTabs/PinnedTree.swift SideTabs/ProfileKey.swift SideTabs/SwitchPreviewRules.swift SideTabs/CopySilence.swift \
     SideTabs/ExtensionCopyCheck.swift SideTabs/SavedFile.swift
 "$WORK/cleanup-checks"
@@ -172,7 +172,8 @@ swiftc -o "$WORK/docked-window-checks" Tests/DockedWindowChecks/main.swift SideT
 
 # Dragging Safari's window moves the docked sidebar without working its shadow out again, and without
 # checking or redoing its order behind Safari's window until the drag settles (#85). After a switch to Safari,
-# the sidebar is back behind Safari's window within a frame of Safari bringing its windows forward (#102).
+# the sidebar is back behind Safari's window within a frame of Safari bringing its windows forward (#102). Safari
+# makes room for the sidebar and has it back, also when it's turned off before Safari has moved (#112).
 echo "== docked panel"
 swiftc -o "$WORK/docked-panel-checks" Tests/DockedPanelChecks/main.swift SideTabs/DockedPanelRules.swift
 "$WORK/docked-panel-checks"
@@ -183,6 +184,14 @@ echo "== sidebar overlay"
 swiftc -o "$WORK/overlay-checks" Tests/SidebarOverlayChecks/main.swift SideTabs/SidebarOverlay.swift \
     SideTabs/SafariBars.swift SideTabs/TabBarFinder.swift SideTabs/TabBarMatcher.swift
 "$WORK/overlay-checks"
+
+# The shortcut that shows or hides the sidebar (#112): which keys can be one, those macOS lists too, how they're shown,
+# and saving them, unreadable ones included, and the repeats of keys held down while they're recorded, which Settings'
+# window never gets. When a press acts, and what it leaves the strip doing, are among the
+# overlay checks. Registers nothing and saves nothing in the app's defaults.
+echo "== keyboard shortcut"
+swiftc -o "$WORK/key-shortcut-checks" Tests/KeyShortcutChecks/main.swift SideTabs/KeyShortcut.swift
+"$WORK/key-shortcut-checks"
 
 # Safari's profiles (#33): their identifiers in File → New Window and each window's toolbar, found in
 # trees #28 recorded; keeping the list and profiles.json; which profile a window is in, which extension
