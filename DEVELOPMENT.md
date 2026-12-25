@@ -229,9 +229,9 @@ separate window that the app keeps attached to Safari's window:
   - `SafariTracker` follows Safari's front window through the Accessibility API and
     brings Safari forward.
   - `DockController` positions the panel directly behind Safari's window, narrows Safari
-    to fit, and handles full screen. Safari takes a moment to move, so what moves its window next goes by where the
-    window is on its way to (`SafariTracker.frameOnceMoved`, #112), not where it was last read; otherwise a sidebar turned on and
-    off at once would leave a gap beside Safari. macOS announces Safari coming to the front before Safari
+    to fit, and handles full screen. Safari takes a moment to move, so turning the sidebar on or off goes by where
+    Safari's window is on its way to (`SafariTracker.frameOnceMoved`, #112), not where it was last read; otherwise turning it on
+    and off at once would leave a gap beside Safari. The Width slider still goes by the last read (#115). macOS announces Safari coming to the front before Safari
     brings its windows forward, so for a second after that the panel's order is checked every
     frame, from the window server's numbers alone (`PanelOrderingFollowUp`, #102); otherwise the app
     switched from would cover the sidebar until the next periodic look. In full screen, and in any window when *Hide sidebar
