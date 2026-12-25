@@ -41,6 +41,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// Sleep, the screen locked and the like, when the extension's silence doesn't count (#45).
     private let holdWatcher = HoldWatcher()
     private var dock: DockController?
+    /// The keyboard shortcut set in Settings → Sidebar (#112).
+    private lazy var sidebarShortcut = SidebarShortcut(settings: settings) { [weak self] in self?.sidebarShortcutPressed() }
     /// The profile buttons in the bottom bar, and switching between profiles (#33).
     private lazy var safariProfiles = SafariProfiles(tracker: tracker, store: store, settings: settings)
     /// Swiping left or right on the sidebar to switch profiles (#72).
@@ -174,6 +176,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         dock.start()
+        sidebarShortcut.start()
         // Notices clicks on Safari's Dock icon while the minimize setting needs it (#42).
         safariProfiles.dockIconWatcher = SafariDockIconWatcher()
         safariProfiles.currentHolds = { [holdWatcher] in holdWatcher.holds }
@@ -279,6 +282,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             settings.sidebarVisible.toggle()
         }
+    }
+
+    /// The shortcut set in Settings: what the toolbar button does, except where that button couldn't be clicked
+    /// (`SidebarShortcutRules.acts`). A rename in progress ends first, keeping what's typed, as a click there ends it.
+    private func sidebarShortcutPressed() {
+        guard let dock, SidebarShortcutRules.acts(
+            sidebarOn: settings.sidebarVisible, hasPlace: dock.hasPlace, midGesture: dock.isMidGesture
+        ) else { return }
+        store.renameClick(at: nil)
+        toggleSidebar()
     }
 
     func showWelcome() {

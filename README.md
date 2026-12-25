@@ -49,8 +49,9 @@ Apple, so Apple hasn't checked it; all of its code is on this page.
   to reopen them, and minimizes the other profiles' windows so Mission Control shows only
   the one you're using.
 
-Show or hide the sidebar with the Side Tabs button in Safari's toolbar. Settings are behind
-the gear at the bottom of the sidebar, and in the menu bar icon.
+Show or hide the sidebar with the Side Tabs button in Safari's toolbar, or a keyboard
+shortcut you choose in Settings. Settings are behind the gear at the bottom of the sidebar,
+and in the menu bar icon.
 
 ## Troubleshooting
 

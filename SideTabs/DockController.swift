@@ -658,10 +658,19 @@ final class DockController {
         }
     }
 
+    /// Whether the sidebar is beside Safari's window, or waiting at its edge or the screen's.
+    var hasPlace: Bool { mode != .hidden }
+
+    /// A drag or a menu is in progress, in the sidebar or in Safari.
+    var isMidGesture: Bool {
+        RunLoop.current.currentMode == .eventTracking || NSEvent.pressedMouseButtons != 0
+    }
+
     /// The toolbar button / shortcut while there's an overlay: slide the sidebar out or put it away.
     func toggleOverlay() {
         guard case .overlay = mode else { return }
-        perform(overlayReveal.toggle(), because: "toolbar button or shortcut")
+        let pointerOnStrip = overlayLayout?.strip.contains(NSEvent.mouseLocation) ?? false
+        perform(overlayReveal.toggle(pointerOnStrip: pointerOnStrip), because: "toolbar button or shortcut")
         // From the menu bar item with another app in front (full screen), nothing watches the pointer to
         // put it away again: look now, as the old timer did on its next tick.
         if !tracker.isSafariFrontmost {

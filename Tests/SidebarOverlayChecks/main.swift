@@ -630,6 +630,40 @@ do {
     check(poll(&reveal, overPage) == .none && reveal.isRevealed, "brought out with the shortcut, it waits for a new visit")
 }
 
+do {
+    // Put away with the shortcut while the pointer is still on the strip that brought it out (#112): the toolbar button
+    // can't be clicked from there. Moving along the edge doesn't bring it back; leaving the edge and returning does.
+    var reveal = OverlayReveal()
+    let alongStrip = CGPoint(x: onStrip.x, y: onStrip.y + 40)
+    _ = poll(&reveal, onStrip)
+    check(reveal.toggle(pointerOnStrip: true) == .conceal, "the shortcut puts it away with the pointer on the strip")
+    check(poll(&reveal, onStrip) == .none && !reveal.isRevealed, "and it stays away while the pointer stays there")
+    check(poll(&reveal, alongStrip) == .none && !reveal.isRevealed, "and while it moves along the edge")
+    check(reveal.needsLook(at: overPage, strip: layout.strip), "the movement off the strip is looked at")
+    check(poll(&reveal, overPage) == .none && !reveal.waitsForPointerToLeave, "which ends the wait")
+    check(!reveal.needsLook(at: overPage, strip: layout.strip), "and movements over the page are passed over again")
+    check(poll(&reveal, onStrip) == .reveal, "back on the strip, it comes out")
+
+    _ = reveal.toggle(pointerOnStrip: true)
+    check(reveal.toggle(pointerOnStrip: true) == .reveal && !reveal.waitsForPointerToLeave, "the shortcut brings it out again without leaving the strip")
+    _ = reveal.toggle(pointerOnStrip: true)
+    check(poll(&reveal, onStrip, front: false) == .none && !reveal.waitsForPointerToLeave, "another app coming to the front ends the wait")
+    check(poll(&reveal, onStrip) == .reveal, "so back in Safari the strip works at once, as ever")
+
+    _ = reveal.toggle(pointerOnStrip: false)
+    check(poll(&reveal, onStrip) == .reveal, "put away with the pointer elsewhere, the strip works at once")
+}
+
+do {
+    // When a press of the shortcut acts (#112).
+    check(SidebarShortcutRules.acts(sidebarOn: true, hasPlace: true, midGesture: false), "docked or an overlay: hides or slides")
+    check(SidebarShortcutRules.acts(sidebarOn: false, hasPlace: false, midGesture: false), "turned off: turns it on")
+    check(!SidebarShortcutRules.acts(sidebarOn: true, hasPlace: false, midGesture: false),
+          "on but nowhere to show, as during a full-screen video: it isn't turned off unseen")
+    check(!SidebarShortcutRules.acts(sidebarOn: true, hasPlace: true, midGesture: true), "not in the middle of a drag or a menu")
+    check(!SidebarShortcutRules.acts(sidebarOn: false, hasPlace: false, midGesture: true), "nor to turn it on")
+}
+
 // MARK: - Watching the pointer (#79)
 
 do {

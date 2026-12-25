@@ -51,7 +51,8 @@ and what each look reads;
 where the sidebar slides out over the page in full screen or when it hides automatically, below which
 of Safari's bars (against trees in `Tests/SidebarOverlayChecks/trees`), and what
 brings it out and puts it away, which pointer movements it needs to look at, and when it reads Safari's bars
-again (only while it's out, right after it comes out, and as the pointer nears the edge); which tabs cleanup closes, the clocks it keeps, its list of closed tabs
+again (only while it's out, right after it comes out, and as the pointer nears the edge); which keys can be the shortcut
+that shows or hides the sidebar, how they're shown and saved, and when a press of it acts; which tabs cleanup closes, the clocks it keeps, its list of closed tabs
 and where they reopen; with *Minimize other profiles' windows* on, which windows a change of profile
 minimizes and brings back, which window a switch brings forward, the list of windows Side Tabs minimized
 and how it's matched after a restart, windows still on their way into or out of the Dock, when a sweep gives way to
@@ -234,6 +235,14 @@ separate window that the app keeps attached to Safari's window:
     `SidebarOverlay` holds where it goes and when it comes out and goes away. It starts below
     the lowest of Safari's bars (toolbar, Favourites bar, tab bar, find bar), which `SafariBars`
     finds among the window's children.
+  - `SidebarShortcut` is the keyboard shortcut set in Settings → Sidebar (#112), none until the user records one
+    (`ShortcutRecorder`). It does what the toolbar button does (`AppDelegate.toggleSidebar`), except during a drag or an
+    open menu, and while the sidebar is on with nowhere to show, as during a full-screen video, when it would be turned off
+    unseen (`SidebarShortcutRules`). It's a Carbon hot key (`RegisterEventHotKey`, which needs no permission), registered
+    only while Safari is in front, so other apps keep the keys; Safari never sees them. `KeyShortcut` holds the rules for
+    the keys. macOS's own list of shortcuts (`CopySymbolicHotKeys`) has some with no use that's known, like ⌃⌘S on macOS 27,
+    so keys on it get a note in Settings rather than a refusal. Put away with the pointer still on the left edge, the
+    sidebar waits for the pointer to leave the edge before it comes out there again (`OverlayReveal.waitsForPointerToLeave`).
   - `TabStore` holds tabs, bookmarks and custom names. A click, a close, a move or a mute
     changes the sidebar at once; if its command doesn't reach the extension, the window goes
     back to how its copy last reported it. `BookmarkLists` keeps each profile's Favorites and
